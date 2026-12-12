@@ -43,6 +43,9 @@ POC_TLS_PORT="${POC_TLS_PORT:-8444}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
+POC_BASIC_AUTH_USER="${POC_BASIC_AUTH_USER:-poc-user}"
+POC_BASIC_AUTH_PASSWORD="${POC_BASIC_AUTH_PASSWORD:-poc-pass}"
+POC_BASIC_AUTH_SECRET="${POC_BASIC_AUTH_SECRET:-eg-poc-htpasswd}"
 EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -247,6 +250,27 @@ apply_manifests() {
     kubectl apply -f "${MANIFESTS_DIR}/"
 }
 
+# htpasswd credentials for the SecurityPolicy BasicAuth case.
+#
+# Envoy Gateway expects the Secret's ".htpasswd" key in htpasswd format:
+# "user:{SHA}<base64(sha1(password))>". The hash is generated here so
+# that no credential material lives in the repository.
+setup_basic_auth_secret() {
+    local hash
+    hash="$(printf '%s' "$POC_BASIC_AUTH_PASSWORD" |
+        openssl dgst -sha1 -binary | base64 | tr -d '\n')" || {
+        echo "::error::could not hash the test password"
+        return 1
+    }
+    kubectl -n "$POC_NAMESPACE" create secret generic "$POC_BASIC_AUTH_SECRET" \
+        --from-literal=".htpasswd=${POC_BASIC_AUTH_USER}:{SHA}${hash}" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
+        echo "::error::failed to create the ${POC_BASIC_AUTH_SECRET} secret"
+        return 1
+    }
+    echo "secret ${POC_BASIC_AUTH_SECRET} created"
+}
+
 # Wait until every workload of the POC is ready.
 wait_for_workloads() {
     local rc=0
@@ -309,6 +333,9 @@ setup() {
 
     echo "=== generating TLS material ==="
     setup_tls_secret || return 1
+
+    echo "=== generating credentials ==="
+    setup_basic_auth_secret || return 1
 
     echo "=== applying manifests ==="
     apply_manifests || return 1
@@ -665,6 +692,44 @@ case_prometheus_metrics() {
     fi
     echo "no Envoy request counters found on /stats/prometheus"
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# Envoy Gateway extension API cases
+# ---------------------------------------------------------------------------
+
+# HTTP Basic Authentication, enforced by an Envoy Gateway SecurityPolicy.
+#
+# Three checks: no credentials and wrong credentials are rejected, valid
+# credentials are let through — and the authenticated user reaches the
+# backend in the forwarded header.
+case_basic_auth() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/auth" || true
+    if [ "$REQ_CODE" != "401" ]; then
+        echo "expected 401 without credentials, got ${REQ_CODE}"
+        return 1
+    fi
+
+    gw_request "${url}/auth" -u "${POC_BASIC_AUTH_USER}:wrong-password" || true
+    if [ "$REQ_CODE" != "401" ]; then
+        echo "expected 401 with a wrong password, got ${REQ_CODE}"
+        return 1
+    fi
+
+    gw_request "${url}/auth" -u "${POC_BASIC_AUTH_USER}:${POC_BASIC_AUTH_PASSWORD}" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 with valid credentials, got ${REQ_CODE}"
+        return 1
+    fi
+    # The username must reach the backend, not just pass the check.
+    if ! grep -q "probe=${POC_BASIC_AUTH_USER}" <<<"$REQ_BODY"; then
+        echo "the authenticated user was not forwarded to the backend: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "basic auth enforced, ${POC_BASIC_AUTH_USER} forwarded to the backend"
 }
 
 # ---------------------------------------------------------------------------
@@ -1093,6 +1158,7 @@ validate() {
     run_case "T25 TLS passthrough (TLSRoute)"           case_tls_passthrough
     run_case "T26 proxy rollout without traffic loss"   case_rolling_update_no_loss
     run_case "T27 control plane restart self-heals"     case_control_plane_restart
+    run_case "T28 basic auth enforced (SecurityPolicy)" case_basic_auth
 
     echo
     echo "=========================================="
