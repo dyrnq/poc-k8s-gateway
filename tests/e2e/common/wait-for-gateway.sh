@@ -119,10 +119,16 @@ _tcproute_accepted() {
 }
 
 # GRPCRoute / TLSRoute: same status shape again.
+#
+# $1 is the *resource* name as kubectl knows it (grpcroute, tlsroute),
+# not the kind in camel case — `kubectl get grpc` does not exist.
 _xroute_accepted() {
     local kind="$1" ns="$2" name="$3"
     local json
-    json="$(kubectl -n "$ns" get "${kind,,}" "$name" -o json 2>/dev/null)" || return 1
+    json="$(kubectl -n "$ns" get "$kind" "$name" -o json 2>/dev/null)" || {
+        echo "cannot read ${kind}/${name}"
+        return 1
+    }
     _xroute_conditions_ok "$json" "${kind}/${name}"
 }
 

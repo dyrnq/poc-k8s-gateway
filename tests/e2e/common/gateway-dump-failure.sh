@@ -50,6 +50,9 @@ gateway_dump_failure() {
     _dump "gatewayclass.yaml" kubectl -n "$ns" get gatewayclass "$gw" -o yaml
     _dump "gateway.yaml" kubectl -n "$ns" get gateway "$gw" -o yaml
     _dump "httproute.yaml" kubectl -n "$ns" get httproute -o yaml
+    _dump "grpcroute.yaml" kubectl -n "$ns" get grpcroute -o yaml
+    _dump "tlsroute.yaml" kubectl -n "$ns" get tlsroute -o yaml
+    _dump "tcproute.yaml" kubectl -n "$ns" get tcproute -o yaml
     _dump "envoyproxy.yaml" kubectl -n "$ns" get envoyproxy -o yaml
     _dump "events.txt" kubectl -n "$ns" get events --sort-by=.lastTimestamp
 

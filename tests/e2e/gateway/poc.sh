@@ -322,8 +322,8 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE}" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_HOST}" 180 || return 1
     wait_for_tcproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_TCP}" 180 || return 1
-    wait_for_xroute_accepted grpc "${POC_NAMESPACE}" "${POC_ROUTE_GRPC}" 180 || return 1
-    wait_for_xroute_accepted tls "${POC_NAMESPACE}" "${POC_ROUTE_TLS}" 180 || return 1
+    wait_for_xroute_accepted grpcroute "${POC_NAMESPACE}" "${POC_ROUTE_GRPC}" 60 || return 1
+    wait_for_xroute_accepted tlsroute "${POC_NAMESPACE}" "${POC_ROUTE_TLS}" 60 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
