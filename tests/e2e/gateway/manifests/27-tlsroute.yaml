@@ -12,6 +12,7 @@ spec:
   parentRefs:
     - name: eg-poc
       namespace: eg-poc
+      sectionName: tls-passthrough
   hostnames:
     - tls.example.com
   rules:

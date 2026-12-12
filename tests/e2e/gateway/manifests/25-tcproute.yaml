@@ -13,6 +13,7 @@ spec:
   parentRefs:
     - name: eg-poc
       namespace: eg-poc
+      sectionName: tcp
   rules:
     - backendRefs:
         - name: echo-tcp

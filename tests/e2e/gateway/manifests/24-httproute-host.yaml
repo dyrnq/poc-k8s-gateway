@@ -14,6 +14,10 @@ spec:
   parentRefs:
     - name: eg-poc
       namespace: eg-poc
+      sectionName: http
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: https
   hostnames:
     - v2.example.com
   rules:

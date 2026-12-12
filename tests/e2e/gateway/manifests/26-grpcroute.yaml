@@ -25,8 +25,13 @@ metadata:
   namespace: eg-poc
 spec:
   parentRefs:
+    # sectionName matters: without it the route attaches to every
+    # listener that allows GRPCRoute — including the plain HTTP ones —
+    # and the catch-all rule below would then swallow every HTTP
+    # request too.
     - name: eg-poc
       namespace: eg-poc
+      sectionName: grpc
   rules:
     - matches:
         - method:

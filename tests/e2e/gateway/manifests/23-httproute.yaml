@@ -19,8 +19,14 @@ metadata:
   namespace: eg-poc
 spec:
   parentRefs:
+    # Both HTTP listeners, and only those: without sectionName the route
+    # also attaches to the gRPC listener.
     - name: eg-poc
       namespace: eg-poc
+      sectionName: http
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: https
   rules:
     - matches:
         - path:
