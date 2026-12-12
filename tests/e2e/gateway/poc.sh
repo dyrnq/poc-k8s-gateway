@@ -242,8 +242,39 @@ setup_tls_secret() {
             return 1
         }
     done
+
+    # The CA bundles a BackendTLSPolicy references: one holds the
+    # backend's own certificate (the CA that actually signed it), the
+    # other an unrelated certificate (one that cannot have signed
+    # anything the backend serves).
+    #
+    # Gateway API convention: the CA certificate lives under the key
+    # "ca.crt" — not the "tls.crt" a TLS Secret uses.
+    kubectl -n "$POC_NAMESPACE" create secret generic eg-poc-backend-ca \
+        --from-file="ca.crt=${tmp}/tls.crt" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
+        echo "::error::failed to create the eg-poc-backend-ca secret"
+        rm -rf "$tmp"
+        return 1
+    }
+
+    openssl req -x509 -nodes -newkey rsa:2048 \
+        -keyout "${tmp}/bogus.key" -out "${tmp}/bogus.crt" \
+        -days 2 -subj "/CN=not-the-backend" >/dev/null 2>&1 || {
+        echo "::error::openssl failed to generate the unrelated certificate"
+        rm -rf "$tmp"
+        return 1
+    }
+    kubectl -n "$POC_NAMESPACE" create secret generic eg-poc-bogus-ca \
+        --from-file="ca.crt=${tmp}/bogus.crt" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
+        echo "::error::failed to create the eg-poc-bogus-ca secret"
+        rm -rf "$tmp"
+        return 1
+    }
+
     rm -rf "$tmp"
-    echo "secrets eg-poc-tls and eg-poc-backend-tls created"
+    echo "secrets eg-poc-tls, eg-poc-backend-tls, eg-poc-backend-ca, eg-poc-bogus-ca created"
 }
 
 apply_manifests() {
@@ -926,6 +957,31 @@ case_consistent_hash() {
     echo "all 10 requests with the same hash value went to ${first}"
 }
 
+# Backend TLS validation, enforced by a BackendTLSPolicy.
+#
+# Two routes point at the same TLS backend; only the CA differs. The
+# route with the right CA has to work, the one with an unrelated CA
+# has to fail — that is the whole point of the policy.
+case_backend_tls_validation() {
+    local url ok_code bad_code
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    ok_code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "${url}/tls-ok" 2>/dev/null)"
+    if [ "$ok_code" != "200" ]; then
+        echo "expected 200 with the correct CA, got ${ok_code}"
+        return 1
+    fi
+
+    bad_code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "${url}/tls-bad" 2>/dev/null)"
+    if [ "$bad_code" = "200" ]; then
+        echo "the handshake succeeded with an unrelated CA — the policy did not enforce validation"
+        return 1
+    fi
+    echo "the correct CA was accepted (200), the unrelated one was rejected (${bad_code})"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1359,6 +1415,7 @@ validate() {
     run_case "T32 request timeout (BackendTrafficPolicy)" case_request_timeout
     run_case "T33 retry on 5xx (BackendTrafficPolicy)"  case_retry
     run_case "T34 consistent hash (BackendTrafficPolicy)" case_consistent_hash
+    run_case "T35 backend TLS validated (BackendTLSPolicy)" case_backend_tls_validation
 
     echo
     echo "=========================================="
