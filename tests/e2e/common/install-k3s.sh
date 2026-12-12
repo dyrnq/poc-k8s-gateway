@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+#
+# tests/e2e/common/install-k3s.sh
+#
+# Shared k3s installer for the Envoy Gateway POC workflow.
+#
+# Adapted from mntrs' tests/e2e/common/install-k3s.sh. The differences:
+#   - mntrs also needs FUSE (/dev/fuse) for its CSI nodeplugin; the
+#     gateway POC only needs a plain Kubernetes cluster, so no kernel
+#     module / device node handling here.
+#   - The k3s version is taken as an explicit argument (3rd positional)
+#     so the GitHub Action and the local runner stay in sync.
+#
+# Writes the kubeconfig to BOTH <kubeconfig> and ~/.kube/config so
+# callers can use either (the workflow uses --kubeconfig, the local
+# runner uses the default context).
+#
+# Usage:
+#   bash tests/e2e/common/install-k3s.sh [retries] [kubeconfig-path] [k3s-version]
+#   # defaults: 3 retries, /tmp/kubeconfig, v1.36.5+k3s1
+
+# Guard against double-include.
+if [[ -n "${__INSTALL_K3S_LOADED:-}" ]]; then
+    return 0 2>/dev/null || true
+fi
+__INSTALL_K3S_LOADED=1
+
+# The k3s version is pinned on purpose.
+#
+# `get.k3s.io` installs the floating `stable` channel by default, which
+# makes a CI result depend on *when* the workflow ran rather than on the
+# commit under test. The stable channel moves every few weeks and a
+# surprise bump (new kubelet, new containerd, new CNI) can break the
+# pod-level network paths this POC depends on (ServiceLB host ports,
+# pod-to-service traffic inside the cluster).
+#
+# v1.36.5+k3s1 is the same pin mntrs uses for its k3s-backed jobs, so
+# both projects stay on a cluster version that is known to work in
+# this environment.
+#
+# Override with the 3rd argument (or K3S_VERSION) when bumping
+# deliberately.
+K3S_VERSION="${K3S_VERSION:-v1.36.5+k3s1}"
+
+install_k3s() {
+    local retries="${1:-3}"
+    local kubeconfig="${2:-/tmp/kubeconfig}"
+    local version="${3:-$K3S_VERSION}"
+    local i
+
+    if command -v k3s >/dev/null 2>&1 && k3s --version 2>/dev/null | grep -q "${version#v}"; then
+        echo "k3s ${version} already installed — skipping installer"
+    else
+        # get.k3s.io reads INSTALL_K3S_VERSION from the environment and
+        # installs exactly that version rather than whatever `stable`
+        # currently points at.
+        export INSTALL_K3S_VERSION="${version}"
+        for i in $(seq 1 "$retries"); do
+            echo "k3s install attempt $i (version ${version})..."
+            if curl -sfL --retry 3 --retry-delay 5 https://get.k3s.io | sh -; then
+                break
+            fi
+            if [ "$i" -eq "$retries" ]; then
+                echo "::error::k3s install failed after $retries attempts"
+                return 1
+            fi
+            echo "::warning::k3s install attempt $i failed, retrying in 10s"
+            sleep 10
+        done
+    fi
+
+    sudo mkdir -p /root/.kube "$(dirname "$kubeconfig")"
+    sudo cp /etc/rancher/k3s/k3s.yaml "$kubeconfig"
+    sudo chown "$(id -u)":"$(id -g)" "$kubeconfig"
+    # Mirror to ~/.kube/config only if different from primary path
+    # (a caller may pass '~/.kube/config' as $kubeconfig — that would
+    # cp to itself). mkdir -p WITHOUT sudo keeps ~/.kube user-owned so
+    # the user-mode `cp` works.
+    if [ "$kubeconfig" != "$HOME/.kube/config" ]; then
+        mkdir -p ~/.kube
+        cp "$kubeconfig" ~/.kube/config
+    fi
+
+    # The node has to be Ready before any manifest is applied — a NotReady
+    # node means the CNI is still converging and every subsequent
+    # "connection refused" would be a false negative for the POC.
+    kubectl --kubeconfig "$kubeconfig" wait --for=condition=Ready node --all --timeout=180s
+}
+
+# Direct invocation dispatch (when not sourced).
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    set -euo pipefail
+    install_k3s "${1:-3}" "${2:-/tmp/kubeconfig}" "${3:-$K3S_VERSION}"
+fi
