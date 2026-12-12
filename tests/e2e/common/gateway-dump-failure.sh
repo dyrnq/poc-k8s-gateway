@@ -55,12 +55,22 @@ gateway_dump_failure() {
 
     # Envoy proxy logs — the actual reason a request failed (upstream
     # connection refused, TLS handshake error, no healthy upstream).
-    local envoy_pods
-    envoy_pods="$(kubectl -n "$ns" get pods \
-        -l gateway.envoyproxy.io/owning-gateway-name="$gw" \
-        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
+    #
+    # The proxy fleet lives in the namespace where Envoy Gateway put its
+    # infrastructure (the controller namespace by default), which is not
+    # necessarily the namespace of the Gateway — look in both.
+    local envoy_ns="" envoy_pods="" pod ns
+    for ns in "$ns" "$eg_ns"; do
+        envoy_pods="$(kubectl -n "$ns" get pods \
+            -l gateway.envoyproxy.io/owning-gateway-name="$gw" \
+            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
+        if [ -n "$envoy_pods" ]; then
+            envoy_ns="$ns"
+            break
+        fi
+    done
     for pod in $envoy_pods; do
-        _dump "envoy-${pod}.log" kubectl -n "$ns" logs "$pod" --tail=200
+        _dump "envoy-${pod}.log" kubectl -n "$envoy_ns" logs "$pod" -c envoy --tail=200
     done
 
     # Envoy's own view of the configuration it was given (routes,
@@ -71,7 +81,7 @@ gateway_dump_failure() {
     if [ -n "$envoy_pod" ]; then
         echo
         echo "=== envoy-config-dump.json ==="
-        kubectl -n "$ns" port-forward "pod/${envoy_pod}" 19000:19000 >/dev/null 2>&1 &
+        kubectl -n "$envoy_ns" port-forward "pod/${envoy_pod}" 19000:19000 >/dev/null 2>&1 &
         local pf_pid=$!
         sleep 3
         curl -fsS --max-time 20 http://127.0.0.1:19000/config_dump \

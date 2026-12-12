@@ -188,18 +188,21 @@ wait_for_workloads() {
 }
 
 # The address the in-cluster client uses to reach the gateway.
+#
+# The Service lives in the namespace where Envoy Gateway put the proxy
+# infrastructure (the controller namespace by default), not necessarily
+# in the Gateway's namespace — so the namespace comes from the lookup
+# instead of being assumed.
 gateway_service_url() {
-    local svc
-    svc="$(envoy_service_name "$POC_NAMESPACE" "$POC_GATEWAY")"
-    [ -n "$svc" ] || return 1
-    echo "http://${svc}.${POC_NAMESPACE}.svc.cluster.local"
+    local ref
+    ref="$(envoy_service_ref "$POC_GATEWAY")" || return 1
+    echo "http://${ref#*/}.${ref%%/*}.svc.cluster.local"
 }
 
 gateway_service_url_tls() {
-    local svc
-    svc="$(envoy_service_name "$POC_NAMESPACE" "$POC_GATEWAY")"
-    [ -n "$svc" ] || return 1
-    echo "https://${svc}.${POC_NAMESPACE}.svc.cluster.local"
+    local ref
+    ref="$(envoy_service_ref "$POC_GATEWAY")" || return 1
+    echo "https://${ref#*/}.${ref%%/*}.svc.cluster.local"
 }
 
 setup() {
@@ -231,19 +234,19 @@ setup() {
     echo "=== waiting for Envoy Gateway to program the Gateway ==="
     wait_for_gatewayclass_accepted "${POC_NAMESPACE}" "${POC_GATEWAYCLASS}" 180 || return 1
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_GATEWAY}" 300 || return 1
-    wait_for_envoy_proxy_ready "${POC_NAMESPACE}" "${POC_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE}" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_HOST}" 180 || return 1
 
-    local svc
-    svc="$(envoy_service_name "${POC_NAMESPACE}" "${POC_GATEWAY}")"
-    if [ -n "$svc" ]; then
-        echo "=== waiting for the LoadBalancer address of service/${svc} ==="
+    local ref
+    ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
+    if [ -n "$ref" ]; then
+        echo "=== waiting for the LoadBalancer address of service/${ref} ==="
         # Not fatal: the address is only needed by the "external access"
         # case. If k3s never fills it in, that case fails with a clear
         # message while the other 19 still report their result.
-        wait_for_loadbalancer_address "${POC_NAMESPACE}" "${svc}" 180 ||
-            echo "::warning::service/${svc} has no LoadBalancer address yet — the external access case will report the failure"
+        wait_for_loadbalancer_address "${ref%%/*}" "${ref#*/}" 180 ||
+            echo "::warning::service/${ref} has no LoadBalancer address yet — the external access case will report the failure"
     fi
 
     echo
@@ -277,9 +280,14 @@ case_gateway_programmed() {
 }
 
 case_envoy_proxy_ready() {
-    kubectl -n "$POC_NAMESPACE" get pods \
+    local ns
+    ns="$(envoy_proxy_namespace "$POC_GATEWAY")" || {
+        echo "no Envoy proxy infrastructure found"
+        return 1
+    }
+    kubectl -n "$ns" get pods \
         -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" -o wide
-    wait_for_envoy_proxy_ready "${POC_NAMESPACE}" "${POC_GATEWAY}" 60
+    wait_for_envoy_proxy_ready "${POC_GATEWAY}" 60
 }
 
 case_httproute_accepted() {
@@ -488,11 +496,11 @@ case_https_listener() {
 # Access from outside the cluster, through the k3s ServiceLB host port.
 case_external_loadbalancer_access() {
     local addr svc
-    addr="$(gateway_address "${POC_NAMESPACE}" "${POC_GATEWAY}")" || {
+    addr="$(gateway_address "${POC_GATEWAY}")" || {
         echo "no load balancer address available"
         return 1
     }
-    svc="$(envoy_service_name "${POC_NAMESPACE}" "${POC_GATEWAY}")"
+    svc="$(envoy_service_ref "${POC_GATEWAY}")"
     echo "service=${svc} address=${addr}"
 
     # The svclb DaemonSet needs a moment to bind the host port after the
@@ -519,23 +527,24 @@ case_external_loadbalancer_access() {
 
 # The Envoy access log must contain the request that was just made.
 case_access_log_emitted() {
-    local url marker pod logs
+    local url marker pod pod_ns ref logs
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
     marker="poc-accesslog-$$"
 
     gw_request "${url}/v1/${marker}" || true
     [ "$REQ_CODE" = "200" ] || { echo "probe request failed with ${REQ_CODE}"; return 1; }
 
-    pod="$(kubectl -n "$POC_NAMESPACE" get pods \
-        -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
-        -o jsonpath='{.items[0].metadata.name}')"
-    [ -n "$pod" ] || { echo "no envoy pod found"; return 1; }
+    ref="$(envoy_pod_ref "$POC_GATEWAY")" || { echo "no envoy pod found"; return 1; }
+    pod="${ref#*/}"
+    pod_ns="${ref%%/*}"
 
     # The access log is written to stdout, so it shows up in the
-    # container log of the Envoy proxy.
+    # container log of the Envoy proxy. The pod has two containers
+    # (envoy + shutdown-manager) — ask for the envoy one explicitly
+    # instead of relying on it being first.
     local i
     for i in $(seq 1 10); do
-        logs="$(kubectl -n "$POC_NAMESPACE" logs "$pod" --tail=200 2>/dev/null)"
+        logs="$(kubectl -n "$pod_ns" logs "$pod" -c envoy --tail=200 2>/dev/null)"
         if printf '%s' "$logs" | grep -q "$marker"; then
             echo "access log entry:"
             printf '%s' "$logs" | grep "$marker" | tail -1 | sed 's/^/    /'
@@ -549,13 +558,12 @@ case_access_log_emitted() {
 
 # Envoy's Prometheus endpoint must expose the request counters.
 case_prometheus_metrics() {
-    local pod pf_pid
-    pod="$(kubectl -n "$POC_NAMESPACE" get pods \
-        -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
-        -o jsonpath='{.items[0].metadata.name}')"
-    [ -n "$pod" ] || { echo "no envoy pod found"; return 1; }
+    local pod pod_ns pf_pid ref
+    ref="$(envoy_pod_ref "$POC_GATEWAY")" || { echo "no envoy pod found"; return 1; }
+    pod="${ref#*/}"
+    pod_ns="${ref%%/*}"
 
-    kubectl -n "$POC_NAMESPACE" port-forward "pod/${pod}" 19000:19000 >/dev/null 2>&1 &
+    kubectl -n "$pod_ns" port-forward "pod/${pod}" 19000:19000 >/dev/null 2>&1 &
     pf_pid=$!
     sleep 4
 

@@ -23,6 +23,11 @@ if [[ -n "${__WAIT_FOR_GATEWAY_LOADED:-}" ]]; then
 fi
 __WAIT_FOR_GATEWAY_LOADED=1
 
+# Namespaces involved. The POC script overrides these before sourcing
+# this file, so the defaults only matter when it is used standalone.
+POC_NAMESPACE="${POC_NAMESPACE:-eg-poc}"
+EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
+
 # Poll a shell condition until it succeeds or the timeout expires.
 #
 # Usage: wait_until <timeout-seconds> <description> <command...>
@@ -117,16 +122,23 @@ _httproute_accepted() {
 
 # Envoy proxy fleet: the Deployment created by Envoy Gateway must have at
 # least one ready replica.
+#
+# The Deployment lives in the namespace where Envoy Gateway puts its
+# proxy infrastructure — see envoy_proxy_namespace().
 _envoy_proxy_ready() {
-    local ns="$1" gw="$2"
-    local deploy
+    local gw="$1"
+    local ns deploy
+    ns="$(envoy_proxy_namespace "$gw")" || {
+        echo "no Envoy proxy Deployment found for gateway ${gw}"
+        return 1
+    }
     deploy="$(kubectl -n "$ns" get deploy -l gateway.envoyproxy.io/owning-gateway-name="$gw" \
         -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
     [ -n "$deploy" ] || { echo "no Envoy proxy Deployment for gateway ${gw}"; return 1; }
     local ready
     ready="$(kubectl -n "$ns" get deploy "$deploy" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)"
-    [ "${ready:-0}" -ge 1 ] || { echo "Deployment/${deploy} readyReplicas=${ready:-0}"; return 1; }
-    echo "Deployment/${deploy} readyReplicas=${ready}"
+    [ "${ready:-0}" -ge 1 ] || { echo "Deployment/${ns}/${deploy} readyReplicas=${ready:-0}"; return 1; }
+    echo "Deployment/${ns}/${deploy} readyReplicas=${ready}"
 }
 
 # LoadBalancer address assigned to a Service (k3s ServiceLB fills this in
@@ -159,8 +171,8 @@ wait_for_httproute_accepted() {
 }
 
 wait_for_envoy_proxy_ready() {
-    local ns="$1" gw="$2" timeout="${3:-300}"
-    wait_until "$timeout" "Envoy proxy fleet for gateway/${gw} ready" _envoy_proxy_ready "$ns" "$gw"
+    local gw="$1" timeout="${2:-300}"
+    wait_until "$timeout" "Envoy proxy fleet for gateway/${gw} ready" _envoy_proxy_ready "$gw"
 }
 
 wait_for_loadbalancer_address() {
@@ -168,17 +180,59 @@ wait_for_loadbalancer_address() {
     wait_until "$timeout" "Service/${svc} load balancer address" _loadbalancer_address "$ns" "$svc"
 }
 
-# Name of the Service Envoy Gateway creates for a Gateway.
+# Namespace in which Envoy Gateway created the proxy infrastructure of a
+# Gateway.
 #
-# Envoy Gateway names it `envoy-<gateway-namespace>-<gateway-name>`, but
-# the label selector is the stable contract — the name is only used for
-# log output.
+# This is NOT the Gateway's namespace by default: Envoy Gateway puts the
+# proxy Deployment and Service into its own controller namespace
+# (envoy-gateway-system) unless the "GatewayNamespace" deploy mode is
+# enabled. Both are probed so the POC keeps working either way.
+envoy_proxy_namespace() {
+    local gw="$1"
+    local ns
+    for ns in "$POC_NAMESPACE" "$EG_NAMESPACE"; do
+        if [ -n "$(kubectl -n "$ns" get svc \
+            -l "gateway.envoyproxy.io/owning-gateway-name=$gw" \
+            -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)" ]; then
+            echo "$ns"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# "<namespace>/<name>" of the Service Envoy Gateway creates for a
+# Gateway. The name carries a hash suffix, so it is discovered by label
+# rather than hard-coded.
+envoy_service_ref() {
+    local gw="$1"
+    local ns name
+    ns="$(envoy_proxy_namespace "$gw")" || return 1
+    name="$(kubectl -n "$ns" get svc \
+        -l "gateway.envoyproxy.io/owning-gateway-name=$gw" \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    [ -n "$name" ] || return 1
+    echo "${ns}/${name}"
+}
+
+# "<namespace>/<name>" of the Envoy proxy Pod serving a Gateway.
+envoy_pod_ref() {
+    local gw="$1"
+    local ns pod
+    ns="$(envoy_proxy_namespace "$gw")" || return 1
+    pod="$(kubectl -n "$ns" get pods \
+        -l "gateway.envoyproxy.io/owning-gateway-name=$gw" \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    [ -n "$pod" ] || return 1
+    echo "${ns}/${pod}"
+}
+
+# Name of the Service Envoy Gateway creates for a Gateway.
 envoy_service_name() {
-    local ns="$1" gw="$2"
-    kubectl -n "$ns" get svc \
-        -l gateway.envoyproxy.io/owning-gateway-name="$gw" \
-        -l gateway.envoyproxy.io/owning-gateway-namespace="$ns" \
-        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null
+    local gw="$1"
+    local ref
+    ref="$(envoy_service_ref "$gw")" || return 1
+    echo "${ref#*/}"
 }
 
 # Address clients outside the cluster should use.
@@ -188,13 +242,13 @@ envoy_service_name() {
 #   2. the node's InternalIP (ServiceLB binds the host port on every
 #      node, so the node IP always works even if the LB status is slow)
 gateway_address() {
-    local ns="$1" gw="$2"
-    local svc ip node_ip
-    svc="$(envoy_service_name "$ns" "$gw")"
-    if [ -n "$svc" ]; then
-        ip="$(kubectl -n "$ns" get svc "$svc" -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null)"
-        [ -n "$ip" ] && { echo "$ip"; return 0; }
-    fi
+    local gw="$1"
+    local ref ns svc ip node_ip
+    ref="$(envoy_service_ref "$gw")" || return 1
+    ns="${ref%%/*}"
+    svc="${ref#*/}"
+    ip="$(kubectl -n "$ns" get svc "$svc" -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null)"
+    [ -n "$ip" ] && { echo "$ip"; return 0; }
     node_ip="$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null)"
     [ -n "$node_ip" ] && { echo "$node_ip"; return 0; }
     return 1
