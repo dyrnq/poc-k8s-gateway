@@ -670,8 +670,9 @@ case_tcp_proxy_routing() {
 #
 # The admin endpoint is read in its text form: one line per endpoint,
 # "<cluster>::<address>:<port>::...". The JSON form of /clusters is the
-# ClustersConfigDump proto — an object wrapping an array, easy to
-# mis-parse — and the text form is stable across Envoy versions.
+# envoy.admin.v3.Clusters message — {"cluster_statuses": [...]}, an
+# object wrapping an array, easy to mis-parse — and the text form is
+# stable across Envoy versions.
 #
 # Usage: envoy_cluster_endpoint_count <admin-output> <cluster-prefix>
 envoy_cluster_endpoint_count() {
