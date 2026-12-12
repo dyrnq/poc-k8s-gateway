@@ -1,0 +1,28 @@
+# In-cluster HTTP client used by the POC.
+#
+# A long-lived curl pod: every request is issued with `kubectl exec`,
+# which is far cheaper (and less flaky) than starting a pod per
+# request. It reaches the gateway through the in-cluster Service DNS
+# name, i.e. through kube-proxy — a different network path than the
+# node-port path used by the "external access" test.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: poc-client
+  namespace: eg-poc
+  labels:
+    app: poc-client
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.14.1
+      command: ["sleep"]
+      args: ["3600"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 200m
+          memory: 64Mi
+  restartPolicy: Never

@@ -1,0 +1,20 @@
+# GatewayClass that binds this POC to the Envoy Gateway controller.
+#
+# `parametersRef` points at the EnvoyProxy in the same namespace — that
+# is how the proxy fleet gets its infrastructure configuration (service
+# type, access log format, metrics).
+#
+# Note: a GatewayClass is cluster-scoped, but its parametersRef is
+# namespace-scoped, so the referenced EnvoyProxy MUST live in the same
+# namespace as the GatewayClass (eg-poc).
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg-poc
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: eg-poc-proxy
+    namespace: eg-poc

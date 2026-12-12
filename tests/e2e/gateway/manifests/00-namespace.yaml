@@ -1,0 +1,11 @@
+# Namespace for the Envoy Gateway POC.
+#
+# Everything the POC creates (backends, routes, gateway, Envoy proxy
+# fleet) lives in this namespace so the cleanup step can drop it in one
+# `kubectl delete namespace`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: eg-poc
+  labels:
+    app.kubernetes.io/part-of: envoy-gateway-poc

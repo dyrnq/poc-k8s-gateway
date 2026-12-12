@@ -1,0 +1,60 @@
+# Infrastructure + observability configuration for the Envoy proxy fleet
+# that serves this Gateway.
+#
+#  * service.type: LoadBalancer — on k3s the built-in ServiceLB
+#    (klipper-lb) turns this into a host-port binding on every node, so
+#    the gateway is reachable from outside the cluster on port 80/443.
+#  * telemetry.accessLog — JSON access log on stdout, so the POC can
+#    assert that a request really reached Envoy.
+#  * telemetry.metrics.prometheus — enables Envoy's /stats/prometheus
+#    endpoint on the admin port (19000).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-proxy
+  namespace: eg-poc
+spec:
+  logging:
+    level:
+      default: warn
+  telemetry:
+    accessLog:
+      settings:
+        - type: Route
+          format:
+            type: JSON
+            json:
+              start_time: "%START_TIME%"
+              method: "%REQ(:METHOD)%"
+              path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+              protocol: "%PROTOCOL%"
+              response_code: "%RESPONSE_CODE%"
+              response_flags: "%RESPONSE_FLAGS%"
+              upstream_cluster: "%UPSTREAM_CLUSTER%"
+              upstream_host: "%UPSTREAM_HOST%"
+              duration: "%DURATION%"
+              bytes_sent: "%BYTES_SENT%"
+              request_id: "%REQ(X-REQUEST-ID)%"
+          sinks:
+            - type: File
+              file:
+                path: /dev/stdout
+    metrics:
+      prometheus:
+        disable: false
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: LoadBalancer
+        externalTrafficPolicy: Cluster
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi

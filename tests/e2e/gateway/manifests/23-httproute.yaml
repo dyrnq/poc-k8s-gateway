@@ -1,0 +1,91 @@
+# Main HTTPRoute — one rule per routing feature the POC validates.
+#
+#   /v1/*        path prefix        → echo-v1
+#   /v2/*        path prefix        → echo-v2
+#   /split/*     weighted split      → echo-v1 (50%) / echo-v2 (50%)
+#   /hdr/*       header match        → echo-v2 when x-route: v2, else echo-v1
+#   /rewrite     URLRewrite filter   → echo-hdr, path rewritten to /v1
+#   /old         RequestRedirect     → 301 to /v1
+#
+# There is deliberately NO catch-all rule: a request that matches no
+# rule must produce a 404, which is one of the assertions.
+#
+# Rule precedence follows the Gateway API spec: the /hdr rule that adds
+# a header match is more specific than the plain /hdr rule, so it wins.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v2
+      backendRefs:
+        - name: echo-v2
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /split
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+          weight: 1
+        - name: echo-v2
+          port: 8080
+          weight: 1
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hdr
+          headers:
+            - type: Exact
+              name: x-route
+              value: v2
+      backendRefs:
+        - name: echo-v2
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hdr
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+    - matches:
+        - path:
+            type: Exact
+            value: /rewrite
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /v1
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+    - matches:
+        - path:
+            type: Exact
+            value: /old
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /v1
+            statusCode: 301

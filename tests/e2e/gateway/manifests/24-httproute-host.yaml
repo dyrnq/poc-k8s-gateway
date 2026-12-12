@@ -1,0 +1,26 @@
+# Hostname-based routing.
+#
+# A second HTTPRoute bound to the same Gateway but restricted to
+# `v2.example.com`. A request to /host/... with that Host header must
+# reach echo-v2, while the same path with any other Host must not match
+# this route (the main HTTPRoute has no /host rule) and therefore
+# returns 404.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-host
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+  hostnames:
+    - v2.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /host
+      backendRefs:
+        - name: echo-v2
+          port: 8080
