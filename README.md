@@ -156,9 +156,9 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T21 | TCP payload round-trips | TCP 负载经 Envoy 原样回到客户端（TCPRoute，L4 代理） |
 | T22 | TCP cluster has both replicas | Envoy 为 TCPRoute 建了 L4 cluster，两个副本都是 endpoint |
 | T23 | TCP external LoadBalancer access | 集群外经 k3s ServiceLB 主机端口的 TCP 回环 |
-| T24 | gRPC call routed (GRPCRoute) | gRPC 调用按 method 匹配路由到 gRPC 后端，响应里能看到后端 Pod 名 |
+| T24 | gRPC call routed (GRPCRoute) | gRPC 调用按 method 匹配路由到 v1 后端；兜底规则指向 v2，响应里的 Pod 名证明命中的是 method 匹配那条 |
 | T25 | TLS passthrough (TLSRoute) | TLS 透传：Envoy 按 SNI 选路，密文原样转发给后端由其终止 TLS |
-| T26 | proxy rollout without traffic loss | 逐个替换 Envoy 代理 Pod，全程 150 个请求零失败 |
+| T26 | proxy rollout without traffic loss | 逐个替换 Envoy 代理 Pod，全程 150 个请求零失败，Pod UID 确实变了 |
 | T27 | control plane restart self-heals | 删掉 Envoy Gateway 控制面 Pod，Gateway 重新 Programmed，流量恢复 |
 
 ---
@@ -166,6 +166,21 @@ sudo -E scripts/run-poc.sh --install-k3s
 ## 关键实现说明
 
 ### 路由拓扑
+
+Gateway 上挂了五个 listener，每条路由用 `sectionName` **显式**指定自己服务
+哪个 listener：
+
+| listener | 协议/端口 | 路由 | 后端 |
+|---|---|---|---|
+| `http` | HTTP 80 | HTTPRoute eg-poc / eg-poc-host | echo-v1 / echo-v2 / echo-hdr |
+| `https` | HTTPS 443（TLS 终止） | 同上 | 同上 |
+| `tcp` | TCP 8443 | TCPRoute eg-poc-tcp | echo-tcp（2 副本） |
+| `grpc` | HTTP 8081 | GRPCRoute eg-poc-grpc | echo-grpc-v1 / v2 |
+| `tls-passthrough` | TLS 8444（透传） | TLSRoute eg-poc-tls | echo-tls |
+
+**`sectionName` 不能省**：`parentRefs` 不带它的路由会挂到 Gateway 上所有
+允许该 kind 的 listener——HTTP listener 默认允许 GRPCRoute，于是 gRPC 的
+兜底规则会连 HTTP 请求一起接走（表现为 415）。
 
 `tests/e2e/gateway/manifests/23-httproute.yaml` 里每条 rule 对应一个能力点：
 
