@@ -732,6 +732,51 @@ case_basic_auth() {
     echo "basic auth enforced, ${POC_BASIC_AUTH_USER} forwarded to the backend"
 }
 
+# CORS, enforced by an Envoy Gateway SecurityPolicy.
+#
+# The interesting assertion is the third one: for a disallowed origin
+# the request is still answered normally (CORS is enforced by the
+# browser, not by the server rejecting the request) — what must NOT
+# happen is the Access-Control-Allow-Origin header showing up.
+case_cors() {
+    local url allowed="https://poc.example.com" denied="https://not-allowed.example.com"
+    local headers
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # 1. preflight request from an allowed origin
+    headers="$(gw_response_headers "${url}/cors" -X OPTIONS \
+        -H "Origin: ${allowed}" \
+        -H "Access-Control-Request-Method: GET")"
+    if ! grep -qi '^HTTP/.* 200' <<<"$headers"; then
+        echo "expected 200 for the preflight, got: $(head -1 <<<"$headers")"
+        return 1
+    fi
+    if ! grep -qi "^access-control-allow-origin: ${allowed}" <<<"$headers"; then
+        echo "the preflight response carries no Access-Control-Allow-Origin"
+        return 1
+    fi
+
+    # 2. an actual request from an allowed origin
+    headers="$(gw_response_headers "${url}/cors" -H "Origin: ${allowed}")"
+    if ! grep -qi "^access-control-allow-origin: ${allowed}" <<<"$headers"; then
+        echo "the response carries no Access-Control-Allow-Origin"
+        return 1
+    fi
+
+    # 3. an actual request from a disallowed origin: still 200, but no
+    #    Access-Control-Allow-Origin
+    headers="$(gw_response_headers "${url}/cors" -H "Origin: ${denied}")"
+    if ! grep -qi '^HTTP/.* 200' <<<"$headers"; then
+        echo "expected 200 for a disallowed origin, got: $(head -1 <<<"$headers")"
+        return 1
+    fi
+    if grep -qi '^access-control-allow-origin:' <<<"$headers"; then
+        echo "a disallowed origin still got an Access-Control-Allow-Origin header"
+        return 1
+    fi
+    echo "CORS enforced: allowed origin gets the header, disallowed one does not"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1159,6 +1204,7 @@ validate() {
     run_case "T26 proxy rollout without traffic loss"   case_rolling_update_no_loss
     run_case "T27 control plane restart self-heals"     case_control_plane_restart
     run_case "T28 basic auth enforced (SecurityPolicy)" case_basic_auth
+    run_case "T29 CORS enforced (SecurityPolicy)"     case_cors
 
     echo
     echo "=========================================="

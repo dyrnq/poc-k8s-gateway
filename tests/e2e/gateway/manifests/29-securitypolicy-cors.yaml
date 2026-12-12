@@ -1,0 +1,44 @@
+# CORS via an Envoy Gateway SecurityPolicy.
+#
+# The CORS filter is what a browser-facing gateway needs: it answers the
+# preflight request and adds Access-Control-Allow-Origin to the actual
+# responses — but only for the origins that are allowed.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-cors
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cors
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-cors
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-cors
+  cors:
+    allowOrigins:
+      - https://poc.example.com
+    allowMethods:
+      - GET
+      - POST
+    allowHeaders:
+      - x-poc-header
+    maxAge: 600s
