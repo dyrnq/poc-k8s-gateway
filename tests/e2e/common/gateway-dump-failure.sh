@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+#
+# tests/e2e/common/gateway-dump-failure.sh
+#
+# Dump Envoy Gateway / Gateway API state when a POC job fails. Used as
+# the "Dump on failure" step in the workflow.
+#
+# Usage:
+#   . tests/e2e/common/gateway-dump-failure.sh
+#   gateway_dump_failure [namespace] [gateway-name] [out_dir]
+#
+#   # defaults: namespace=eg-poc, gateway=eg-poc, out_dir=/tmp/eg-poc-dump
+#
+# Everything is written to $out_dir *and* echoed to stdout, so a single
+# upload-artifact step (pointing at $out_dir) captures the whole
+# post-mortem without a second step per resource.
+#
+# All kubectl calls are `|| true` because the resources may not exist
+# yet if the failure happened during the Envoy Gateway install.
+
+# Guard against double-include.
+if [[ -n "${__GATEWAY_DUMP_FAILURE_LOADED:-}" ]]; then
+    return 0 2>/dev/null || true
+fi
+__GATEWAY_DUMP_FAILURE_LOADED=1
+
+gateway_dump_failure() {
+    local ns="${1:-eg-poc}"
+    local gw="${2:-eg-poc}"
+    local out_dir="${3:-/tmp/eg-poc-dump}"
+    local eg_ns="${EG_NAMESPACE:-envoy-gateway-system}"
+
+    mkdir -p "$out_dir"
+
+    _dump() {
+        local file="$1"; shift
+        echo
+        echo "=== ${file} ==="
+        "$@" > "${out_dir}/${file}" 2>&1 || true
+        cat "${out_dir}/${file}"
+    }
+
+    _dump "nodes.txt" kubectl get nodes -o wide
+    _dump "eg-pods.txt" kubectl -n "$eg_ns" get pods -o wide
+    _dump "eg-deployment.txt" kubectl -n "$eg_ns" get deploy,svc -o wide
+    _dump "eg-controller.log" \
+        kubectl -n "$eg_ns" logs deployment/envoy-gateway --tail=200
+    _dump "poc-pods.txt" kubectl -n "$ns" get pods -o wide
+    _dump "poc-services.txt" kubectl -n "$ns" get svc,endpoints -o wide
+    _dump "gatewayclass.yaml" kubectl -n "$ns" get gatewayclass "$gw" -o yaml
+    _dump "gateway.yaml" kubectl -n "$ns" get gateway "$gw" -o yaml
+    _dump "httproute.yaml" kubectl -n "$ns" get httproute -o yaml
+    _dump "envoyproxy.yaml" kubectl -n "$ns" get envoyproxy -o yaml
+    _dump "events.txt" kubectl -n "$ns" get events --sort-by=.lastTimestamp
+
+    # Envoy proxy logs — the actual reason a request failed (upstream
+    # connection refused, TLS handshake error, no healthy upstream).
+    local envoy_pods
+    envoy_pods="$(kubectl -n "$ns" get pods \
+        -l gateway.envoyproxy.io/owning-gateway-name="$gw" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
+    for pod in $envoy_pods; do
+        _dump "envoy-${pod}.log" kubectl -n "$ns" logs "$pod" --tail=200
+    done
+
+    # Envoy's own view of the configuration it was given (routes,
+    # clusters, listeners). Fetched through the admin endpoint via a
+    # port-forward so no in-container tooling is required.
+    local envoy_pod
+    envoy_pod="$(echo "$envoy_pods" | awk '{print $1}')"
+    if [ -n "$envoy_pod" ]; then
+        echo
+        echo "=== envoy-config-dump.json ==="
+        kubectl -n "$ns" port-forward "pod/${envoy_pod}" 19000:19000 >/dev/null 2>&1 &
+        local pf_pid=$!
+        sleep 3
+        curl -fsS --max-time 20 http://127.0.0.1:19000/config_dump \
+            > "${out_dir}/envoy-config-dump.json" 2>&1 || true
+        head -c 20000 "${out_dir}/envoy-config-dump.json" 2>/dev/null
+        kill "$pf_pid" >/dev/null 2>&1 || true
+        wait "$pf_pid" >/dev/null 2>&1 || true
+    fi
+
+    echo
+    echo "=== dump written to ${out_dir} ==="
+    ls -la "$out_dir"
+}
+
+# Direct invocation dispatch (when not sourced).
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    set -euo pipefail
+    gateway_dump_failure "$@"
+fi
