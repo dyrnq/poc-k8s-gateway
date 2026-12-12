@@ -1,0 +1,97 @@
+# Retry, enforced by an Envoy Gateway BackendTrafficPolicy.
+#
+# The backend fails the first request with a 503 and answers normally
+# from then on: socat keeps a marker file in the container, the first
+# invocation creates it and replies 503, every later one replies 200.
+#
+# The BackendTrafficPolicy retries on 5xx, so Envoy re-sends the request
+# and the client sees a 200 — without the policy the client would get
+# the 503.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-flaky
+  namespace: eg-poc
+  labels:
+    app: echo-flaky
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-flaky
+  template:
+    metadata:
+      labels:
+        app: echo-flaky
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            - 'SYSTEM:"test -f /tmp/failed && printf ''HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'' || (touch /tmp/failed; printf ''HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n'')"'
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-flaky
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-flaky
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-flaky
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /flaky
+      backendRefs:
+        - name: echo-flaky
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-retry
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-flaky
+  retry:
+    numRetries: 2
+    retryOn:
+      triggers:
+        - 5xx

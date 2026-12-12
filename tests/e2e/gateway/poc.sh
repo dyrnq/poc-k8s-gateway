@@ -277,7 +277,7 @@ wait_for_workloads() {
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
         deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp \
         deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls \
-        deployment/echo-slow --timeout=180s || rc=1
+        deployment/echo-slow deployment/echo-flaky --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -869,6 +869,30 @@ case_request_timeout() {
     echo "the request timed out after ${elapsed}ms (the backend needs 5s)"
 }
 
+
+# Retry, enforced by a BackendTrafficPolicy.
+#
+# The backend answers the first request with a 503 and every later one
+# with a 200. With the retry policy the client must see the 200 — the
+# first attempt is known to fail, so a 200 can only come from a retry.
+case_retry() {
+    local url code body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" --         curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "${url}/flaky" 2>/dev/null)"
+    body="$(gw_request "${url}/flaky" >/dev/null 2>&1; printf '%s' "$REQ_BODY")"
+
+    if [ "$code" != "200" ]; then
+        echo "expected 200 after the retry, got ${code}"
+        return 1
+    fi
+    if ! grep -q "ok" <<<"$body"; then
+        echo "unexpected body: $(printf '%s' "$body" | head -1)"
+        return 1
+    fi
+    echo "the first attempt failed with 503, the retry succeeded"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1300,6 +1324,7 @@ validate() {
     run_case "T30 direct response (HTTPRouteFilter)" case_direct_response
     run_case "T31 response headers modified (filter)"  case_response_header_modifier
     run_case "T32 request timeout (BackendTrafficPolicy)" case_request_timeout
+    run_case "T33 retry on 5xx (BackendTrafficPolicy)"  case_retry
 
     echo
     echo "=========================================="
