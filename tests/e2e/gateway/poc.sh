@@ -91,7 +91,11 @@ REQ_ERROR=""
 #
 # `curl -w` appends the status code to the body; the marker keeps the
 # two apart even when the body is empty or contains newlines.
-CODE_MARKER="%%EGPOC_CODE%%"
+#
+# The marker must NOT contain a "%": curl's -w treats "%%" as an
+# escaped percent sign and writes a single "%", which would silently
+# change the marker and break the split.
+CODE_MARKER="__EGPOC_CODE__"
 
 # In-cluster request through the gateway Service (kube-proxy path).
 #
@@ -306,7 +310,7 @@ case_path_prefix_routing() {
         echo "expected 200 for /v1, got ${REQ_CODE}"
         return 1
     fi
-    if ! printf '%s' "$REQ_BODY" | grep -q "backend-v1"; then
+    if ! grep -q "backend-v1" <<<"$REQ_BODY"; then
         echo "expected body 'backend-v1' for /v1, got: $(printf '%s' "$REQ_BODY" | head -2)"
         return 1
     fi
@@ -316,7 +320,7 @@ case_path_prefix_routing() {
         echo "expected 200 for /v2, got ${REQ_CODE}"
         return 1
     fi
-    if ! printf '%s' "$REQ_BODY" | grep -q "backend-v2"; then
+    if ! grep -q "backend-v2" <<<"$REQ_BODY"; then
         echo "expected body 'backend-v2' for /v2, got: $(printf '%s' "$REQ_BODY" | head -2)"
         return 1
     fi
@@ -329,13 +333,13 @@ case_header_match_routing() {
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
     gw_request "${url}/hdr/x" -H "x-route: v2" || true
-    if [ "$REQ_CODE" != "200" ] || ! printf '%s' "$REQ_BODY" | grep -q "backend-v2"; then
+    if [ "$REQ_CODE" != "200" ] || ! grep -q "backend-v2" <<<"$REQ_BODY"; then
         echo "expected backend-v2 for /hdr with x-route:v2, got ${REQ_CODE} $(printf '%s' "$REQ_BODY" | head -1)"
         return 1
     fi
 
     gw_request "${url}/hdr/x" -H "x-route: v1" || true
-    if [ "$REQ_CODE" != "200" ] || ! printf '%s' "$REQ_BODY" | grep -q "backend-v1"; then
+    if [ "$REQ_CODE" != "200" ] || ! grep -q "backend-v1" <<<"$REQ_BODY"; then
         echo "expected backend-v1 for /hdr with x-route:v1, got ${REQ_CODE} $(printf '%s' "$REQ_BODY" | head -1)"
         return 1
     fi
@@ -392,7 +396,7 @@ case_hostname_routing() {
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
     gw_request "${url}/host/x" -H "Host: v2.example.com" || true
-    if [ "$REQ_CODE" != "200" ] || ! printf '%s' "$REQ_BODY" | grep -q "backend-v2"; then
+    if [ "$REQ_CODE" != "200" ] || ! grep -q "backend-v2" <<<"$REQ_BODY"; then
         echo "expected backend-v2 for Host: v2.example.com, got ${REQ_CODE} $(printf '%s' "$REQ_BODY" | head -1)"
         return 1
     fi
@@ -415,7 +419,7 @@ case_url_rewrite_filter() {
         echo "expected 200 for /rewrite, got ${REQ_CODE}"
         return 1
     fi
-    if ! printf '%s' "$REQ_BODY" | grep -q "path=/v1"; then
+    if ! grep -q "path=/v1" <<<"$REQ_BODY"; then
         echo "expected the backend to see path=/v1, got: $(printf '%s' "$REQ_BODY" | head -1)"
         return 1
     fi
@@ -436,7 +440,7 @@ case_header_propagation_to_backend() {
         return 1
     fi
     echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
-    if ! printf '%s' "$REQ_BODY" | grep -q "probe=poc-probe-42"; then
+    if ! grep -q "probe=poc-probe-42" <<<"$REQ_BODY"; then
         echo "expected the backend to see probe=poc-probe-42"
         return 1
     fi
@@ -456,7 +460,7 @@ case_request_redirect_filter() {
 
     headers="$(gw_response_headers "${url}/old")"
     echo "${headers}" | head -5 | sed 's/^/    /'
-    if ! printf '%s' "${headers}" | grep -qi "^location:.*/v1"; then
+    if ! grep -qi "^location:.*/v1" <<<"${headers}"; then
         echo "expected a Location header pointing at /v1"
         return 1
     fi
@@ -486,7 +490,7 @@ case_https_listener() {
         echo "expected 200 over HTTPS, got ${REQ_CODE}"
         return 1
     fi
-    if ! printf '%s' "$REQ_BODY" | grep -q "backend-v1"; then
+    if ! grep -q "backend-v1" <<<"$REQ_BODY"; then
         echo "expected body 'backend-v1' over HTTPS, got: $(printf '%s' "$REQ_BODY" | head -2)"
         return 1
     fi
@@ -545,9 +549,9 @@ case_access_log_emitted() {
     local i
     for i in $(seq 1 10); do
         logs="$(kubectl -n "$pod_ns" logs "$pod" -c envoy --tail=200 2>/dev/null)"
-        if printf '%s' "$logs" | grep -q "$marker"; then
+        if grep -q "$marker" <<<"$logs"; then
             echo "access log entry:"
-            printf '%s' "$logs" | grep "$marker" | tail -1 | sed 's/^/    /'
+            grep "$marker" <<<"$logs" | tail -1 | sed 's/^/    /'
             return 0
         fi
         sleep 2
@@ -572,12 +576,12 @@ case_prometheus_metrics() {
     kill "$pf_pid" >/dev/null 2>&1 || true
     wait "$pf_pid" >/dev/null 2>&1 || true
 
-    if printf '%s' "$out" | grep -q "envoy_cluster_upstream_rq_total"; then
-        printf '%s' "$out" | grep "envoy_cluster_upstream_rq_total" | head -3 | sed 's/^/    /'
+    if grep -q "envoy_cluster_upstream_rq_total" <<<"$out"; then
+        grep -m3 "envoy_cluster_upstream_rq_total" <<<"$out" | sed 's/^/    /'
         return 0
     fi
-    if printf '%s' "$out" | grep -q "envoy_http_downstream_rq_total"; then
-        printf '%s' "$out" | grep "envoy_http_downstream_rq_total" | head -3 | sed 's/^/    /'
+    if grep -q "envoy_http_downstream_rq_total" <<<"$out"; then
+        grep -m3 "envoy_http_downstream_rq_total" <<<"$out" | sed 's/^/    /'
         return 0
     fi
     echo "no Envoy request counters found on /stats/prometheus"

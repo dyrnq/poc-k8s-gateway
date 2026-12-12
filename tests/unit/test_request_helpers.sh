@@ -6,11 +6,43 @@
 # the body/status-code split must survive empty bodies, multi-line
 # bodies and failed requests.
 #
+# The fake kubectl emulates `curl -w` faithfully, including the "%%"
+# escaping — that escaping is what broke the split once already: curl
+# writes a single "%" for "%%", so a marker containing "%%" silently
+# changes on the wire and every status code degrades to "000".
+#
 #   bash tests/unit/test_request_helpers.sh
 
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+FAKEBIN="$(mktemp -d)"
+FAKE_DIR="$(mktemp -d)"
+export PATH="${FAKEBIN}:${PATH}"
+export FAKE_DIR
+
+cleanup() {
+    rm -rf "$FAKEBIN" "$FAKE_DIR"
+}
+trap cleanup EXIT
+
+cat > "${FAKEBIN}/kubectl" <<'FAKE'
+#!/usr/bin/env bash
+# Fake kubectl: emulates `curl -sS -w '\n<marker>%{http_code}'`.
+#
+# curl collapses "%%" into a literal "%" in the -w format string, so
+# the marker is printed through the same transformation.
+body="$(cat "$FAKE_DIR/body")"
+code="$(cat "$FAKE_DIR/code")"
+marker="$(cat "$FAKE_DIR/marker")"
+
+printf '%s' "$body"
+printf '\n'
+printf '%s' "$marker" | sed 's/%%/%/g'
+printf '%s' "$code"
+exit 0
+FAKE
+chmod +x "${FAKEBIN}/kubectl"
 
 # shellcheck source=../e2e/gateway/poc.sh
 . "${REPO_ROOT}/tests/e2e/gateway/poc.sh"
@@ -26,7 +58,7 @@ check() {
     fi
 }
 
-MARK="%%EGPOC_CODE%%"
+MARK="$CODE_MARKER"
 
 echo "== single line body =="
 _split_response "hello${MARK}200"
@@ -58,6 +90,52 @@ echo "== empty response =="
 _split_response ""
 check "code falls back to 000" "000" "$REQ_CODE"
 check "body is empty" "" "$REQ_BODY"
+
+echo "== a marker containing %% does not survive curl (why the marker has none) =="
+# curl writes a single "%" for "%%", so the marker changes on the wire
+# and the split silently degrades to "000" for every response.
+broken_marker="%%EGPOC_CODE%%"
+_split_response "hello${broken_marker}200"
+check "a percent marker breaks the split" "000" "$REQ_CODE"
+
+echo "== the marker must survive curl's -w escaping =="
+# A "%" in the marker would be rewritten by curl, so the split would
+# never match and every status code would silently become "000".
+check "marker contains no percent sign" "" "$(printf '%s' "$CODE_MARKER" | tr -d -c '%')"
+
+# The full path: a response as curl would really write it.
+printf 'backend-v1' > "${FAKE_DIR}/body"
+printf '200' > "${FAKE_DIR}/code"
+printf '%s' "$CODE_MARKER" > "${FAKE_DIR}/marker"
+out="$(kubectl -n eg-poc exec poc-client -- curl -sS "${FAKE_DIR}/body")"
+_split_response "$out"
+check "code parsed from a real curl-style response" "200" "$REQ_CODE"
+check "body parsed from a real curl-style response" "backend-v1" "$REQ_BODY"
+
+echo "== a large body must not break the split =="
+# The Prometheus endpoint answers with hundreds of KB — bigger than the
+# pipe buffer, which is where a `printf | grep -q` pipeline would die
+# with SIGPIPE and (under pipefail) look like a failure.
+head -c 200000 /dev/zero | tr '\0' 'x' > "${FAKE_DIR}/body"
+printf '200' > "${FAKE_DIR}/code"
+out="$(kubectl -n eg-poc exec poc-client -- curl -sS "${FAKE_DIR}/body")"
+_split_response "$out"
+check "code parsed from a large response" "200" "$REQ_CODE"
+
+echo "== grep -q on a large input must not look like a failure =="
+big="$(head -c 200000 /dev/zero | tr '\0' 'x')"
+if grep -q "needle" <<<"$big"; then
+    echo "  FAIL large input should not match"
+    fail=$((fail + 1))
+else
+    echo "  ok   large input does not match"
+fi
+if grep -q "needle" <<<"${big}needle"; then
+    echo "  ok   large input with a match is found"
+else
+    echo "  FAIL large input with a match was not found"
+    fail=$((fail + 1))
+fi
 
 echo
 if [ "$fail" -eq 0 ]; then
