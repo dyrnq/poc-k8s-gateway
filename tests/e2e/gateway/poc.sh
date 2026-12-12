@@ -1185,13 +1185,19 @@ case_tls_passthrough() {
     if ! grep -q "tls-check" <<<"$out"; then
         echo "the request did not reach the TLS backend"
         # Show what Envoy saw: did the connection arrive at the
-        # passthrough listener, and did it reach the route's cluster?
+        # passthrough listener, which endpoints does the route's cluster
+        # know about, and did the upstream connection happen?
         echo "--- envoy counters ---"
         envoy_admin_get "/stats?filter=tlsroute" 2>/dev/null |
-            grep -E "cx_total|rq_total|upstream_cx" | head -6
-        echo "--- listener counters ---"
+            grep -E "upstream_cx_total|upstream_cx_connect_fail|upstream_cx_destroy"
         envoy_admin_get "/stats?filter=listener" 2>/dev/null |
-            grep -E "8444" | head -6
+            grep -E "8444.*(downstream_cx_total|downstream_cx_destroy)"
+        echo "--- cluster endpoints ---"
+        envoy_admin_get "/clusters?format=json" 2>/dev/null |
+            jq -r '.[] | select(.name | startswith("tlsroute/")) |
+                   .name as $n |
+                   (.host_statuses // [])[] |
+                   "\($n) -> \(.address.socket_address.address):\(.address.socket_address.port_value)"'
         return 1
     fi
     if ! grep -qi "tls" <<<"$out"; then

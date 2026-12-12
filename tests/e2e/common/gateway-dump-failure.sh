@@ -87,7 +87,10 @@ gateway_dump_failure() {
         kubectl -n "$envoy_ns" port-forward "pod/${envoy_pod}" 19000:19000 >/dev/null 2>&1 &
         local pf_pid=$!
         sleep 3
-        curl -fsS --max-time 20 http://127.0.0.1:19000/config_dump \
+        # include_eds adds the resolved endpoints of every cluster —
+        # without them a post-mortem cannot tell which pod a route
+        # actually pointed at.
+        curl -fsS --max-time 20 "http://127.0.0.1:19000/config_dump?include_eds" \
             > "${out_dir}/envoy-config-dump.json" 2>&1 || true
         head -c 20000 "${out_dir}/envoy-config-dump.json" 2>/dev/null
         kill "$pf_pid" >/dev/null 2>&1 || true
