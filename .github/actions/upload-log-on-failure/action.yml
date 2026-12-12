@@ -1,0 +1,21 @@
+name: 'Upload log on failure'
+description: >-
+  Upload a log file to GHA artifacts only on job failure. Keeps the
+  workflow readable and makes sure a failed run always ships its
+  post-mortem material.
+inputs:
+  name:
+    description: 'artifact name'
+    required: true
+  path:
+    description: 'log file or directory path'
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: warn

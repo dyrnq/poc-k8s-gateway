@@ -1,0 +1,133 @@
+name: Envoy Gateway POC
+
+# End-to-end validation of Envoy Gateway on a real Kubernetes cluster.
+#
+# The cluster is a throwaway k3s installed by the job itself (same
+# pattern as mntrs' CSI e2e jobs): a fresh cluster per run means the
+# result only depends on the code in this repository, not on the state
+# of a long-lived cluster.
+#
+#   k3s ──► Envoy Gateway (Helm) ──► Gateway API objects ──► 20 assertions
+#
+# The k3s install step is shared with mntrs' setup-k3s-test-env action.
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'README.md'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - '.github/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'README.md'
+  workflow_dispatch:
+    inputs:
+      eg_version:
+        description: 'Envoy Gateway version to test'
+        required: false
+        default: 'v1.10.1'
+  schedule:
+    # weekly regression sweep
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eg-poc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  envoy-gateway-poc:
+    name: k3s + Envoy Gateway POC
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      KUBECONFIG: /tmp/kubeconfig
+      EG_VERSION: ${{ inputs.eg_version || 'v1.10.1' }}
+      EG_NAMESPACE: envoy-gateway-system
+      POC_NAMESPACE: eg-poc
+      POC_GATEWAY: eg-poc
+      POC_GATEWAYCLASS: eg-poc
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fast feedback: the parsing helpers are unit tested without a
+      # cluster, so a broken status parser fails in seconds instead of
+      # after the whole k3s + Envoy Gateway setup.
+      - name: Run offline unit tests
+        run: bash tests/unit/run.sh
+
+      # Installs k3s (pinned version), writes the kubeconfig to
+      # /tmp/kubeconfig and ~/.kube/config, and installs Helm.
+      - uses: ./.github/actions/setup-k3s-test-env
+        with:
+          retries: '3'
+          kubeconfig: /tmp/kubeconfig
+          version: 'v1.36.5+k3s1'
+
+      - name: Show cluster info
+        run: |
+          kubectl cluster-info
+          kubectl get nodes -o wide
+          kubectl version
+
+      # Envoy Gateway control plane + Gateway API / Envoy Gateway CRDs.
+      - name: Install Envoy Gateway
+        run: |
+          . tests/e2e/common/install-envoy-gateway.sh
+          install_envoy_gateway "${EG_VERSION}" "${EG_NAMESPACE}"
+          helm --namespace "${EG_NAMESPACE}" list
+
+      # Applies the Gateway API objects and runs the assertion matrix.
+      # The POC script exits non-zero when any assertion fails.
+      - name: Run Envoy Gateway POC
+        run: |
+          set +e
+          bash tests/e2e/gateway/poc.sh all 2>&1 | tee /tmp/eg-poc.log
+          SCRIPT_EXIT=${PIPESTATUS[0]}
+          echo "=== poc.sh exit code: ${SCRIPT_EXIT} ==="
+          exit "${SCRIPT_EXIT}"
+
+      # Post-mortem: the state of every Gateway API object, the Envoy
+      # proxy logs and the Envoy config dump. Runs on success as well —
+      # the config dump is the fastest way to see what Envoy actually
+      # was told to do.
+      - name: Dump Envoy Gateway state
+        if: always()
+        run: |
+          . tests/e2e/common/gateway-dump-failure.sh
+          gateway_dump_failure "${POC_NAMESPACE}" "${POC_GATEWAY}" /tmp/eg-poc-dump
+
+      - name: Upload POC log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eg-poc-log
+          path: /tmp/eg-poc.log
+          if-no-files-found: warn
+
+      - name: Upload Envoy Gateway state dump
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eg-poc-dump
+          path: /tmp/eg-poc-dump
+          if-no-files-found: warn
+
+      # The cluster is thrown away with the runner, but the Helm release
+      # and the namespace are removed explicitly so a failure cannot
+      # leave a half-installed control plane behind.
+      - name: Cleanup
+        if: always()
+        run: |
+          . tests/e2e/common/ci-cleanup.sh
+          cleanup_envoy_gateway_poc "${POC_NAMESPACE}" "${EG_NAMESPACE}"
