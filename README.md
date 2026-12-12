@@ -1,7 +1,9 @@
 # poc-k8s-gateway — Envoy Gateway on Kubernetes 完整 POC 验证
 
+[![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
+
 在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 20 条断言把
-Gateway API 的核心能力逐条验证一遍。
+Gateway API 的核心能力逐条验证一遍。整条流水线约 1-2 分钟跑完。
 
 CI 流水线参考了 [mntrs](../mntrs) 项目中 `workflow` 的 **k3s 部分**：
 每次运行都新建一个一次性的 k3s 集群，安装控制面，跑完整验证矩阵，
@@ -217,6 +219,29 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
   `kubectl -n kube-system get ds svclb-<svc>` 看就绪副本。
 - **加权分流不均** → Envoy 用的是加权轮询，连接复用会让前若干个请求分布不均，
   断言用了 ±20 个百分点的容差。
+
+### 写这个 POC 时真正踩到的坑
+
+前三个坑每个都让整条流水线在 setup 阶段就失败，第四个让 10 条断言集体返回
+`000`，但网关本身完全正常——排查时先分清"网关坏了"还是"测量代码坏了"。
+
+1. **Envoy 代理资源不在 Gateway 的命名空间里**。Envoy Gateway 默认把代理
+   Deployment/Service 建在控制器命名空间（`envoy-gateway-system`），
+   `kubectl get deploy -n eg-poc -l ...` 永远是空的。仓库里的
+   `envoy_proxy_namespace()` 会两个命名空间都探测，Service DNS 名、Pod 日志、
+   port-forward、LB 地址都基于它算出来的 `<namespace>/<name>`。
+2. **`curl -w` 会把 `%%` 转义成一个 `%`**。用 `%%MARKER%%` 做响应体/状态码
+   分隔符的话，标记在链路上被改写，sed 匹配不上，所有状态码退化成 `000`。
+   标记里不能有 `%`。
+3. **`set -o pipefail` + `printf | grep -q` 会误判**。grep 命中后立刻关闭管道，
+   printf 收到 SIGPIPE(141)，pipefail 把整条管道判成失败——Prometheus 指标有
+   几百 KB，正好超过管道缓冲区，于是"指标存在"被报成"指标不存在"。改用
+   herestring（`grep -q "pat" <<<"$var"`）就没有管道，也就没有信号。
+4. **shell 里 0 才是成功**。`local ok=1` 之后 `return $ok` 会把"全部就绪"
+   报成失败——而它只表现为"setup 提前退出"，不看日志很难定位。
+
+前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
+集群搭好。
 
 ---
 
