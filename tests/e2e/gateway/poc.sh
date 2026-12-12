@@ -277,7 +277,7 @@ wait_for_workloads() {
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
         deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp \
         deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls \
-        deployment/echo-slow deployment/echo-flaky --timeout=180s || rc=1
+        deployment/echo-slow deployment/echo-flaky deployment/echo-hash --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -893,6 +893,39 @@ case_retry() {
     echo "the first attempt failed with 503, the retry succeeded"
 }
 
+
+# Consistent hashing (session stickiness), enforced by a
+# BackendTrafficPolicy.
+#
+# The backend has two replicas and reports which one answered. Every
+# request carrying the same x-poc-hash value must land on the same
+# replica — that is the guarantee the policy makes.
+#
+# The reverse is deliberately NOT asserted: two different hash values
+# may well hash to the same replica, and with two replicas that is
+# likely. "Same key → same replica" is what the policy promises.
+case_consistent_hash() {
+    local url marker body pod first="" i
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    marker="poc-hash-$$"
+
+    for i in $(seq 1 10); do
+        body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" --             curl -sS --max-time 10 -H "x-poc-hash: ${marker}" "${url}/hash" 2>/dev/null)"
+        pod="$(printf '%s' "$body" | jq -r '.pod // .Context.pod // empty' 2>/dev/null)"
+        if [ -z "$pod" ]; then
+            echo "no pod name in the response: $(printf '%s' "$body" | head -c 200)"
+            return 1
+        fi
+        if [ -z "$first" ]; then
+            first="$pod"
+        elif [ "$pod" != "$first" ]; then
+            echo "the same hash value landed on two replicas (${first} vs ${pod})"
+            return 1
+        fi
+    done
+    echo "all 10 requests with the same hash value went to ${first}"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1325,6 +1358,7 @@ validate() {
     run_case "T31 response headers modified (filter)"  case_response_header_modifier
     run_case "T32 request timeout (BackendTrafficPolicy)" case_request_timeout
     run_case "T33 retry on 5xx (BackendTrafficPolicy)"  case_retry
+    run_case "T34 consistent hash (BackendTrafficPolicy)" case_consistent_hash
 
     echo
     echo "=========================================="

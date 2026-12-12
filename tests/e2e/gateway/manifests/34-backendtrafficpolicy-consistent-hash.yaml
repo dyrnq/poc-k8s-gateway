@@ -1,0 +1,103 @@
+# Consistent hashing (session stickiness), enforced by an Envoy Gateway
+# BackendTrafficPolicy.
+#
+# The backend has two replicas and uses the Gateway API conformance echo
+# image: its HTTP response is a JSON document that contains the pod
+# name, so the test can tell which replica answered.
+#
+# The hash is taken from the x-poc-hash request header, so every request
+# carrying the same value has to land on the same replica.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-hash
+  namespace: eg-poc
+  labels:
+    app: echo-hash
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: echo-hash
+  template:
+    metadata:
+      labels:
+        app: echo-hash
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-hash
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-hash
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 3000
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hash
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hash
+      backendRefs:
+        - name: echo-hash
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-consistent-hash
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-hash
+  loadBalancer:
+    type: ConsistentHash
+    consistentHash:
+      type: Headers
+      headers:
+        - name: x-poc-hash
