@@ -86,6 +86,19 @@ install_envoy_gateway() {
     kubectl --namespace "$namespace" wait --timeout=5m \
         deployment/envoy-gateway --for=condition=Available
 
+    # Apply the Envoy Gateway CRD bundle from the release.
+    #
+    # The published chart ships most of the Envoy Gateway CRDs, but the
+    # v1.10.1 chart is missing the HTTPRouteFilter one — applying an
+    # HTTPRouteFilter then fails with "no matches for kind". The
+    # release asset is the authoritative CRD set for that release and
+    # applying it is idempotent, so it fills the gap and repairs any
+    # other one.
+    echo "=== applying the Envoy Gateway CRD bundle ==="
+    curl -fsSL --retry 3 --retry-delay 5 \
+        "https://github.com/envoyproxy/gateway/releases/download/${version}/envoy-gateway-crds.yaml" |
+        kubectl apply --server-side --force-conflicts -f - >/dev/null
+
     # CRDs are installed by Helm as a separate pass; wait until the API
     # server reports them Established, otherwise the first `kubectl apply`
     # of a Gateway/HTTPRoute fails with "no matches for kind".
