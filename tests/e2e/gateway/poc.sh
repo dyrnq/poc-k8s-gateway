@@ -42,6 +42,7 @@ POC_GRPC_PORT="${POC_GRPC_PORT:-8081}"
 POC_TLS_PORT="${POC_TLS_PORT:-8444}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
+POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
 EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -775,8 +776,13 @@ case_tcp_external_access() {
 # the gRPC server reflection service, so no .proto file is needed. The
 # image is distroless (no shell), so it runs as a one-shot pod instead
 # of a long-lived client container.
+#
+# The pod is created, waited for and then read with `kubectl logs`
+# rather than `kubectl run --rm -i`: with --rm, kubectl's own
+# "pod deleted" notice lands in the same stream as the pod's output,
+# and a failing call would be indistinguishable from an empty one.
 case_grpc_route() {
-    local ref host pod out
+    local ref host pod out phase
     ref="$(envoy_service_ref "$POC_GATEWAY")" || { echo "gateway service not found"; return 1; }
     host="${ref#*/}.${ref%%/*}.svc.cluster.local"
 
@@ -784,13 +790,35 @@ case_grpc_route() {
         -o jsonpath='{.items[0].metadata.name}')"
     [ -n "$pod" ] || { echo "no gRPC backend pod found"; return 1; }
 
-    kubectl -n "$POC_NAMESPACE" delete pod grpc-probe --ignore-not-found >/dev/null 2>&1
-    out="$(kubectl -n "$POC_NAMESPACE" run grpc-probe --rm -i --restart=Never \
+    kubectl -n "$POC_NAMESPACE" delete pod "$POC_GRPC_PROBE" --ignore-not-found >/dev/null 2>&1
+    kubectl -n "$POC_NAMESPACE" run "$POC_GRPC_PROBE" --restart=Never \
         --image="$POC_GRPC_IMAGE" -- \
         -plaintext -d '{}' "${host}:${POC_GRPC_PORT}" \
-        gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/Echo 2>/dev/null)"
-    echo "response: $(printf '%s' "$out" | head -3 | tr '\n' '|')"
+        gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/Echo >/dev/null 2>&1 || {
+        echo "could not start the grpcurl probe pod"
+        return 1
+    }
 
+    # Wait for the probe to finish (either way).
+    local i
+    for i in $(seq 1 30); do
+        phase="$(kubectl -n "$POC_NAMESPACE" get pod "$POC_GRPC_PROBE" \
+            -o jsonpath='{.status.phase}' 2>/dev/null)"
+        case "$phase" in
+            Succeeded|Failed) break ;;
+        esac
+        sleep 2
+    done
+
+    out="$(kubectl -n "$POC_NAMESPACE" logs "$POC_GRPC_PROBE" 2>&1)"
+    kubectl -n "$POC_NAMESPACE" delete pod "$POC_GRPC_PROBE" --ignore-not-found >/dev/null 2>&1
+
+    echo "phase=${phase} response: $(printf '%s' "$out" | head -5 | tr '\n' '|')"
+
+    if [ "$phase" != "Succeeded" ]; then
+        echo "the grpcurl probe pod did not succeed"
+        return 1
+    fi
     if [ -z "$out" ]; then
         echo "the gRPC call returned nothing"
         return 1
@@ -919,20 +947,30 @@ envoy_ready_pods() {
 # keeps serving with the configuration it already has, and the new
 # controller picks the Gateway back up.
 case_control_plane_restart() {
-    local old_pod new_pod url code
+    local old_pod new_pod url code i
     old_pod="$(kubectl -n "$EG_NAMESPACE" get pod -l control-plane=envoy-gateway \
         -o jsonpath='{.items[0].metadata.name}')"
     [ -n "$old_pod" ] || { echo "no Envoy Gateway controller pod found"; return 1; }
     echo "deleting the controller pod ${old_pod}"
 
     kubectl -n "$EG_NAMESPACE" delete pod "$old_pod" --wait=false >/dev/null 2>&1
-    kubectl -n "$EG_NAMESPACE" wait --for=condition=Ready \
-        pod -l control-plane=envoy-gateway --timeout=180s >/dev/null || {
-        echo "the controller did not come back"
+
+    # Poll for a Ready controller pod instead of `kubectl wait -l ...`:
+    # kubectl wait resolves the label selector once, at the start, and
+    # then fails with "not found" when the pod it is waiting for is
+    # replaced — which is exactly what happens here.
+    new_pod=""
+    for i in $(seq 1 90); do
+        new_pod="$(kubectl -n "$EG_NAMESPACE" get pod -l control-plane=envoy-gateway -o json 2>/dev/null |
+            jq -r '[.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name] | first // empty')"
+        [ -n "$new_pod" ] && break
+        sleep 2
+    done
+    if [ -z "$new_pod" ]; then
+        echo "no Ready controller pod came back"
+        kubectl -n "$EG_NAMESPACE" get pods -o wide
         return 1
-    }
-    new_pod="$(kubectl -n "$EG_NAMESPACE" get pod -l control-plane=envoy-gateway \
-        -o jsonpath='{.items[0].metadata.name}')"
+    fi
     echo "controller is back as ${new_pod}"
     if [ "$new_pod" = "$old_pod" ]; then
         echo "the controller pod was not replaced"
