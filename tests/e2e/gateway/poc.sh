@@ -1,0 +1,684 @@
+#!/usr/bin/env bash
+#
+# tests/e2e/gateway/poc.sh
+#
+# End-to-end validation of an Envoy Gateway deployment on Kubernetes.
+#
+# The script has two phases:
+#
+#   setup    — create the TLS secret, apply the manifests, wait until
+#              Envoy Gateway has programmed the Gateway and the proxy
+#              fleet is serving traffic.
+#   validate — run the assertion matrix against the running gateway.
+#
+# Running it without arguments does setup + validate.
+#
+# Every assertion is recorded; the script keeps going after a failure
+# so a single run reports *all* broken behaviours instead of only the
+# first one. The exit code is 0 only when every case passed.
+#
+# Environment:
+#   POC_NAMESPACE     namespace with the POC objects   (default: eg-poc)
+#   POC_GATEWAY       Gateway name                     (default: eg-poc)
+#   POC_GATEWAYCLASS  GatewayClass name                (default: eg-poc)
+#   POC_CLIENT        in-cluster curl pod name         (default: poc-client)
+#   EG_NAMESPACE      Envoy Gateway namespace          (default: envoy-gateway-system)
+#   KUBECONFIG        kubeconfig path (optional)
+
+set -uo pipefail
+
+POC_NAMESPACE="${POC_NAMESPACE:-eg-poc}"
+POC_GATEWAY="${POC_GATEWAY:-eg-poc}"
+POC_GATEWAYCLASS="${POC_GATEWAYCLASS:-eg-poc}"
+POC_ROUTE="${POC_ROUTE:-eg-poc}"
+POC_ROUTE_HOST="${POC_ROUTE_HOST:-eg-poc-host}"
+POC_CLIENT="${POC_CLIENT:-poc-client}"
+EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MANIFESTS_DIR="${SCRIPT_DIR}/manifests"
+
+# shellcheck source=../common/wait-for-gateway.sh
+. "${SCRIPT_DIR}/../common/wait-for-gateway.sh"
+
+# ---------------------------------------------------------------------------
+# Test framework
+# ---------------------------------------------------------------------------
+
+PASS_COUNT=0
+FAIL_COUNT=0
+RESULTS=()
+
+record() {
+    local status="$1" name="$2" detail="${3:-}"
+    if [ "$status" = "PASS" ]; then
+        PASS_COUNT=$((PASS_COUNT + 1))
+        RESULTS+=("PASS  ${name}${detail:+ — ${detail}}")
+        echo "  ✅ ${name}${detail:+ — ${detail}}"
+    else
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        RESULTS+=("FAIL  ${name}${detail:+ — ${detail}}")
+        echo "  ❌ ${name}${detail:+ — ${detail}}"
+    fi
+}
+
+# run_case <name> <function> [args...]
+run_case() {
+    local name="$1"; shift
+    echo
+    echo "--- ${name} ---"
+    local output
+    output="$("$@" 2>&1)"
+    local rc=$?
+    echo "${output}" | sed 's/^/    /'
+    if [ $rc -eq 0 ]; then
+        record PASS "$name"
+    else
+        record FAIL "$name" "$(echo "${output}" | tail -1)"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Request helpers
+# ---------------------------------------------------------------------------
+
+REQ_CODE=""
+REQ_BODY=""
+REQ_ERROR=""
+
+# Marker used to split the response body from the status code.
+#
+# `curl -w` appends the status code to the body; the marker keeps the
+# two apart even when the body is empty or contains newlines.
+CODE_MARKER="%%EGPOC_CODE%%"
+
+# In-cluster request through the gateway Service (kube-proxy path).
+#
+# Usage: gw_request <url> [curl args...]
+gw_request() {
+    local url="$1"; shift
+    local err out
+    err="$(mktemp)"
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -w $'\n'"${CODE_MARKER}"'%{http_code}' "$@" "$url" 2>"${err}")"
+    REQ_ERROR="$(cat "${err}")"
+    rm -f "${err}"
+    _split_response "$out"
+}
+
+# Request from the runner itself, through the k3s ServiceLB host port.
+#
+# Usage: ext_request <url> [curl args...]
+ext_request() {
+    local url="$1"; shift
+    local err out
+    err="$(mktemp)"
+    out="$(curl -sS --max-time 15 -w $'\n'"${CODE_MARKER}"'%{http_code}' "$@" "$url" 2>"${err}")"
+    REQ_ERROR="$(cat "${err}")"
+    rm -f "${err}"
+    _split_response "$out"
+}
+
+# Split a raw curl response into REQ_CODE / REQ_BODY.
+_split_response() {
+    local raw="$1"
+    REQ_CODE="$(printf '%s' "${raw}" | sed -n "s/.*${CODE_MARKER}\([0-9]\{3\}\)\$/\1/p")"
+    REQ_BODY="$(printf '%s' "${raw}" | sed "s/${CODE_MARKER}[0-9]\{3\}\$//")"
+    [ -n "$REQ_CODE" ] || REQ_CODE="000"
+}
+
+# Response headers only (used for the Location header of a redirect).
+#
+# Usage: gw_response_headers <url> [curl args...]
+gw_response_headers() {
+    local url="$1"; shift
+    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -D - -o /dev/null "$@" "$url" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+
+# Self-signed certificate for the HTTPS listener.
+#
+# Generated at test time on purpose: a certificate committed to the
+# repository would be a private key in git and would eventually expire.
+setup_tls_secret() {
+    local tmp
+    tmp="$(mktemp -d)"
+    if ! command -v openssl >/dev/null 2>&1; then
+        echo "::error::openssl not found — cannot generate the TLS secret"
+        rm -rf "$tmp"
+        return 1
+    fi
+    openssl req -x509 -nodes -newkey rsa:2048 \
+        -keyout "${tmp}/tls.key" -out "${tmp}/tls.crt" \
+        -days 2 -subj "/CN=eg-poc.local" \
+        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com" \
+        >/dev/null 2>&1 || {
+        echo "::error::openssl failed to generate the self-signed certificate"
+        rm -rf "$tmp"
+        return 1
+    }
+    kubectl -n "$POC_NAMESPACE" create secret tls eg-poc-tls \
+        --cert="${tmp}/tls.crt" --key="${tmp}/tls.key" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
+        echo "::error::failed to create the eg-poc-tls secret"
+        rm -rf "$tmp"
+        return 1
+    }
+    rm -rf "$tmp"
+    echo "secret/eg-poc-tls created"
+}
+
+apply_manifests() {
+    kubectl apply -f "${MANIFESTS_DIR}/"
+}
+
+# Wait until every workload of the POC is ready.
+wait_for_workloads() {
+    local ok=1
+    kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
+        deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr --timeout=180s || ok=0
+    kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
+        pod/"$POC_CLIENT" --timeout=180s || ok=0
+    return $ok
+}
+
+# The address the in-cluster client uses to reach the gateway.
+gateway_service_url() {
+    local svc
+    svc="$(envoy_service_name "$POC_NAMESPACE" "$POC_GATEWAY")"
+    [ -n "$svc" ] || return 1
+    echo "http://${svc}.${POC_NAMESPACE}.svc.cluster.local"
+}
+
+gateway_service_url_tls() {
+    local svc
+    svc="$(envoy_service_name "$POC_NAMESPACE" "$POC_GATEWAY")"
+    [ -n "$svc" ] || return 1
+    echo "https://${svc}.${POC_NAMESPACE}.svc.cluster.local"
+}
+
+setup() {
+    echo "=========================================="
+    echo " Envoy Gateway POC — setup"
+    echo "=========================================="
+    echo "namespace : ${POC_NAMESPACE}"
+    echo "gateway   : ${POC_GATEWAY}"
+    echo
+
+    # The namespace comes first: the TLS secret and every other object
+    # of the POC live in it.
+    echo "=== creating namespace ==="
+    kubectl apply -f "${MANIFESTS_DIR}/00-namespace.yaml" || return 1
+    kubectl get namespace "${POC_NAMESPACE}" >/dev/null 2>&1 || {
+        echo "::error::namespace ${POC_NAMESPACE} does not exist"
+        return 1
+    }
+
+    echo "=== generating TLS material ==="
+    setup_tls_secret || return 1
+
+    echo "=== applying manifests ==="
+    apply_manifests || return 1
+
+    echo "=== waiting for workloads ==="
+    wait_for_workloads || return 1
+
+    echo "=== waiting for Envoy Gateway to program the Gateway ==="
+    wait_for_gatewayclass_accepted "${POC_NAMESPACE}" "${POC_GATEWAYCLASS}" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_NAMESPACE}" "${POC_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE}" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_HOST}" 180 || return 1
+
+    local svc
+    svc="$(envoy_service_name "${POC_NAMESPACE}" "${POC_GATEWAY}")"
+    if [ -n "$svc" ]; then
+        echo "=== waiting for the LoadBalancer address of service/${svc} ==="
+        # Not fatal: the address is only needed by the "external access"
+        # case. If k3s never fills it in, that case fails with a clear
+        # message while the other 19 still report their result.
+        wait_for_loadbalancer_address "${POC_NAMESPACE}" "${svc}" 180 ||
+            echo "::warning::service/${svc} has no LoadBalancer address yet — the external access case will report the failure"
+    fi
+
+    echo
+    echo "setup complete"
+}
+
+# ---------------------------------------------------------------------------
+# Validation cases
+# ---------------------------------------------------------------------------
+
+case_cluster_node_ready() {
+    kubectl get nodes -o wide
+    kubectl wait --for=condition=Ready node --all --timeout=60s >/dev/null
+}
+
+case_controller_ready() {
+    kubectl -n "$EG_NAMESPACE" get deployment envoy-gateway
+    kubectl -n "$EG_NAMESPACE" wait --for=condition=Available \
+        deployment/envoy-gateway --timeout=60s >/dev/null
+}
+
+case_gatewayclass_accepted() {
+    kubectl -n "$POC_NAMESPACE" get gatewayclass "$POC_GATEWAYCLASS" \
+        -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
+    wait_for_gatewayclass_accepted "${POC_NAMESPACE}" "${POC_GATEWAYCLASS}" 30
+}
+
+case_gateway_programmed() {
+    kubectl -n "$POC_NAMESPACE" get gateway "$POC_GATEWAY" -o yaml | sed -n '/^status:/,$p'
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_GATEWAY}" 30
+}
+
+case_envoy_proxy_ready() {
+    kubectl -n "$POC_NAMESPACE" get pods \
+        -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" -o wide
+    wait_for_envoy_proxy_ready "${POC_NAMESPACE}" "${POC_GATEWAY}" 60
+}
+
+case_httproute_accepted() {
+    kubectl -n "$POC_NAMESPACE" get httproute "$POC_ROUTE" "$POC_ROUTE_HOST"
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE}" 30 &&
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_HOST}" 30
+}
+
+# Path-prefix routing: /v1 → echo-v1, /v2 → echo-v2.
+case_path_prefix_routing() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/v1" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /v1, got ${REQ_CODE}"
+        return 1
+    fi
+    if ! printf '%s' "$REQ_BODY" | grep -q "backend-v1"; then
+        echo "expected body 'backend-v1' for /v1, got: $(printf '%s' "$REQ_BODY" | head -2)"
+        return 1
+    fi
+
+    gw_request "${url}/v2" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /v2, got ${REQ_CODE}"
+        return 1
+    fi
+    if ! printf '%s' "$REQ_BODY" | grep -q "backend-v2"; then
+        echo "expected body 'backend-v2' for /v2, got: $(printf '%s' "$REQ_BODY" | head -2)"
+        return 1
+    fi
+    echo "path prefix routing OK"
+}
+
+# Header matching: /hdr with `x-route: v2` → echo-v2, without → echo-v1.
+case_header_match_routing() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/hdr/x" -H "x-route: v2" || true
+    if [ "$REQ_CODE" != "200" ] || ! printf '%s' "$REQ_BODY" | grep -q "backend-v2"; then
+        echo "expected backend-v2 for /hdr with x-route:v2, got ${REQ_CODE} $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+
+    gw_request "${url}/hdr/x" -H "x-route: v1" || true
+    if [ "$REQ_CODE" != "200" ] || ! printf '%s' "$REQ_BODY" | grep -q "backend-v1"; then
+        echo "expected backend-v1 for /hdr with x-route:v1, got ${REQ_CODE} $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "header match routing OK"
+}
+
+# Weighted traffic split: 100 requests to /split must reach both
+# backends, each with roughly half of the traffic.
+case_weighted_traffic_split() {
+    local url count=100 v1=0 v2=0 other=0 body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # One exec with a loop inside the pod — 100 `kubectl exec` calls
+    # would add minutes to the run.
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- sh -c "
+        i=0
+        while [ \$i -lt ${count} ]; do
+            curl -sS --max-time 10 '${url}/split' || echo 'REQUEST_FAILED'
+            echo
+            i=\$((i + 1))
+        done" 2>/dev/null)"
+
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            *backend-v1*) v1=$((v1 + 1)) ;;
+            *backend-v2*) v2=$((v2 + 1)) ;;
+            "")            ;;
+            *)            other=$((other + 1)); echo "unexpected body: $line" ;;
+        esac
+    done <<< "$body"
+
+    echo "backend-v1: ${v1}, backend-v2: ${v2}, other: ${other} (of ${count})"
+    if [ "$other" -ne 0 ]; then
+        echo "some requests did not return a backend body"
+        return 1
+    fi
+    if [ "$v1" -eq 0 ] || [ "$v2" -eq 0 ]; then
+        echo "both backends must receive traffic"
+        return 1
+    fi
+    # 50/50 split with a tolerance of ±20 percentage points.
+    if [ "$v1" -lt 30 ] || [ "$v1" -gt 70 ] || [ "$v2" -lt 30 ] || [ "$v2" -gt 70 ]; then
+        echo "traffic split is too skewed: v1=${v1} v2=${v2}"
+        return 1
+    fi
+    echo "weighted traffic split OK"
+}
+
+# Hostname matching: /host/x with Host: v2.example.com → echo-v2;
+# the same path with another Host must not match any rule → 404.
+case_hostname_routing() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/host/x" -H "Host: v2.example.com" || true
+    if [ "$REQ_CODE" != "200" ] || ! printf '%s' "$REQ_BODY" | grep -q "backend-v2"; then
+        echo "expected backend-v2 for Host: v2.example.com, got ${REQ_CODE} $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+
+    gw_request "${url}/host/x" -H "Host: other.example.com" || true
+    if [ "$REQ_CODE" != "404" ]; then
+        echo "expected 404 for an unmatched hostname, got ${REQ_CODE}"
+        return 1
+    fi
+    echo "hostname routing OK"
+}
+
+# URLRewrite filter: /rewrite must reach the backend as /v1.
+case_url_rewrite_filter() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/rewrite" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /rewrite, got ${REQ_CODE}"
+        return 1
+    fi
+    if ! printf '%s' "$REQ_BODY" | grep -q "path=/v1"; then
+        echo "expected the backend to see path=/v1, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "URLRewrite filter OK"
+}
+
+# Request headers must survive the hop through Envoy.
+#
+# The /rewrite rule is served by echo-hdr, which reflects the request
+# back — that is where the header can be observed.
+case_header_propagation_to_backend() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/rewrite" -H "x-probe: poc-probe-42" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! printf '%s' "$REQ_BODY" | grep -q "probe=poc-probe-42"; then
+        echo "expected the backend to see probe=poc-probe-42"
+        return 1
+    fi
+    echo "header propagation OK"
+}
+
+# RequestRedirect filter: /old must answer 301 with a Location header.
+case_request_redirect_filter() {
+    local url headers
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/old" || true
+    if [ "$REQ_CODE" != "301" ]; then
+        echo "expected 301 for /old, got ${REQ_CODE}"
+        return 1
+    fi
+
+    headers="$(gw_response_headers "${url}/old")"
+    echo "${headers}" | head -5 | sed 's/^/    /'
+    if ! printf '%s' "${headers}" | grep -qi "^location:.*/v1"; then
+        echo "expected a Location header pointing at /v1"
+        return 1
+    fi
+    echo "RequestRedirect filter OK"
+}
+
+# A request that matches no rule must be answered with 404.
+case_unmatched_path_404() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/no-such-path" || true
+    if [ "$REQ_CODE" != "404" ]; then
+        echo "expected 404 for an unmatched path, got ${REQ_CODE}"
+        return 1
+    fi
+    echo "404 on unmatched path OK"
+}
+
+# TLS termination on the HTTPS listener.
+case_https_listener() {
+    local url
+    url="$(gateway_service_url_tls)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/v1" -k || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 over HTTPS, got ${REQ_CODE}"
+        return 1
+    fi
+    if ! printf '%s' "$REQ_BODY" | grep -q "backend-v1"; then
+        echo "expected body 'backend-v1' over HTTPS, got: $(printf '%s' "$REQ_BODY" | head -2)"
+        return 1
+    fi
+    echo "HTTPS listener OK"
+}
+
+# Access from outside the cluster, through the k3s ServiceLB host port.
+case_external_loadbalancer_access() {
+    local addr svc
+    addr="$(gateway_address "${POC_NAMESPACE}" "${POC_GATEWAY}")" || {
+        echo "no load balancer address available"
+        return 1
+    }
+    svc="$(envoy_service_name "${POC_NAMESPACE}" "${POC_GATEWAY}")"
+    echo "service=${svc} address=${addr}"
+
+    # The svclb DaemonSet needs a moment to bind the host port after the
+    # Service exists — retry instead of failing on the first attempt.
+    local i code=""
+    for i in $(seq 1 20); do
+        code="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "http://${addr}/v1" 2>/dev/null)"
+        [ "$code" = "200" ] && break
+        sleep 3
+    done
+    if [ "$code" != "200" ]; then
+        echo "expected 200 from http://${addr}/v1, got '${code}' after ${i} attempt(s)"
+        return 1
+    fi
+
+    # The HTTPS listener must be reachable through the same host port.
+    code="$(curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' "https://${addr}/v1" 2>/dev/null)"
+    if [ "$code" != "200" ]; then
+        echo "expected 200 from https://${addr}/v1, got '${code}'"
+        return 1
+    fi
+    echo "external LoadBalancer access OK"
+}
+
+# The Envoy access log must contain the request that was just made.
+case_access_log_emitted() {
+    local url marker pod logs
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    marker="poc-accesslog-$$"
+
+    gw_request "${url}/v1/${marker}" || true
+    [ "$REQ_CODE" = "200" ] || { echo "probe request failed with ${REQ_CODE}"; return 1; }
+
+    pod="$(kubectl -n "$POC_NAMESPACE" get pods \
+        -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
+        -o jsonpath='{.items[0].metadata.name}')"
+    [ -n "$pod" ] || { echo "no envoy pod found"; return 1; }
+
+    # The access log is written to stdout, so it shows up in the
+    # container log of the Envoy proxy.
+    local i
+    for i in $(seq 1 10); do
+        logs="$(kubectl -n "$POC_NAMESPACE" logs "$pod" --tail=200 2>/dev/null)"
+        if printf '%s' "$logs" | grep -q "$marker"; then
+            echo "access log entry:"
+            printf '%s' "$logs" | grep "$marker" | tail -1 | sed 's/^/    /'
+            return 0
+        fi
+        sleep 2
+    done
+    echo "no access log entry found for ${marker}"
+    return 1
+}
+
+# Envoy's Prometheus endpoint must expose the request counters.
+case_prometheus_metrics() {
+    local pod pf_pid
+    pod="$(kubectl -n "$POC_NAMESPACE" get pods \
+        -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
+        -o jsonpath='{.items[0].metadata.name}')"
+    [ -n "$pod" ] || { echo "no envoy pod found"; return 1; }
+
+    kubectl -n "$POC_NAMESPACE" port-forward "pod/${pod}" 19000:19000 >/dev/null 2>&1 &
+    pf_pid=$!
+    sleep 4
+
+    local out
+    out="$(curl -sS --max-time 15 http://127.0.0.1:19000/stats/prometheus 2>&1)"
+    kill "$pf_pid" >/dev/null 2>&1 || true
+    wait "$pf_pid" >/dev/null 2>&1 || true
+
+    if printf '%s' "$out" | grep -q "envoy_cluster_upstream_rq_total"; then
+        printf '%s' "$out" | grep "envoy_cluster_upstream_rq_total" | head -3 | sed 's/^/    /'
+        return 0
+    fi
+    if printf '%s' "$out" | grep -q "envoy_http_downstream_rq_total"; then
+        printf '%s' "$out" | grep "envoy_http_downstream_rq_total" | head -3 | sed 's/^/    /'
+        return 0
+    fi
+    echo "no Envoy request counters found on /stats/prometheus"
+    return 1
+}
+
+# Scaling the backend down must turn into a 503 from Envoy.
+case_backend_unavailable_503() {
+    local url i code
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    echo "scaling echo-v2 down to 0 replicas"
+    kubectl -n "$POC_NAMESPACE" scale deployment/echo-v2 --replicas=0 >/dev/null
+
+    for i in $(seq 1 30); do
+        code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+            curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/v2" 2>/dev/null)"
+        if [ "$code" = "503" ]; then
+            echo "backend down → 503 after ${i} attempt(s)"
+            kubectl -n "$POC_NAMESPACE" scale deployment/echo-v2 --replicas=1 >/dev/null
+            return 0
+        fi
+        sleep 2
+    done
+
+    kubectl -n "$POC_NAMESPACE" scale deployment/echo-v2 --replicas=1 >/dev/null
+    echo "expected 503 while the backend is down, last status was ${code}"
+    return 1
+}
+
+# ... and scaling it back up must restore traffic.
+case_backend_recovery_200() {
+    local url i code
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    for i in $(seq 1 60); do
+        code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+            curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/v2" 2>/dev/null)"
+        if [ "$code" = "200" ]; then
+            echo "backend recovered → 200 after ${i} attempt(s)"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "backend did not recover, last status was ${code}"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+validate() {
+    echo
+    echo "=========================================="
+    echo " Envoy Gateway POC — validation matrix"
+    echo "=========================================="
+
+    run_case "T01 cluster node is Ready"                case_cluster_node_ready
+    run_case "T02 Envoy Gateway controller is Available" case_controller_ready
+    run_case "T03 GatewayClass is Accepted"            case_gatewayclass_accepted
+    run_case "T04 Gateway is Programmed"               case_gateway_programmed
+    run_case "T05 Envoy proxy fleet is ready"          case_envoy_proxy_ready
+    run_case "T06 HTTPRoutes are Accepted"             case_httproute_accepted
+    run_case "T07 path prefix routing (/v1, /v2)"      case_path_prefix_routing
+    run_case "T08 header match routing (/hdr)"         case_header_match_routing
+    run_case "T09 weighted traffic split (/split)"     case_weighted_traffic_split
+    run_case "T10 hostname routing (Host header)"      case_hostname_routing
+    run_case "T11 URLRewrite filter (/rewrite)"        case_url_rewrite_filter
+    run_case "T12 request header propagation"          case_header_propagation_to_backend
+    run_case "T13 RequestRedirect filter (/old)"       case_request_redirect_filter
+    run_case "T14 unmatched path returns 404"          case_unmatched_path_404
+    run_case "T15 HTTPS listener (TLS termination)"    case_https_listener
+    run_case "T16 external LoadBalancer access"        case_external_loadbalancer_access
+    run_case "T17 Envoy access log emitted"            case_access_log_emitted
+    run_case "T18 Envoy Prometheus metrics"            case_prometheus_metrics
+    run_case "T19 backend down returns 503"            case_backend_unavailable_503
+    run_case "T20 backend recovery returns 200"        case_backend_recovery_200
+
+    echo
+    echo "=========================================="
+    echo " POC RESULTS: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
+    echo "=========================================="
+    for line in "${RESULTS[@]}"; do
+        echo "  ${line}"
+    done
+
+    [ "$FAIL_COUNT" -eq 0 ]
+}
+
+usage() {
+    echo "usage: $0 [setup|validate|all]"
+    echo
+    echo "  setup     create the TLS secret, apply the manifests, wait for the"
+    echo "            Gateway to be programmed"
+    echo "  validate  run the assertion matrix against a running gateway"
+    echo "  all       setup + validate (default)"
+}
+
+# Only run when executed directly — sourcing the file only defines the
+# helpers, which is what the unit tests do.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    case "${1:-all}" in
+        setup)    setup ;;
+        validate) validate ;;
+        all)      setup && validate ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
+fi
