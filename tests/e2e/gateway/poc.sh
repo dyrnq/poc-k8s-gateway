@@ -150,21 +150,45 @@ gw_response_headers() {
 # namespace, so the request goes through a port-forward — that way no
 # tooling has to exist inside the Envoy image.
 #
-# Usage: envoy_admin_get <path>
+# Usage: envoy_admin_get <path> [local-port]
 envoy_admin_get() {
     local path="$1"
-    local ref pod pod_ns pf_pid
-    ref="$(envoy_pod_ref "$POC_GATEWAY")" || return 1
+    local port="${2:-19000}"
+    local ref pod pod_ns pf_pid err rc out i
+    ref="$(envoy_pod_ref "$POC_GATEWAY")" || {
+        echo "no Envoy pod found"
+        return 1
+    }
     pod="${ref#*/}"
     pod_ns="${ref%%/*}"
 
-    kubectl -n "$pod_ns" port-forward "pod/${pod}" 19000:19000 >/dev/null 2>&1 &
+    err="$(mktemp)"
+    kubectl -n "$pod_ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
     pf_pid=$!
-    sleep 4
 
-    curl -sS --max-time 15 "http://127.0.0.1:19000${path}" 2>/dev/null
+    # Wait for the forward to accept connections instead of guessing
+    # with a fixed sleep, and use a distinct local port per call so
+    # two forwards in a row cannot collide on the same socket.
+    for i in $(seq 1 30); do
+        if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
+            exec 3<&- 2>/dev/null || true
+            break
+        fi
+        sleep 1
+    done
+
+    out="$(curl -sS --max-time 20 "http://127.0.0.1:${port}${path}" 2>"${err}")"
+    rc=$?
     kill "$pf_pid" >/dev/null 2>&1 || true
     wait "$pf_pid" >/dev/null 2>&1 || true
+
+    if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+        echo "envoy admin request ${path} failed (curl rc=${rc}): $(cat "${err}")"
+        rm -f "${err}"
+        return 1
+    fi
+    rm -f "${err}"
+    printf '%s' "$out"
 }
 
 # ---------------------------------------------------------------------------
@@ -590,7 +614,7 @@ case_access_log_emitted() {
 # Envoy's Prometheus endpoint must expose the request counters.
 case_prometheus_metrics() {
     local out
-    out="$(envoy_admin_get "/stats/prometheus")"
+    out="$(envoy_admin_get "/stats/prometheus" 19000)" || return 1
 
     if grep -q "envoy_cluster_upstream_rq_total" <<<"$out"; then
         grep -m3 "envoy_cluster_upstream_rq_total" <<<"$out" | sed 's/^/    /'
@@ -642,29 +666,37 @@ case_tcp_proxy_routing() {
     echo "payload round-tripped through Envoy, served by ${pod}"
 }
 
+# Count the distinct endpoints Envoy knows for a route's cluster.
+#
+# The admin endpoint is read in its text form: one line per endpoint,
+# "<cluster>::<address>:<port>::...". The JSON form of /clusters is the
+# ClustersConfigDump proto — an object wrapping an array, easy to
+# mis-parse — and the text form is stable across Envoy versions.
+#
+# Usage: envoy_cluster_endpoint_count <admin-output> <cluster-prefix>
+envoy_cluster_endpoint_count() {
+    local text="$1" prefix="$2"
+    grep -oE "^${prefix}/rule/[^:]*::[0-9.]+:[0-9]+" <<<"$text" | sort -u | wc -l
+}
+
 # Envoy must have programmed an L4 cluster for the TCPRoute with the
 # backend replicas as endpoints — that is the load balancing setup.
 #
 # The cluster name follows Envoy Gateway's scheme
 # <route kind>/<namespace>/<route>/rule/<index>.
 case_tcp_cluster_endpoints() {
-    local out cluster hosts
-    out="$(envoy_admin_get "/clusters?format=json")"
-    [ -n "$out" ] || { echo "no answer from the Envoy admin endpoint"; return 1; }
+    local out prefix hosts
+    out="$(envoy_admin_get "/clusters" 19001)" || return 1
 
-    cluster="$(jq -r --arg p "tcproute/${POC_NAMESPACE}/${POC_ROUTE_TCP}" \
-        '[.[] | select(.name | startswith($p))] | first | .name // empty' <<<"$out" 2>/dev/null)"
-    if [ -z "$cluster" ]; then
-        echo "no TCP cluster for ${POC_ROUTE_TCP} in Envoy's cluster list:"
-        jq -r '.[].name' <<<"$out" 2>/dev/null | sed 's/^/    /' | head -20
-        return 1
-    fi
+    prefix="tcproute/${POC_NAMESPACE}/${POC_ROUTE_TCP}"
+    hosts="$(envoy_cluster_endpoint_count "$out" "$prefix")"
+    echo "cluster ${prefix}/rule/* has ${hosts} endpoint(s)"
+    grep -m4 -E "^${prefix}/rule/" <<<"$out" | sed 's/^/    /'
 
-    hosts="$(jq -r --arg c "$cluster" \
-        '[.[] | select(.name == $c) | (.host_statuses // []) | length] | first // 0' <<<"$out" 2>/dev/null)"
-    echo "cluster ${cluster} has ${hosts} endpoint(s)"
     if [ "${hosts:-0}" -lt 2 ]; then
         echo "expected the cluster to know both backend replicas"
+        echo "clusters in Envoy:"
+        grep -oE "^[a-z]+/[a-z0-9./-]+::" <<<"$out" | sort -u | sed 's/^/    /' | head -20
         return 1
     fi
     echo "TCP cluster is programmed with both replicas"
