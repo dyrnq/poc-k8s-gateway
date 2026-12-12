@@ -1,0 +1,22 @@
+# gRPC routing.
+#
+# A GRPCRoute attaches to an HTTP listener (gRPC is HTTP/2), and the
+# method match uses the fully qualified gRPC service name — the same
+# form the Gateway API conformance suite uses.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: eg-poc-grpc
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+  rules:
+    - matches:
+        - method:
+            service: gateway_api_conformance.echo_basic.grpcecho.GrpcEcho
+            method: Echo
+      backendRefs:
+        - name: echo-grpc
+          port: 8080

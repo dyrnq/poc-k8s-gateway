@@ -1,0 +1,70 @@
+# gRPC echo backend for the GRPCRoute validation.
+#
+# The Gateway API conformance suite ships this image: it serves HTTP,
+# gRPC, TCP and UDP echo depending on the environment variables, so the
+# same image covers several of the test cases.
+#
+# GRPC_ECHO_SERVER=1 switches it into gRPC mode (h2c on port 3000).
+# The appProtocol on the Service is what tells Envoy the upstream speaks
+# HTTP/2 cleartext.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-grpc
+  namespace: eg-poc
+  labels:
+    app: echo-grpc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-grpc
+  template:
+    metadata:
+      labels:
+        app: echo-grpc
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: GRPC_ECHO_SERVER
+              value: "1"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: grpc
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-grpc
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-grpc
+  ports:
+    - name: grpc
+      port: 8080
+      targetPort: 3000
+      appProtocol: kubernetes.io/h2c

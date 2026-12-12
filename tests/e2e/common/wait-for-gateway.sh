@@ -118,6 +118,14 @@ _tcproute_accepted() {
     _xroute_conditions_ok "$json" "TCPRoute/${name}"
 }
 
+# GRPCRoute / TLSRoute: same status shape again.
+_xroute_accepted() {
+    local kind="$1" ns="$2" name="$3"
+    local json
+    json="$(kubectl -n "$ns" get "${kind,,}" "$name" -o json 2>/dev/null)" || return 1
+    _xroute_conditions_ok "$json" "${kind}/${name}"
+}
+
 # Shared condition check for the xRoute kinds.
 _xroute_conditions_ok() {
     local json="$1" label="$2"
@@ -187,6 +195,12 @@ wait_for_httproute_accepted() {
 wait_for_tcproute_accepted() {
     local ns="$1" name="$2" timeout="${3:-180}"
     wait_until "$timeout" "TCPRoute/${name} accepted" _tcproute_accepted "$ns" "$name"
+}
+
+# GRPCRoute / TLSRoute.
+wait_for_xroute_accepted() {
+    local kind="$1" ns="$2" name="$3" timeout="${4:-180}"
+    wait_until "$timeout" "${kind}/${name} accepted" _xroute_accepted "$kind" "$ns" "$name"
 }
 
 wait_for_envoy_proxy_ready() {

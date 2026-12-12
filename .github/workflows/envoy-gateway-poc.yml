@@ -131,3 +131,83 @@ jobs:
         run: |
           . tests/e2e/common/ci-cleanup.sh
           cleanup_envoy_gateway_poc "${POC_NAMESPACE}" "${EG_NAMESPACE}"
+
+  # The official Gateway API conformance suite, run against the same
+  # Envoy Gateway release the POC uses. It is a separate job on purpose:
+  # the suite brings its own Gateways, routes and echo backends, and it
+  # takes considerably longer than the POC matrix — one failing
+  # conformance test should not hide the POC result, and vice versa.
+  gateway-api-conformance:
+    name: Gateway API conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      KUBECONFIG: /tmp/kubeconfig
+      EG_VERSION: v1.10.1
+      EG_NAMESPACE: envoy-gateway-system
+      # The Gateway API release that matches the CRDs Envoy Gateway
+      # v1.10.1 ships (see the compatibility matrix).
+      GATEWAY_API_VERSION: v1.6.1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-k3s-test-env
+        with:
+          retries: '3'
+          kubeconfig: /tmp/kubeconfig
+          version: 'v1.36.5+k3s1'
+
+      - name: Install Envoy Gateway
+        run: |
+          . tests/e2e/common/install-envoy-gateway.sh
+          install_envoy_gateway "${EG_VERSION}" "${EG_NAMESPACE}"
+
+      # The conformance suite creates its own Gateways and routes, but it
+      # attaches them to an existing GatewayClass — so the GatewayClass
+      # and the EnvoyProxy it points at have to be there first.
+      - name: Apply the GatewayClass
+        run: |
+          kubectl apply -f tests/e2e/gateway/manifests/00-namespace.yaml
+          kubectl apply -f tests/e2e/gateway/manifests/21-envoyproxy.yaml
+          kubectl apply -f tests/e2e/gateway/manifests/20-gatewayclass.yaml
+          kubectl wait --for=condition=Established \
+            crd/gateways.gateway.networking.k8s.io --timeout=60s
+
+      - name: Checkout Gateway API
+        run: |
+          git clone --depth 1 --branch "${GATEWAY_API_VERSION}" \
+            https://github.com/kubernetes-sigs/gateway-api.git /tmp/gateway-api
+
+      # The suite is a Go test; gateway-api v1.6.1 needs Go 1.26.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: /tmp/gateway-api/go.mod
+          cache-dependency-path: /tmp/gateway-api/go.sum
+
+      - name: Run Gateway API conformance
+        run: |
+          cd /tmp/gateway-api
+          go test ./conformance -run TestConformance -timeout 45m -v -args \
+            --gateway-class=eg-poc \
+            --organization=dyrnq \
+            --project=poc-k8s-gateway \
+            --url=https://github.com/dyrnq/poc-k8s-gateway \
+            --version="${EG_VERSION}" \
+            --report-output=conformance-report.yaml \
+            --allow-crds-mismatch
+
+      - name: Upload conformance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-api-conformance-report
+          path: /tmp/gateway-api/conformance-report.yaml
+          if-no-files-found: warn
+
+      - name: Cleanup
+        if: always()
+        run: |
+          . tests/e2e/common/ci-cleanup.sh
+          cleanup_poc_namespace eg-poc

@@ -43,3 +43,25 @@ spec:
           - kind: TCPRoute
         namespaces:
           from: Same
+    # gRPC is HTTP/2, so it rides on an HTTP listener; the GRPCRoute
+    # selects the route by method.
+    - name: grpc
+      protocol: HTTP
+      port: 8081
+      allowedRoutes:
+        kinds:
+          - kind: GRPCRoute
+        namespaces:
+          from: Same
+    # TLS passthrough: Envoy routes on the SNI and forwards the
+    # encrypted stream to the backend untouched.
+    - name: tls-passthrough
+      protocol: TLS
+      port: 8444
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        kinds:
+          - kind: TLSRoute
+        namespaces:
+          from: Same

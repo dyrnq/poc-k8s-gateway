@@ -1,0 +1,77 @@
+# TLS backend for the TLSRoute validation.
+#
+# TLSRoute is TLS *passthrough*: Envoy does not terminate the TLS
+# connection, it routes on the SNI and forwards the encrypted stream
+# untouched. The backend therefore has to speak TLS itself — here the
+# conformance echo image, which serves HTTPS when it is given a
+# certificate and a key.
+#
+# The Secret is created by the POC script at test time (same key pair as
+# the gateway's own certificate, a second Secret so the two sides can be
+# rotated independently).
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-tls
+  namespace: eg-poc
+  labels:
+    app: echo-tls
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-tls
+  template:
+    metadata:
+      labels:
+        app: echo-tls
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: HTTPS_PORT
+              value: "8443"
+            - name: TLS_SERVER_CERT
+              valueFrom:
+                secretKeyRef:
+                  name: eg-poc-backend-tls
+                  key: tls.crt
+            - name: TLS_SERVER_PRIVKEY
+              valueFrom:
+                secretKeyRef:
+                  name: eg-poc-backend-tls
+                  key: tls.key
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            tcpSocket:
+              port: 8443
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-tls
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-tls
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443

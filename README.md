@@ -2,8 +2,9 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 23 条断言把
-Gateway API 的核心能力逐条验证一遍。整条流水线约 1-2 分钟跑完。
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 27 条断言把
+Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
+conformance 套件。整条流水线约 1-2 分钟跑完。
 
 CI 流水线每次运行都新建一个一次性的 k3s 集群，安装控制面，跑完整验证
 矩阵，失败时导出状态快照，最后清理干净。
@@ -70,7 +71,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 23 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 27 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -79,6 +80,25 @@ tests/
 ```bash
 gh workflow run envoy-gateway-poc.yml -f eg_version=v1.10.1
 ```
+
+### Gateway API conformance
+
+同一个 workflow 里还有第二个作业 `gateway-api-conformance`，跑 **官方
+Gateway API conformance 套件**：
+
+```bash
+git clone --depth 1 --branch v1.6.1 https://github.com/kubernetes-sigs/gateway-api.git
+cd gateway-api && go test ./conformance -run TestConformance -args \
+    --gateway-class=eg-poc --organization=dyrnq --report-output=conformance-report.yaml
+```
+
+- 单独成作业是有意的：套件会自己建 Gateway / Route / echo 后端，耗时也远
+  超过 POC 矩阵——一条 conformance 用例挂掉不应该掩盖 POC 的结果，反过来也一样
+- Gateway API 版本跟着 Envoy Gateway 走（v1.10.1 → Gateway API v1.6.1），
+  见上面那张兼容矩阵
+- `--allow-crds-mismatch`：Envoy Gateway 装的是 experimental 通道的 CRD，
+  与套件默认的 standard 通道不一致，这个开关让通道差异不至于直接判失败
+- 报告作为 artifact 上传（`gateway-api-conformance-report`）
 
 ### 本地
 
@@ -136,6 +156,10 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T21 | TCP payload round-trips | TCP 负载经 Envoy 原样回到客户端（TCPRoute，L4 代理） |
 | T22 | TCP cluster has both replicas | Envoy 为 TCPRoute 建了 L4 cluster，两个副本都是 endpoint |
 | T23 | TCP external LoadBalancer access | 集群外经 k3s ServiceLB 主机端口的 TCP 回环 |
+| T24 | gRPC call routed (GRPCRoute) | gRPC 调用按 method 匹配路由到 gRPC 后端，响应里能看到后端 Pod 名 |
+| T25 | TLS passthrough (TLSRoute) | TLS 透传：Envoy 按 SNI 选路，密文原样转发给后端由其终止 TLS |
+| T26 | proxy rollout without traffic loss | 逐个替换 Envoy 代理 Pod，全程 150 个请求零失败 |
+| T27 | control plane restart self-heals | 删掉 Envoy Gateway 控制面 Pod，Gateway 重新 Programmed，流量恢复 |
 
 ---
 

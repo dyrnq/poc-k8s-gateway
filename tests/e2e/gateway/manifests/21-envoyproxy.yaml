@@ -49,7 +49,9 @@ spec:
         type: LoadBalancer
         externalTrafficPolicy: Cluster
       envoyDeployment:
-        replicas: 1
+        # Two replicas: the rolling-update case needs a second proxy to
+        # keep serving while the first one is replaced.
+        replicas: 2
         container:
           resources:
             requests:

@@ -33,9 +33,15 @@ POC_GATEWAYCLASS="${POC_GATEWAYCLASS:-eg-poc}"
 POC_ROUTE="${POC_ROUTE:-eg-poc}"
 POC_ROUTE_HOST="${POC_ROUTE_HOST:-eg-poc-host}"
 POC_ROUTE_TCP="${POC_ROUTE_TCP:-eg-poc-tcp}"
+POC_ROUTE_GRPC="${POC_ROUTE_GRPC:-eg-poc-grpc}"
+POC_ROUTE_TLS="${POC_ROUTE_TLS:-eg-poc-tls}"
 POC_CLIENT="${POC_CLIENT:-poc-client}"
 POC_TCP_CLIENT="${POC_TCP_CLIENT:-poc-tcp-client}"
 POC_TCP_PORT="${POC_TCP_PORT:-8443}"
+POC_GRPC_PORT="${POC_GRPC_PORT:-8081}"
+POC_TLS_PORT="${POC_TLS_PORT:-8444}"
+POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
+POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -199,6 +205,12 @@ envoy_admin_get() {
 #
 # Generated at test time on purpose: a certificate committed to the
 # repository would be a private key in git and would eventually expire.
+#
+# Two Secrets are created from the same key pair: one for the gateway's
+# TLS-terminating listener, one for the TLSRoute backend (which has to
+# terminate TLS itself — Envoy only passes the encrypted stream
+# through). Separate Secrets so the two sides can be rotated
+# independently.
 setup_tls_secret() {
     local tmp
     tmp="$(mktemp -d)"
@@ -210,21 +222,24 @@ setup_tls_secret() {
     openssl req -x509 -nodes -newkey rsa:2048 \
         -keyout "${tmp}/tls.key" -out "${tmp}/tls.crt" \
         -days 2 -subj "/CN=eg-poc.local" \
-        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com" \
+        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com,DNS:${POC_TLS_HOSTNAME}" \
         >/dev/null 2>&1 || {
         echo "::error::openssl failed to generate the self-signed certificate"
         rm -rf "$tmp"
         return 1
     }
-    kubectl -n "$POC_NAMESPACE" create secret tls eg-poc-tls \
-        --cert="${tmp}/tls.crt" --key="${tmp}/tls.key" \
-        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
-        echo "::error::failed to create the eg-poc-tls secret"
-        rm -rf "$tmp"
-        return 1
-    }
+    local secret
+    for secret in eg-poc-tls eg-poc-backend-tls; do
+        kubectl -n "$POC_NAMESPACE" create secret tls "$secret" \
+            --cert="${tmp}/tls.crt" --key="${tmp}/tls.key" \
+            --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
+            echo "::error::failed to create the ${secret} secret"
+            rm -rf "$tmp"
+            return 1
+        }
+    done
     rm -rf "$tmp"
-    echo "secret/eg-poc-tls created"
+    echo "secrets eg-poc-tls and eg-poc-backend-tls created"
 }
 
 apply_manifests() {
@@ -235,7 +250,8 @@ apply_manifests() {
 wait_for_workloads() {
     local rc=0
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
-        deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp --timeout=180s || rc=1
+        deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp \
+        deployment/echo-grpc deployment/echo-tls --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     return $rc
@@ -292,6 +308,8 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE}" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_HOST}" 180 || return 1
     wait_for_tcproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_TCP}" 180 || return 1
+    wait_for_xroute_accepted grpc "${POC_NAMESPACE}" "${POC_ROUTE_GRPC}" 180 || return 1
+    wait_for_xroute_accepted tls "${POC_NAMESPACE}" "${POC_ROUTE_TLS}" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -733,6 +751,194 @@ case_tcp_external_access() {
     echo "payload round-tripped from outside the cluster, served by ${pod}"
 }
 
+# ---------------------------------------------------------------------------
+# gRPC / TLS cases
+# ---------------------------------------------------------------------------
+
+# A gRPC call must be routed to the gRPC backend.
+#
+# grpcurl is used as the client: the conformance echo server registers
+# the gRPC server reflection service, so no .proto file is needed. The
+# image is distroless (no shell), so it runs as a one-shot pod instead
+# of a long-lived client container.
+case_grpc_route() {
+    local ref host pod out
+    ref="$(envoy_service_ref "$POC_GATEWAY")" || { echo "gateway service not found"; return 1; }
+    host="${ref#*/}.${ref%%/*}.svc.cluster.local"
+
+    pod="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-grpc \
+        -o jsonpath='{.items[0].metadata.name}')"
+    [ -n "$pod" ] || { echo "no gRPC backend pod found"; return 1; }
+
+    kubectl -n "$POC_NAMESPACE" delete pod grpc-probe --ignore-not-found >/dev/null 2>&1
+    out="$(kubectl -n "$POC_NAMESPACE" run grpc-probe --rm -i --restart=Never \
+        --image="$POC_GRPC_IMAGE" -- \
+        -plaintext -d '{}' "${host}:${POC_GRPC_PORT}" \
+        gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/Echo 2>/dev/null)"
+    echo "response: $(printf '%s' "$out" | head -3 | tr '\n' '|')"
+
+    if [ -z "$out" ]; then
+        echo "the gRPC call returned nothing"
+        return 1
+    fi
+    if ! grep -q "$pod" <<<"$out"; then
+        echo "the response does not mention the backend pod ${pod}"
+        return 1
+    fi
+    echo "gRPC call routed to ${pod}"
+}
+
+# TLS passthrough: Envoy routes on the SNI and forwards the encrypted
+# stream to the backend, which terminates TLS itself.
+#
+# curl --resolve pins the SNI to the route's hostname while still
+# connecting to the gateway's ClusterIP.
+case_tls_passthrough() {
+    local ref host ip out
+    ref="$(envoy_service_ref "$POC_GATEWAY")" || { echo "gateway service not found"; return 1; }
+    host="${ref#*/}.${ref%%/*}.svc.cluster.local"
+    ip="$(kubectl -n "$POC_NAMESPACE" get gateway "$POC_GATEWAY" \
+        -o jsonpath='{.status.addresses[0].value}')"
+    [ -n "$ip" ] || { echo "the gateway has no address"; return 1; }
+
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 \
+        --resolve "${POC_TLS_HOSTNAME}:${POC_TLS_PORT}:${ip}" \
+        "https://${POC_TLS_HOSTNAME}:${POC_TLS_PORT}/tls-check" 2>&1)"
+    echo "response: $(printf '%s' "$out" | head -c 300)"
+
+    if ! grep -q "tls-check" <<<"$out"; then
+        echo "the request did not reach the TLS backend"
+        return 1
+    fi
+    if ! grep -qi "tls" <<<"$out"; then
+        echo "the backend did not report a TLS connection"
+        return 1
+    fi
+    echo "TLS passthrough OK (SNI ${POC_TLS_HOSTNAME})"
+}
+
+# ---------------------------------------------------------------------------
+# Resilience cases
+# ---------------------------------------------------------------------------
+
+# Replace the Envoy proxy pods one at a time while traffic is flowing —
+# no request may fail.
+#
+# The pods are deleted rather than the Deployment being restarted: Envoy
+# Gateway owns the Deployment and reconciles it, so a rollout annotation
+# would just be reverted.
+case_rolling_update_no_loss() {
+    local url tmp pod before after failed total
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    tmp="$(mktemp)"
+
+    before="$(envoy_pod_uids)"
+
+    # Hammer the gateway in the background while the pods are replaced.
+    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- sh -c "
+        i=0
+        while [ \$i -lt 150 ]; do
+            curl -sS --max-time 5 -o /dev/null -w '%{http_code}\n' '${url}/v1' || echo 000
+            sleep 0.2
+            i=\$((i + 1))
+        done" > "${tmp}" 2>/dev/null &
+    local loop_pid=$!
+
+    for pod in $(envoy_pod_names); do
+        echo "deleting envoy pod ${pod}"
+        kubectl -n "$(envoy_proxy_namespace "$POC_GATEWAY")" delete pod "$pod" --wait=false >/dev/null 2>&1
+        # wait for the replacement to become ready
+        local i
+        for i in $(seq 1 60); do
+            if [ "$(envoy_ready_pods)" -ge 2 ]; then break; fi
+            sleep 2
+        done
+    done
+
+    wait "$loop_pid" 2>/dev/null
+    after="$(envoy_pod_uids)"
+
+    total="$(grep -c '' "${tmp}")"
+    failed="$(grep -cv '^200$' "${tmp}")"
+    rm -f "${tmp}"
+
+    echo "sent ${total} requests during the rollout, ${failed} failed"
+    if [ "${before}" = "${after}" ]; then
+        echo "the proxy pods were not replaced (${before})"
+        return 1
+    fi
+    echo "proxy pods replaced: ${before} → ${after}"
+    if [ "${failed}" -ne 0 ]; then
+        echo "${failed} request(s) failed while the proxies were replaced"
+        return 1
+    fi
+    echo "no request failed during the pod replacement"
+}
+
+# UIDs of the Envoy proxy pods (changes when they are replaced).
+envoy_pod_uids() {
+    local ns
+    ns="$(envoy_proxy_namespace "$POC_GATEWAY")" || return 1
+    kubectl -n "$ns" get pods -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
+        -o jsonpath='{range .items[*]}{.metadata.uid}{" "}{end}' 2>/dev/null
+}
+
+# Names of the Envoy proxy pods.
+envoy_pod_names() {
+    local ns
+    ns="$(envoy_proxy_namespace "$POC_GATEWAY")" || return 1
+    kubectl -n "$ns" get pods -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
+        -o jsonpath='{range .items[*]}{.metadata.name}{" "}{end}' 2>/dev/null
+}
+
+# Number of ready Envoy proxy pods.
+envoy_ready_pods() {
+    local ns
+    ns="$(envoy_proxy_namespace "$POC_GATEWAY")" || { echo 0; return 1; }
+    kubectl -n "$ns" get pods -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
+        -o jsonpath='{range .items[?(@.status.phase=="Running")]}{.status.containerStatuses[0].ready}{"\n"}{end}' 2>/dev/null \
+        | grep -c '^true$'
+}
+
+# The Envoy Gateway control plane must survive a restart: the data plane
+# keeps serving with the configuration it already has, and the new
+# controller picks the Gateway back up.
+case_control_plane_restart() {
+    local old_pod new_pod url code
+    old_pod="$(kubectl -n "$EG_NAMESPACE" get pod -l control-plane=envoy-gateway \
+        -o jsonpath='{.items[0].metadata.name}')"
+    [ -n "$old_pod" ] || { echo "no Envoy Gateway controller pod found"; return 1; }
+    echo "deleting the controller pod ${old_pod}"
+
+    kubectl -n "$EG_NAMESPACE" delete pod "$old_pod" --wait=false >/dev/null 2>&1
+    kubectl -n "$EG_NAMESPACE" wait --for=condition=Ready \
+        pod -l control-plane=envoy-gateway --timeout=180s >/dev/null || {
+        echo "the controller did not come back"
+        return 1
+    }
+    new_pod="$(kubectl -n "$EG_NAMESPACE" get pod -l control-plane=envoy-gateway \
+        -o jsonpath='{.items[0].metadata.name}')"
+    echo "controller is back as ${new_pod}"
+    if [ "$new_pod" = "$old_pod" ]; then
+        echo "the controller pod was not replaced"
+        return 1
+    fi
+
+    # The Gateway must still be programmed ...
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_GATEWAY}" 120 || return 1
+
+    # ... and traffic must still flow.
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/v1" 2>/dev/null)"
+    if [ "$code" != "200" ]; then
+        echo "traffic did not recover after the controller restart (${code})"
+        return 1
+    fi
+    echo "the gateway survived the control plane restart"
+}
+
 # Scaling the backend down must turn into a 503 from Envoy.
 case_backend_unavailable_503() {
     local url i code
@@ -808,6 +1014,10 @@ validate() {
     run_case "T21 TCP payload round-trips (TCPRoute)"   case_tcp_proxy_routing
     run_case "T22 TCP cluster has both replicas"       case_tcp_cluster_endpoints
     run_case "T23 TCP external LoadBalancer access"    case_tcp_external_access
+    run_case "T24 gRPC call routed (GRPCRoute)"         case_grpc_route
+    run_case "T25 TLS passthrough (TLSRoute)"           case_tls_passthrough
+    run_case "T26 proxy rollout without traffic loss"   case_rolling_update_no_loss
+    run_case "T27 control plane restart self-heals"     case_control_plane_restart
 
     echo
     echo "=========================================="
