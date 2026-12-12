@@ -179,12 +179,12 @@ apply_manifests() {
 
 # Wait until every workload of the POC is ready.
 wait_for_workloads() {
-    local ok=1
+    local rc=0
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
-        deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr --timeout=180s || ok=0
+        deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
-        pod/"$POC_CLIENT" --timeout=180s || ok=0
-    return $ok
+        pod/"$POC_CLIENT" --timeout=180s || rc=1
+    return $rc
 }
 
 # The address the in-cluster client uses to reach the gateway.
