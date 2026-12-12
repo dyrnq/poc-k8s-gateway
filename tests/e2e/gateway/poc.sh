@@ -777,6 +777,34 @@ case_cors() {
     echo "CORS enforced: allowed origin gets the header, disallowed one does not"
 }
 
+
+# A fixed response produced by Envoy itself (HTTPRouteFilter
+# directResponse): the request must not reach the backend.
+case_direct_response() {
+    local url body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/direct" || true
+    body="$REQ_BODY"
+    echo "response: $(printf '%s' "$body" | head -2 | tr '\n' '|')"
+
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200, got ${REQ_CODE}"
+        return 1
+    fi
+    # The body comes from the filter, not from echo-v1 — that is what
+    # proves the request was answered by Envoy instead of proxied.
+    if ! grep -q "served by envoy" <<<"$body"; then
+        echo "the response came from the backend, not from the direct response filter"
+        return 1
+    fi
+    if grep -q "backend-v1" <<<"$body"; then
+        echo "the backend answered — the direct response filter did not short-circuit"
+        return 1
+    fi
+    echo "direct response served by Envoy, the backend was not involved"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1205,6 +1233,7 @@ validate() {
     run_case "T27 control plane restart self-heals"     case_control_plane_restart
     run_case "T28 basic auth enforced (SecurityPolicy)" case_basic_auth
     run_case "T29 CORS enforced (SecurityPolicy)"     case_cors
+    run_case "T30 direct response (HTTPRouteFilter)" case_direct_response
 
     echo
     echo "=========================================="

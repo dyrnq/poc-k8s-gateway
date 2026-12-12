@@ -1,0 +1,47 @@
+# A fixed response produced by Envoy itself — the request never reaches
+# a backend.
+#
+# HTTPRouteFilter is Envoy Gateway's own filter CRD
+# (gateway.networking.x-k8s.io/v1alpha1); the route references it with
+# an ExtensionRef filter. The backendRef is still there (a route needs
+# one), but the direct response short-circuits the upstream call.
+#
+# The response body carries a marker that no backend would produce, so
+# the assertion proves the request was answered by Envoy rather than
+# proxied.
+---
+apiVersion: gateway.networking.x-k8s.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-direct-response
+  namespace: eg-poc
+spec:
+  directResponse:
+    statusCode: 200
+    body:
+      inline: "served by envoy, not by the backend\n"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-direct
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /direct
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.networking.x-k8s.io
+            kind: HTTPRouteFilter
+            name: eg-poc-direct-response
+      backendRefs:
+        - name: echo-v1
+          port: 8080
