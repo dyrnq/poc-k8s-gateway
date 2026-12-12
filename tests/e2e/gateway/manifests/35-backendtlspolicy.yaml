@@ -45,7 +45,7 @@ spec:
             type: PathPrefix
             value: /tls-bad
       backendRefs:
-        - name: echo-tls
+        - name: echo-tls-bad
           port: 8443
 ---
 apiVersion: gateway.networking.k8s.io/v1
@@ -54,10 +54,14 @@ metadata:
   name: eg-poc-tls-ok-policy
   namespace: eg-poc
 spec:
+  # A BackendTLSPolicy targets the *backend*, not the route — Envoy
+  # Gateway looks the policy up by the backend reference. The
+  # sectionName is the Service's port name.
   targetRefs:
-    - group: gateway.networking.k8s.io
-      kind: HTTPRoute
-      name: eg-poc-tls-ok
+    - group: ""
+      kind: Service
+      name: echo-tls
+      sectionName: https
   validation:
     # The hostname the backend certificate is validated against — it has
     # to be a SAN of that certificate. The POC's self-signed certificate
@@ -76,9 +80,10 @@ metadata:
   namespace: eg-poc
 spec:
   targetRefs:
-    - group: gateway.networking.k8s.io
-      kind: HTTPRoute
-      name: eg-poc-tls-bad
+    - group: ""
+      kind: Service
+      name: echo-tls-bad
+      sectionName: https
   validation:
     hostname: eg-poc.local
     caCertificateRefs:

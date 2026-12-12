@@ -68,10 +68,26 @@ spec:
           secret:
             secretName: eg-poc-backend-tls
 ---
+# Two Services over the same pods: a BackendTLSPolicy targets a backend
+# (not a route), and two policies may not target the same backend — so
+# the "wrong CA" case needs its own Service.
 apiVersion: v1
 kind: Service
 metadata:
   name: echo-tls
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-tls
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-tls-bad
   namespace: eg-poc
 spec:
   selector:
