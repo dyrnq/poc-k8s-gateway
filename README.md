@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 20 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 23 条断言把
 Gateway API 的核心能力逐条验证一遍。整条流水线约 1-2 分钟跑完。
 
 CI 流水线每次运行都新建一个一次性的 k3s 集群，安装控制面，跑完整验证
@@ -70,7 +70,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 20 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 23 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -133,6 +133,9 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T18 | Envoy Prometheus metrics | admin 口 `/stats/prometheus` 有请求计数器 |
 | T19 | backend down returns 503 | 后端缩容到 0 → Envoy 返回 503（no healthy upstream） |
 | T20 | backend recovery returns 200 | 后端扩容回来 → 恢复 200 |
+| T21 | TCP payload round-trips | TCP 负载经 Envoy 原样回到客户端（TCPRoute，L4 代理） |
+| T22 | TCP cluster has both replicas | Envoy 为 TCPRoute 建了 L4 cluster，两个副本都是 endpoint |
+| T23 | TCP external LoadBalancer access | 集群外经 k3s ServiceLB 主机端口的 TCP 回环 |
 
 ---
 
@@ -153,12 +156,33 @@ sudo -E scripts/run-poc.sh --install-k3s
 
 **刻意没有兜底 `/` 规则**，这样"无匹配 → 404"才能成为一条真实断言。
 
-### 后端为什么用两种镜像
+### L4：TCPRoute
+
+HTTP 之外还验证了一条 TCP 路径，用来确认 Envoy 的 L4 代理能力：
+
+```
+Gateway listener tcp :8443 (protocol: TCP)  →  TCPRoute eg-poc-tcp  →  echo-tcp (2 副本)
+```
+
+后端用 `alpine/socat` 的 `SYSTEM:echo $POD_NAME; cat`——每个连接先回一行
+Pod 名，再把收到的字节原样吐回来。于是：
+
+- **T21**：负载经过 Envoy 后字节不变（回显），且响应第一行指明是哪个副本
+- **T22**：查 Envoy admin 的 `/clusters?format=json`，TCPRoute 对应的 L4
+  cluster 必须列出**两个** endpoint——这才是"负载均衡已就位"的证据
+  （cluster 名按 Envoy Gateway 的规则是 `<route kind>/<ns>/<name>/rule/<n>`）
+- **T23**：集群外用 bash 的 `/dev/tcp` 直连节点主机端口，同样完成回环
+
+TCP listener 选 8443 而不是 9000，是因为 k3s ServiceLB 默认的端口范围是
+`80-443`：落在范围内才能像 HTTP 那样从集群外访问。
+
+### 后端为什么用三种镜像
 
 | 镜像 | 作用 |
 |------|------|
 | `hashicorp/http-echo:1.0` | 响应体固定（`backend-v1` / `backend-v2`），用来断言"请求打到了哪个后端" |
 | `nginx:alpine` | 把 method/path/host/自定义头原样反射出来，用来断言"路径改写和请求头确实穿过了 Envoy" |
+| `alpine/socat:1.7.4.3-r0` | TCP 回显，兼作 TCP 客户端（集群内外都用它，runner 上不需要额外工具） |
 
 ### 集群外访问依赖 k3s ServiceLB
 

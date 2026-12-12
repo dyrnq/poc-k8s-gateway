@@ -32,7 +32,10 @@ POC_GATEWAY="${POC_GATEWAY:-eg-poc}"
 POC_GATEWAYCLASS="${POC_GATEWAYCLASS:-eg-poc}"
 POC_ROUTE="${POC_ROUTE:-eg-poc}"
 POC_ROUTE_HOST="${POC_ROUTE_HOST:-eg-poc-host}"
+POC_ROUTE_TCP="${POC_ROUTE_TCP:-eg-poc-tcp}"
 POC_CLIENT="${POC_CLIENT:-poc-client}"
+POC_TCP_CLIENT="${POC_TCP_CLIENT:-poc-tcp-client}"
+POC_TCP_PORT="${POC_TCP_PORT:-8443}"
 EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -141,6 +144,29 @@ gw_response_headers() {
         curl -sS --max-time 15 -D - -o /dev/null "$@" "$url" 2>/dev/null
 }
 
+# Fetch a path from the Envoy admin endpoint.
+#
+# The admin port (19000) is only reachable from inside the pod's network
+# namespace, so the request goes through a port-forward — that way no
+# tooling has to exist inside the Envoy image.
+#
+# Usage: envoy_admin_get <path>
+envoy_admin_get() {
+    local path="$1"
+    local ref pod pod_ns pf_pid
+    ref="$(envoy_pod_ref "$POC_GATEWAY")" || return 1
+    pod="${ref#*/}"
+    pod_ns="${ref%%/*}"
+
+    kubectl -n "$pod_ns" port-forward "pod/${pod}" 19000:19000 >/dev/null 2>&1 &
+    pf_pid=$!
+    sleep 4
+
+    curl -sS --max-time 15 "http://127.0.0.1:19000${path}" 2>/dev/null
+    kill "$pf_pid" >/dev/null 2>&1 || true
+    wait "$pf_pid" >/dev/null 2>&1 || true
+}
+
 # ---------------------------------------------------------------------------
 # Setup
 # ---------------------------------------------------------------------------
@@ -185,9 +211,9 @@ apply_manifests() {
 wait_for_workloads() {
     local rc=0
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
-        deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr --timeout=180s || rc=1
+        deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
-        pod/"$POC_CLIENT" --timeout=180s || rc=1
+        pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     return $rc
 }
 
@@ -241,6 +267,7 @@ setup() {
     wait_for_envoy_proxy_ready "${POC_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE}" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_HOST}" 180 || return 1
+    wait_for_tcproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_TCP}" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -562,19 +589,8 @@ case_access_log_emitted() {
 
 # Envoy's Prometheus endpoint must expose the request counters.
 case_prometheus_metrics() {
-    local pod pod_ns pf_pid ref
-    ref="$(envoy_pod_ref "$POC_GATEWAY")" || { echo "no envoy pod found"; return 1; }
-    pod="${ref#*/}"
-    pod_ns="${ref%%/*}"
-
-    kubectl -n "$pod_ns" port-forward "pod/${pod}" 19000:19000 >/dev/null 2>&1 &
-    pf_pid=$!
-    sleep 4
-
     local out
-    out="$(curl -sS --max-time 15 http://127.0.0.1:19000/stats/prometheus 2>&1)"
-    kill "$pf_pid" >/dev/null 2>&1 || true
-    wait "$pf_pid" >/dev/null 2>&1 || true
+    out="$(envoy_admin_get "/stats/prometheus")"
 
     if grep -q "envoy_cluster_upstream_rq_total" <<<"$out"; then
         grep -m3 "envoy_cluster_upstream_rq_total" <<<"$out" | sed 's/^/    /'
@@ -586,6 +602,102 @@ case_prometheus_metrics() {
     fi
     echo "no Envoy request counters found on /stats/prometheus"
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# L4 (TCP) cases
+# ---------------------------------------------------------------------------
+
+# The address of the TCP listener of the gateway.
+tcp_gateway_address() {
+    local ref
+    ref="$(envoy_service_ref "$POC_GATEWAY")" || return 1
+    echo "${ref#*/}.${ref%%/*}.svc.cluster.local:${POC_TCP_PORT}"
+}
+
+# A TCP payload must round-trip through Envoy unchanged.
+#
+# The backend answers with "<pod-name>\n" followed by the echoed
+# payload, so the response proves two things at once: the bytes made it
+# through the L4 proxy untouched, and the request was served by a
+# concrete backend replica.
+case_tcp_proxy_routing() {
+    local url marker out pod
+    url="$(tcp_gateway_address)" || { echo "gateway service not found"; return 1; }
+    marker="poc-tcp-$$"
+
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
+        sh -c "printf '%s\n' '${marker}' | socat -T5 - TCP:${url}" 2>/dev/null)"
+    echo "response: $(printf '%s' "$out" | tr '\n' '|')"
+
+    if ! grep -q "$marker" <<<"$out"; then
+        echo "the payload was not echoed back"
+        return 1
+    fi
+    pod="$(printf '%s' "$out" | head -1)"
+    if [ -z "$pod" ]; then
+        echo "the response carries no backend identity"
+        return 1
+    fi
+    echo "payload round-tripped through Envoy, served by ${pod}"
+}
+
+# Envoy must have programmed an L4 cluster for the TCPRoute with the
+# backend replicas as endpoints — that is the load balancing setup.
+#
+# The cluster name follows Envoy Gateway's scheme
+# <route kind>/<namespace>/<route>/rule/<index>.
+case_tcp_cluster_endpoints() {
+    local out cluster hosts
+    out="$(envoy_admin_get "/clusters?format=json")"
+    [ -n "$out" ] || { echo "no answer from the Envoy admin endpoint"; return 1; }
+
+    cluster="$(jq -r --arg p "tcproute/${POC_NAMESPACE}/${POC_ROUTE_TCP}" \
+        '[.[] | select(.name | startswith($p))] | first | .name // empty' <<<"$out" 2>/dev/null)"
+    if [ -z "$cluster" ]; then
+        echo "no TCP cluster for ${POC_ROUTE_TCP} in Envoy's cluster list:"
+        jq -r '.[].name' <<<"$out" 2>/dev/null | sed 's/^/    /' | head -20
+        return 1
+    fi
+
+    hosts="$(jq -r --arg c "$cluster" \
+        '[.[] | select(.name == $c) | (.host_statuses // []) | length] | first // 0' <<<"$out" 2>/dev/null)"
+    echo "cluster ${cluster} has ${hosts} endpoint(s)"
+    if [ "${hosts:-0}" -lt 2 ]; then
+        echo "expected the cluster to know both backend replicas"
+        return 1
+    fi
+    echo "TCP cluster is programmed with both replicas"
+}
+
+# The TCP listener must also be reachable from outside the cluster,
+# through the k3s ServiceLB host port.
+case_tcp_external_access() {
+    local addr marker out pod
+    addr="$(gateway_address "$POC_GATEWAY")" || {
+        echo "no load balancer address available"
+        return 1
+    }
+    marker="poc-tcp-ext-$$"
+
+    # bash's /dev/tcp keeps the runner free of extra tooling.
+    if ! exec 3<>"/dev/tcp/${addr}/${POC_TCP_PORT}" 2>/dev/null; then
+        echo "cannot connect to ${addr}:${POC_TCP_PORT}"
+        return 1
+    fi
+    printf '%s\n' "$marker" >&3
+    # The server keeps the connection open, so read the two lines we
+    # expect and let the timeout cut the rest.
+    out="$(timeout 10 cat <&3 | head -2)"
+    exec 3<&- 2>/dev/null || true
+
+    echo "response: $(printf '%s' "$out" | tr '\n' '|')"
+    if ! grep -q "$marker" <<<"$out"; then
+        echo "the payload was not echoed back over the external path"
+        return 1
+    fi
+    pod="$(printf '%s' "$out" | head -1)"
+    echo "payload round-tripped from outside the cluster, served by ${pod}"
 }
 
 # Scaling the backend down must turn into a 503 from Envoy.
@@ -660,6 +772,9 @@ validate() {
     run_case "T18 Envoy Prometheus metrics"            case_prometheus_metrics
     run_case "T19 backend down returns 503"            case_backend_unavailable_503
     run_case "T20 backend recovery returns 200"        case_backend_recovery_200
+    run_case "T21 TCP payload round-trips (TCPRoute)"   case_tcp_proxy_routing
+    run_case "T22 TCP cluster has both replicas"       case_tcp_cluster_endpoints
+    run_case "T23 TCP external LoadBalancer access"    case_tcp_external_access
 
     echo
     echo "=========================================="

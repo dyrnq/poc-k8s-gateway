@@ -26,3 +26,30 @@ spec:
           cpu: 200m
           memory: 64Mi
   restartPolicy: Never
+---
+# TCP client for the L4 validation. socat is used as the client as well
+# as the backend, so no extra tooling is needed inside the cluster.
+#
+# The image's entrypoint is socat, so the command has to be overridden
+# to keep the container alive.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: poc-tcp-client
+  namespace: eg-poc
+  labels:
+    app: poc-tcp-client
+spec:
+  containers:
+    - name: socat
+      image: alpine/socat:1.7.4.3-r0
+      command: ["sleep"]
+      args: ["3600"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+  restartPolicy: Never

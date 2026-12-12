@@ -107,6 +107,20 @@ _httproute_accepted() {
     local ns="$1" name="$2"
     local json
     json="$(kubectl -n "$ns" get httproute "$name" -o json 2>/dev/null)" || return 1
+    _xroute_conditions_ok "$json" "HTTPRoute/${name}"
+}
+
+# TCPRoute: same status shape as an HTTPRoute.
+_tcproute_accepted() {
+    local ns="$1" name="$2"
+    local json
+    json="$(kubectl -n "$ns" get tcproute "$name" -o json 2>/dev/null)" || return 1
+    _xroute_conditions_ok "$json" "TCPRoute/${name}"
+}
+
+# Shared condition check for the xRoute kinds.
+_xroute_conditions_ok() {
+    local json="$1" label="$2"
     local bad
     bad="$(jq -r '
         [ .status.parents[]?
@@ -114,7 +128,7 @@ _httproute_accepted() {
                    or ([ .conditions[]? | select(.type == "ResolvedRefs" and .status == "True") ] | length) == 0)
            | .controllerName ] | join(",")' <<<"$json" 2>/dev/null)"
     if [ -n "$bad" ]; then
-        echo "HTTPRoute/${name} not accepted by: ${bad} — $(jq -c '[.status.parents[]?.conditions[]? | {type, status, reason, message}]' <<<"$json" 2>/dev/null)"
+        echo "${label} not accepted by: ${bad} — $(jq -c '[.status.parents[]?.conditions[]? | {type, status, reason, message}]' <<<"$json" 2>/dev/null)"
         return 1
     fi
     echo "Accepted=True ResolvedRefs=True"
@@ -168,6 +182,11 @@ wait_for_gateway_programmed() {
 wait_for_httproute_accepted() {
     local ns="$1" name="$2" timeout="${3:-180}"
     wait_until "$timeout" "HTTPRoute/${name} accepted" _httproute_accepted "$ns" "$name"
+}
+
+wait_for_tcproute_accepted() {
+    local ns="$1" name="$2" timeout="${3:-180}"
+    wait_until "$timeout" "TCPRoute/${name} accepted" _tcproute_accepted "$ns" "$name"
 }
 
 wait_for_envoy_proxy_ready() {

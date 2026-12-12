@@ -32,3 +32,14 @@ spec:
       allowedRoutes:
         namespaces:
           from: Same
+    # L4 listener for the TCPRoute. The port is inside k3s' default
+    # ServiceLB range (80-443), so the listener is reachable from
+    # outside the cluster on the node's host port as well.
+    - name: tcp
+      protocol: TCP
+      port: 8443
+      allowedRoutes:
+        kinds:
+          - kind: TCPRoute
+        namespaces:
+          from: Same

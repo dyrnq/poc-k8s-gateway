@@ -1,0 +1,69 @@
+# TCP echo backend for the L4 (TCPRoute) validation.
+#
+# socat answers every connection with "<pod-name>\n" followed by a
+# byte-for-byte echo of whatever the client sent. The pod name in the
+# response is what makes the load-balancing assertion possible: with two
+# replicas, Envoy's cluster has two endpoints and the responses can be
+# attributed to a concrete backend.
+#
+# The image's entrypoint is socat, so the listener is configured through
+# `args`. "SYSTEM:..." runs the command through /bin/sh, which is what
+# expands $POD_NAME at connection time from the container environment.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-tcp
+  namespace: eg-poc
+  labels:
+    app: echo-tcp
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: echo-tcp
+  template:
+    metadata:
+      labels:
+        app: echo-tcp
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            - "SYSTEM:echo $POD_NAME; cat"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: tcp
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-tcp
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-tcp
+  ports:
+    - name: tcp
+      port: 8080
+      targetPort: 8080

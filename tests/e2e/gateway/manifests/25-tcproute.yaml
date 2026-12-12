@@ -1,0 +1,19 @@
+# L4 routing: a TCPRoute pointing at the TCP echo backend.
+#
+# apiVersion is gateway.networking.k8s.io/v1 — TCPRoute graduated to v1
+# in Gateway API v1.6.1 (the version Envoy Gateway v1.10.1 ships) and
+# that is its storage version. The v1 schema allows a single rule per
+# route, which is all this POC needs.
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata:
+  name: eg-poc-tcp
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+  rules:
+    - backendRefs:
+        - name: echo-tcp
+          port: 8080
