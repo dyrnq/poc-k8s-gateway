@@ -1168,9 +1168,13 @@ case_tls_passthrough() {
     local ref host ip out
     ref="$(envoy_service_ref "$POC_GATEWAY")" || { echo "gateway service not found"; return 1; }
     host="${ref#*/}.${ref%%/*}.svc.cluster.local"
-    ip="$(kubectl -n "$POC_NAMESPACE" get gateway "$POC_GATEWAY" \
-        -o jsonpath='{.status.addresses[0].value}')"
-    [ -n "$ip" ] || { echo "the gateway has no address"; return 1; }
+    # Connect to the in-cluster ClusterIP, not to the gateway's status
+    # address: on k3s that address is the node IP behind the
+    # ServiceLB, so it adds a host-port mapping between the client and
+    # Envoy. The external path is already covered by the TCP case; this
+    # one is about the passthrough itself.
+    ip="$(kubectl -n "${ref%%/*}" get svc "${ref#*/}" -o jsonpath='{.spec.clusterIP}')"
+    [ -n "$ip" ] || { echo "the gateway service has no ClusterIP"; return 1; }
 
     out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
         curl -sS -k --max-time 15 \
@@ -1180,6 +1184,14 @@ case_tls_passthrough() {
 
     if ! grep -q "tls-check" <<<"$out"; then
         echo "the request did not reach the TLS backend"
+        # Show what Envoy saw: did the connection arrive at the
+        # passthrough listener, and did it reach the route's cluster?
+        echo "--- envoy counters ---"
+        envoy_admin_get "/stats?filter=tlsroute" 2>/dev/null |
+            grep -E "cx_total|rq_total|upstream_cx" | head -6
+        echo "--- listener counters ---"
+        envoy_admin_get "/stats?filter=listener" 2>/dev/null |
+            grep -E "8444" | head -6
         return 1
     fi
     if ! grep -qi "tls" <<<"$out"; then
