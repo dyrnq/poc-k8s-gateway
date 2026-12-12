@@ -212,6 +212,16 @@ EnvoyProxy 把网关 Service 设成 `type: LoadBalancer`；k3s 内置的 Service
 | Envoy Gateway | `v1.10.1` | Helm chart 版本与 release tag 一一对应 |
 | Gateway API | 随 chart 安装 | chart 的 `crds/` 目录自带 Gateway API（experimental 通道）+ Envoy Gateway CRD |
 
+**Kubernetes 版本要求**：Envoy Gateway v1.10 官方兼容矩阵列出的是
+Kubernetes **v1.34 – v1.37**（本仓库的 k3s v1.36.5 对应 Kubernetes 1.36，
+在范围内）。矩阵在这里：
+<https://gateway.envoyproxy.io/news/releases/matrix>
+
+Gateway API 项目自身没有固定的最低版本，用的是滚动窗口策略——每个 release
+支持当时**最近的 5 个 Kubernetes minor 版本**，所以通常不需要为了升级
+Gateway API 而升级集群：
+<https://gateway-api.sigs.k8s.io/guides/crd-management/>
+
 ---
 
 ## 故障排查
