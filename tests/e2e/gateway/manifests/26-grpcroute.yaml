@@ -3,6 +3,21 @@
 # A GRPCRoute attaches to an HTTP listener (gRPC is HTTP/2), and the
 # method match uses the fully qualified gRPC service name — the same
 # form the Gateway API conformance suite uses.
+#
+# Two rules:
+#
+#   1. method GrpcEcho/Echo → echo-grpc-v1   (the one under test)
+#   2. everything else      → echo-grpc-v2   (catch-all)
+#
+# The catch-all rule is what makes the method match verifiable: gRPC
+# clients discover the service through the gRPC reflection service,
+# which is a different method. Envoy answers an unmatched gRPC request
+# with grpc-status 12 (UNIMPLEMENTED), and grpcurl would report "server
+# does not support the reflection API" instead of doing the call.
+#
+# The two rules point at different backends, so the response says which
+# rule matched: the reflection request goes to v2, the actual Echo call
+# to v1.
 apiVersion: gateway.networking.k8s.io/v1
 kind: GRPCRoute
 metadata:
@@ -18,5 +33,8 @@ spec:
             service: gateway_api_conformance.echo_basic.grpcecho.GrpcEcho
             method: Echo
       backendRefs:
-        - name: echo-grpc
+        - name: echo-grpc-v1
+          port: 8080
+    - backendRefs:
+        - name: echo-grpc-v2
           port: 8080

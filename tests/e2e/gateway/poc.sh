@@ -252,7 +252,7 @@ wait_for_workloads() {
     local rc=0
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
         deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp \
-        deployment/echo-grpc deployment/echo-tls --timeout=180s || rc=1
+        deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -615,29 +615,35 @@ case_external_loadbalancer_access() {
 
 # The Envoy access log must contain the request that was just made.
 case_access_log_emitted() {
-    local url marker pod pod_ns ref logs
+    local url marker pod_ns ref logs
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
     marker="poc-accesslog-$$"
 
     gw_request "${url}/v1/${marker}" || true
     [ "$REQ_CODE" = "200" ] || { echo "probe request failed with ${REQ_CODE}"; return 1; }
 
-    ref="$(envoy_pod_ref "$POC_GATEWAY")" || { echo "no envoy pod found"; return 1; }
-    pod="${ref#*/}"
-    pod_ns="${ref%%/*}"
+    pod_ns="$(envoy_proxy_namespace "$POC_GATEWAY")" || {
+        echo "no envoy pod found"
+        return 1
+    }
 
     # The access log is written to stdout, so it shows up in the
     # container log of the Envoy proxy. The pod has two containers
     # (envoy + shutdown-manager) — ask for the envoy one explicitly
     # instead of relying on it being first.
-    local i
+    #
+    # Every proxy replica has to be checked: with two replicas the
+    # request may well have been served by the second one.
+    local i pod
     for i in $(seq 1 10); do
-        logs="$(kubectl -n "$pod_ns" logs "$pod" -c envoy --tail=200 2>/dev/null)"
-        if grep -q "$marker" <<<"$logs"; then
-            echo "access log entry:"
-            grep "$marker" <<<"$logs" | tail -1 | sed 's/^/    /'
-            return 0
-        fi
+        for pod in $(envoy_pod_names); do
+            logs="$(kubectl -n "$pod_ns" logs "$pod" -c envoy --tail=200 2>/dev/null)"
+            if grep -q "$marker" <<<"$logs"; then
+                echo "access log entry (from ${pod}):"
+                grep "$marker" <<<"$logs" | tail -1 | sed 's/^/    /'
+                return 0
+            fi
+        done
         sleep 2
     done
     echo "no access log entry found for ${marker}"
@@ -782,13 +788,15 @@ case_tcp_external_access() {
 # "pod deleted" notice lands in the same stream as the pod's output,
 # and a failing call would be indistinguishable from an empty one.
 case_grpc_route() {
-    local ref host pod out phase
+    local ref host pod_v1 pod_v2 out phase
     ref="$(envoy_service_ref "$POC_GATEWAY")" || { echo "gateway service not found"; return 1; }
     host="${ref#*/}.${ref%%/*}.svc.cluster.local"
 
-    pod="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-grpc \
+    pod_v1="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-grpc-v1 \
         -o jsonpath='{.items[0].metadata.name}')"
-    [ -n "$pod" ] || { echo "no gRPC backend pod found"; return 1; }
+    pod_v2="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-grpc-v2 \
+        -o jsonpath='{.items[0].metadata.name}')"
+    [ -n "$pod_v1" ] && [ -n "$pod_v2" ] || { echo "no gRPC backend pods found"; return 1; }
 
     kubectl -n "$POC_NAMESPACE" delete pod "$POC_GRPC_PROBE" --ignore-not-found >/dev/null 2>&1
     kubectl -n "$POC_NAMESPACE" run "$POC_GRPC_PROBE" --restart=Never \
@@ -823,11 +831,17 @@ case_grpc_route() {
         echo "the gRPC call returned nothing"
         return 1
     fi
-    if ! grep -q "$pod" <<<"$out"; then
-        echo "the response does not mention the backend pod ${pod}"
+    # The method-matched rule must have won: the call has to be served
+    # by v1, not by the backend of the catch-all rule.
+    if ! grep -q "$pod_v1" <<<"$out"; then
+        echo "the response does not mention ${pod_v1} (the method-matched backend)"
         return 1
     fi
-    echo "gRPC call routed to ${pod}"
+    if grep -q "$pod_v2" <<<"$out"; then
+        echo "the response mentions ${pod_v2} — the catch-all rule matched instead"
+        return 1
+    fi
+    echo "gRPC call routed to ${pod_v1} by the method-matched rule"
 }
 
 # TLS passthrough: Envoy routes on the SNI and forwards the encrypted
@@ -955,6 +969,15 @@ case_control_plane_restart() {
 
     kubectl -n "$EG_NAMESPACE" delete pod "$old_pod" --wait=false >/dev/null 2>&1
 
+    # Wait for the old pod to actually be gone: with --wait=false the
+    # deletion is asynchronous, and the old pod is still Ready for a
+    # moment — polling right away would just find it again.
+    local i
+    for i in $(seq 1 60); do
+        kubectl -n "$EG_NAMESPACE" get pod "$old_pod" >/dev/null 2>&1 || break
+        sleep 1
+    done
+
     # Poll for a Ready controller pod instead of `kubectl wait -l ...`:
     # kubectl wait resolves the label selector once, at the start, and
     # then fails with "not found" when the pod it is waiting for is
@@ -962,7 +985,7 @@ case_control_plane_restart() {
     new_pod=""
     for i in $(seq 1 90); do
         new_pod="$(kubectl -n "$EG_NAMESPACE" get pod -l control-plane=envoy-gateway -o json 2>/dev/null |
-            jq -r '[.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name] | first // empty')"
+            jq -r --arg old "$old_pod" '[.items[] | select(.metadata.name != $old) | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name] | first // empty')"
         [ -n "$new_pod" ] && break
         sleep 2
     done
