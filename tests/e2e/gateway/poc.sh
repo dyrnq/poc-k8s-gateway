@@ -254,6 +254,20 @@ wait_for_workloads() {
         deployment/echo-grpc deployment/echo-tls --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
+    if [ "$rc" -ne 0 ]; then
+        # Say *why* a workload never came up. A bare "timed out" sends
+        # the reader hunting, and a container that crash-loops still
+        # reports phase=Running — so look at the container readiness.
+        echo "=== pods that are not ready ==="
+        kubectl -n "$POC_NAMESPACE" get pods -o wide
+        local pod
+        for pod in $(kubectl -n "$POC_NAMESPACE" get pods -o json 2>/dev/null |
+            jq -r '.items[] | select(any(.status.containerStatuses[]?; .ready != true)) | .metadata.name'); do
+            echo "=== ${pod} ==="
+            kubectl -n "$POC_NAMESPACE" describe pod "$pod" 2>&1 | tail -15
+            kubectl -n "$POC_NAMESPACE" logs "$pod" --tail=20 2>&1 | tail -20
+        done
+    fi
     return $rc
 }
 

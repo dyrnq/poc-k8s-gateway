@@ -33,16 +33,13 @@ spec:
           env:
             - name: HTTPS_PORT
               value: "8443"
+            # The echo server hands these straight to Go's
+            # ListenAndServeTLS(certFile, keyFile) — they are file
+            # paths, not PEM content.
             - name: TLS_SERVER_CERT
-              valueFrom:
-                secretKeyRef:
-                  name: eg-poc-backend-tls
-                  key: tls.crt
+              value: /etc/tls/tls.crt
             - name: TLS_SERVER_PRIVKEY
-              valueFrom:
-                secretKeyRef:
-                  name: eg-poc-backend-tls
-                  key: tls.key
+              value: /etc/tls/tls.key
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -62,6 +59,14 @@ spec:
             limits:
               cpu: 200m
               memory: 64Mi
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: eg-poc-backend-tls
 ---
 apiVersion: v1
 kind: Service
