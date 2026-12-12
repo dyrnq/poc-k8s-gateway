@@ -47,6 +47,10 @@ gateway_dump_failure() {
         kubectl -n "$eg_ns" logs deployment/envoy-gateway --tail=200
     _dump "poc-pods.txt" kubectl -n "$ns" get pods -o wide
     _dump "poc-services.txt" kubectl -n "$ns" get svc,endpoints -o wide
+    # The gateway Service with its targetPorts — a wrong port mapping
+    # here is invisible in `kubectl get svc` (which only shows nodePorts).
+    _dump "gateway-service.yaml" kubectl -n "$eg_ns" get svc \
+        -l gateway.envoyproxy.io/owning-gateway-name="$gw" -o yaml
     _dump "gatewayclass.yaml" kubectl -n "$ns" get gatewayclass "$gw" -o yaml
     _dump "gateway.yaml" kubectl -n "$ns" get gateway "$gw" -o yaml
     _dump "httproute.yaml" kubectl -n "$ns" get httproute -o yaml
