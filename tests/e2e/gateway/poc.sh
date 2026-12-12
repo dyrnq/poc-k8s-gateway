@@ -276,7 +276,8 @@ wait_for_workloads() {
     local rc=0
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
         deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp \
-        deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls --timeout=180s || rc=1
+        deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls \
+        deployment/echo-slow --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -839,6 +840,35 @@ case_response_header_modifier() {
     echo "response header set and stripped by Envoy"
 }
 
+
+# Request timeout, enforced by a BackendTrafficPolicy.
+#
+# The backend answers after 5 seconds, the policy caps the request at
+# 1 second — so Envoy has to give up first. Both the status code and
+# the elapsed time are asserted: a 504 on its own could also come from
+# the backend, and a fast 504 could come from anything else.
+case_request_timeout() {
+    local url code start elapsed
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    start="$(date +%s%N)"
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" --         curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "${url}/slow" 2>/dev/null)"
+    elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+    echo "status=${code} elapsed=${elapsed}ms"
+
+    if [ "$code" != "504" ]; then
+        echo "expected 504, got ${code}"
+        return 1
+    fi
+    # The backend needs 5s; the timeout is 1s. The bound is generous
+    # because it also covers the kubectl exec overhead.
+    if [ "${elapsed:-0}" -gt 4000 ]; then
+        echo "the request took ${elapsed}ms — the timeout did not kick in"
+        return 1
+    fi
+    echo "the request timed out after ${elapsed}ms (the backend needs 5s)"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1269,6 +1299,7 @@ validate() {
     run_case "T29 CORS enforced (SecurityPolicy)"     case_cors
     run_case "T30 direct response (HTTPRouteFilter)" case_direct_response
     run_case "T31 response headers modified (filter)"  case_response_header_modifier
+    run_case "T32 request timeout (BackendTrafficPolicy)" case_request_timeout
 
     echo
     echo "=========================================="
