@@ -1,0 +1,16 @@
+# Local kubeconfig / certificates produced by the POC
+kubeconfig
+*.kubeconfig
+*.pem
+*.crt
+*.key
+
+# Scratch dirs
+/tmp/
+out/
+*.log
+
+# Editor / OS noise
+.idea/
+.vscode/
+.DS_Store
