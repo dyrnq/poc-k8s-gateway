@@ -1,0 +1,36 @@
+# Response header modification — the standard Gateway API filter.
+#
+# The filter sets one header and removes another. The removed one is
+# added by the backend (nginx), so the assertion proves Envoy really
+# stripped it on the way out rather than the backend never sending it.
+#
+# This is the "header mutation" capability that Envoy Gateway used to
+# expose through EnvoyExtensionPolicy.spec.headers — in v1.10 that field
+# is gone from the CRD, so the standard filter is the way to do it.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-headers
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /headers
+      filters:
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - name: x-poc
+                value: envoy-gateway
+            remove:
+              - x-backend-secret
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

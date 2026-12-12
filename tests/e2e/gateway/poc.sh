@@ -805,6 +805,40 @@ case_direct_response() {
     echo "direct response served by Envoy, the backend was not involved"
 }
 
+
+# Response header modification (standard Gateway API filter).
+#
+# Envoy must add one header and strip another on the way out. The
+# stripped one is added by the backend, so its absence proves Envoy
+# removed it — a backend that never sent it would look identical.
+case_response_header_modifier() {
+    local url headers body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    headers="$(gw_response_headers "${url}/headers")"
+    body="$(gw_request "${url}/headers" >/dev/null 2>&1; printf '%s' "$REQ_BODY")"
+
+    if ! grep -qi '^HTTP/.* 200' <<<"$headers"; then
+        echo "expected 200, got: $(head -1 <<<"$headers")"
+        return 1
+    fi
+    if ! grep -qi '^x-poc: envoy-gateway' <<<"$headers"; then
+        echo "the response has no x-poc header"
+        return 1
+    fi
+    if grep -qi '^x-backend-secret:' <<<"$headers"; then
+        echo "the backend header was not removed"
+        return 1
+    fi
+    # The request still reached the backend — the filter only touches
+    # the response headers.
+    if ! grep -q "backend=echo-hdr" <<<"$body"; then
+        echo "the request did not reach the backend: $(printf '%s' "$body" | head -1)"
+        return 1
+    fi
+    echo "response header set and stripped by Envoy"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1234,6 +1268,7 @@ validate() {
     run_case "T28 basic auth enforced (SecurityPolicy)" case_basic_auth
     run_case "T29 CORS enforced (SecurityPolicy)"     case_cors
     run_case "T30 direct response (HTTPRouteFilter)" case_direct_response
+    run_case "T31 response headers modified (filter)"  case_response_header_modifier
 
     echo
     echo "=========================================="

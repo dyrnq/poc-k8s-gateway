@@ -129,6 +129,10 @@ data:
 
         location / {
             default_type text/plain;
+            # x-backend-secret exists so the response-header-modifier
+            # case can assert that a header from the backend really
+            # gets removed on the way out.
+            add_header x-backend-secret "present" always;
             return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe\n";
         }
     }
