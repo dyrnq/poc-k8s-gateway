@@ -5,9 +5,8 @@
 在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 20 条断言把
 Gateway API 的核心能力逐条验证一遍。整条流水线约 1-2 分钟跑完。
 
-CI 流水线参考了 [mntrs](../mntrs) 项目中 `workflow` 的 **k3s 部分**：
-每次运行都新建一个一次性的 k3s 集群，安装控制面，跑完整验证矩阵，
-失败时导出状态快照，最后清理干净。
+CI 流水线每次运行都新建一个一次性的 k3s 集群，安装控制面，跑完整验证
+矩阵，失败时导出状态快照，最后清理干净。
 
 ```
 ┌──────────────┐   helm install    ┌───────────────────┐
@@ -185,7 +184,7 @@ EnvoyProxy 把网关 Service 设成 `type: LoadBalancer`；k3s 内置的 Service
 
 | 组件 | 版本 | 原因 |
 |------|------|------|
-| k3s | `v1.36.5+k3s1` | `get.k3s.io` 默认装浮动的 `stable` 通道，结果会随"哪天跑的"漂移；固定版本与 mntrs 的 k3s 作业保持一致 |
+| k3s | `v1.36.5+k3s1` | `get.k3s.io` 默认装浮动的 `stable` 通道，结果会随"哪天跑的"漂移；固定版本后结果只取决于本仓库的代码 |
 | Envoy Gateway | `v1.10.1` | Helm chart 版本与 release tag 一一对应 |
 | Gateway API | 随 chart 安装 | chart 的 `crds/` 目录自带 Gateway API（experimental 通道）+ Envoy Gateway CRD |
 
@@ -250,8 +249,6 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 - [Envoy Gateway 文档](https://gateway.envoyproxy.io/)
 - [Gateway API 规范](https://gateway-api.sigs.k8s.io/)
 - [k3s ServiceLB](https://docs.k3s.io/networking/networking-services#service-load-balancer)
-- 参考实现：[mntrs](../mntrs) 的 `.github/actions/setup-k3s-test-env` 与
-  `.github/workflows/csi-e2e.yml`
 
 ## License
 
