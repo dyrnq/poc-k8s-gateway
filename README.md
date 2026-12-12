@@ -83,8 +83,8 @@ gh workflow run envoy-gateway-poc.yml -f eg_version=v1.10.1
 
 ### Gateway API conformance
 
-同一个 workflow 里还有第二个作业 `gateway-api-conformance`，跑 **官方
-Gateway API conformance 套件**：
+单独的 workflow `gateway-api-conformance.yml` 跑 **官方 Gateway API
+conformance 套件**：
 
 ```bash
 git clone --depth 1 --branch v1.6.1 https://github.com/kubernetes-sigs/gateway-api.git
