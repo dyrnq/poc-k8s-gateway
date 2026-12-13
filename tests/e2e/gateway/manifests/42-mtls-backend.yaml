@@ -74,6 +74,9 @@ spec:
               cpu: 100m
               memory: 32Mi
           volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
             - name: server
               mountPath: /etc/tls
               readOnly: true
@@ -81,6 +84,9 @@ spec:
               mountPath: /etc/ca
               readOnly: true
       volumes:
+        - name: config
+          configMap:
+            name: echo-mtls-config
         - name: server
           secret:
             secretName: eg-poc-mtls-server
