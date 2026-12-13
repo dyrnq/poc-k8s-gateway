@@ -13,6 +13,15 @@
 # that signs both the server and the client certificate. The server
 # certificate carries the backend's Service DNS name as a SAN, because
 # that is the name Envoy connects to and verifies against.
+#
+# `autoSNIFromEndpointHostname` is what makes that work. Without it
+# Envoy Gateway configures the upstream TLS context with
+# `auto_sni_san_validation`, and the SNI it validates against is the
+# *downstream* Host header — the name the client used to reach the
+# gateway. The backend certificate would then have to carry the
+# gateway's own name as a SAN, which is nonsense. With the switch on,
+# Envoy uses the endpoint's hostname (the backend's Service DNS name)
+# as the SNI and checks the certificate against that.
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -118,6 +127,9 @@ spec:
         hostname: echo-mtls.eg-poc.svc.cluster.local
         port: 8443
   tls:
+    # The SNI (and therefore the name the backend certificate is
+    # checked against) is the endpoint's own hostname.
+    autoSNIFromEndpointHostname: true
     # The CA that signed the backend's certificate — the gateway
     # verifies the server against it.
     caCertificateRefs:
@@ -139,6 +151,7 @@ spec:
         hostname: echo-mtls.eg-poc.svc.cluster.local
         port: 8443
   tls:
+    autoSNIFromEndpointHostname: true
     caCertificateRefs:
       - group: ""
         kind: Secret

@@ -18,6 +18,13 @@
 # Both together show the switch really does something: without the
 # second one, "the request worked" would also be true if Envoy were
 # not speaking TLS to the backend at all.
+#
+# `autoSNIFromEndpointHostname` makes the SNI — and with it the name
+# the backend certificate is checked against — the endpoint's own
+# hostname instead of the downstream Host header. Without it the
+# second Backend would be rejected for the wrong reason (the name
+# would not match, not the CA), and the assertion would prove
+# nothing about certificate verification.
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: Backend
@@ -30,6 +37,7 @@ spec:
         hostname: echo-tls.eg-poc.svc.cluster.local
         port: 8443
   tls:
+    autoSNIFromEndpointHostname: true
     insecureSkipVerify: true
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -43,6 +51,7 @@ spec:
         hostname: echo-tls.eg-poc.svc.cluster.local
         port: 8443
   tls:
+    autoSNIFromEndpointHostname: true
     caCertificateRefs:
       - group: ""
         kind: Secret

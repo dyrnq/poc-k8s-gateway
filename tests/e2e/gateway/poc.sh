@@ -231,7 +231,7 @@ setup_tls_secret() {
     openssl req -x509 -nodes -newkey rsa:2048 \
         -keyout "${tmp}/tls.key" -out "${tmp}/tls.crt" \
         -days 2 -subj "/CN=eg-poc.local" \
-        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com,DNS:${POC_TLS_HOSTNAME}" \
+        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com,DNS:${POC_TLS_HOSTNAME},DNS:echo-tls.${POC_NAMESPACE}.svc.cluster.local" \
         >/dev/null 2>&1 || {
         echo "::error::openssl failed to generate the self-signed certificate"
         rm -rf "$tmp"
@@ -1303,49 +1303,20 @@ case_dynamic_resolver() {
 }
 
 
-# Turn on debug logging on every Envoy proxy pod.
-#
-# Envoy logs the reason for a failed upstream handshake at debug level
-# only, and the request may be served by any pod of the fleet — so all
-# of them have to be asked.
-envoy_debug_on() {
-    local ns pod port pf i j
-    ns="$(envoy_proxy_namespace "$POC_GATEWAY" 2>/dev/null)" || return 1
-    i=0
-    for pod in $(kubectl -n "$ns" get pods \
-        -l "gateway.envoyproxy.io/owning-gateway-name=${POC_GATEWAY}" \
-        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
-        i=$((i + 1))
-        port=$((19100 + i))
-        kubectl -n "$ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
-        pf=$!
-        # The forward needs a moment before it accepts connections.
-        for j in $(seq 1 30); do
-            if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
-                exec 3<&- 2>/dev/null || true
-                break
-            fi
-            sleep 1
-        done
-        curl -sS --max-time 10 "http://127.0.0.1:${port}/logging?level=debug" >/dev/null 2>&1 || true
-        kill "$pf" >/dev/null 2>&1 || true
-        wait "$pf" >/dev/null 2>&1 || true
-    done
-}
-
 # mTLS from the gateway to the backend.
 #
 # The backend requires a client certificate; the gateway presents one
 # when the Backend says so. The contrast case uses the same backend
 # without a client certificate — the handshake has to be rejected.
+#
+# The Backend sets `autoSNIFromEndpointHostname` — without it the
+# handshake fails for a reason that has nothing to do with the client
+# certificate: Envoy Gateway validates the backend certificate against
+# the *downstream* Host header, so the certificate would have to carry
+# the gateway's own name.
 case_mtls_backend() {
     local url code body
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
-
-    # Envoy only logs the reason for a failed upstream handshake at
-    # debug level, so the proxy has to be asked for it *before* the
-    # request is made.
-    envoy_debug_on || true
 
     code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
         curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' "${url}/mtls" 2>/dev/null)"
@@ -1370,47 +1341,30 @@ case_mtls_backend() {
     echo "the gateway presented the client certificate, and the backend rejected the one without it"
 }
 
-# Everything that is needed to tell apart the three ways the mTLS
-# handshake can die:
+# Everything that is needed to tell apart the ways the mTLS handshake
+# can die:
 #
 #   1. the backend does not accept the client certificate  (nginx log)
-#   2. the gateway does not present one                  (envoy log)
-#   3. the gateway rejects the backend's certificate      (envoy log)
+#   2. the gateway does not present one                  (envoy stats)
+#   3. the gateway rejects the backend's certificate      (envoy stats)
+#
+# The SSL counters name the reason: `ssl.fail_verify_san` means the
+# backend certificate did not match the name Envoy expected, while
+# `ssl.fail_verify_error` means the CA did not sign it.
 #
 # The direct probe from the client pod closes the loop: it talks to
 # the backend with the very same certificate, without the gateway in
 # between.
 mtls_diagnose() {
-    local url="$1" ref pod ns
-    url="${url}"
+    local url="$1"
 
     echo "--- response body ---"
     kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
         curl -sS -k --max-time 10 "${url}/mtls" 2>&1 | head -5
 
-    echo "--- envoy cluster counters ---"
-    envoy_admin_get "/stats?filter=eg-poc-mtls" 2>/dev/null |
-        grep -E "upstream_cx_total|upstream_cx_connect_fail|membership_healthy" | head -8
-
     echo "--- envoy ssl stats (mtls cluster) ---"
     envoy_admin_get "/stats?filter=eg-poc-mtls/rule" 2>/dev/null |
-        grep -E "ssl|certificate" | head -25
-
-    echo "--- certificates loaded into the proxy ---"
-    envoy_admin_get "/certs" 2>/dev/null |
-        grep -iE "poc-client|poc-mtls-ca|eg-poc-mtls-client|serial" | head -12
-
-    echo "--- envoy log (last 60 lines, all proxy pods) ---"
-    ref="$(envoy_pod_ref "$POC_GATEWAY" 2>/dev/null)" && {
-        ns="${ref%%/*}"
-        for pod in $(kubectl -n "$ns" get pods \
-            -l "gateway.envoyproxy.io/owning-gateway-name=${POC_GATEWAY}" \
-            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
-            echo "  [${pod}]"
-            kubectl -n "$ns" logs "$pod" -c envoy --tail=60 2>&1 |
-                grep -iE "ssl|tls|certificate|sni|handshake|upstream|mTLS" | tail -12
-        done
-    }
+        grep -E "fail_verify|ssl.handshake|ssl.connection_error|not_ready|update_by_sds" | head -12
 
     echo "--- backend (nginx) log (last 20 lines) ---"
     kubectl -n "$POC_NAMESPACE" logs deployment/echo-mtls --tail=20 2>&1 | tail -20
@@ -1421,14 +1375,8 @@ mtls_diagnose() {
             curl -sS -v --max-time 10 \
             --cert /tmp/client.crt --key /tmp/client.key --cacert /tmp/ca.crt \
             "https://echo-mtls.${POC_NAMESPACE}.svc.cluster.local:8443/" 2>&1 |
-            grep -iE "SSL connection|subject:|issuer:|certificat|verify|error|refused|alert|HTTP/" | head -12
+            grep -iE "SSL connection|subject:|issuer:|verify|error|refused|alert|HTTP/" | head -10
     fi
-
-    echo "--- direct handshake against the backend (no client certificate) ---"
-    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-        curl -sS -v --max-time 10 --cacert /tmp/ca.crt \
-        "https://echo-mtls.${POC_NAMESPACE}.svc.cluster.local:8443/" 2>&1 |
-        grep -iE "SSL connection|subject:|issuer:|certificat|verify|error|refused|alert|HTTP/" | head -12
 }
 
 # ---------------------------------------------------------------------------
