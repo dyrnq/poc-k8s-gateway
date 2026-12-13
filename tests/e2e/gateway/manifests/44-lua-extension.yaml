@@ -1,0 +1,56 @@
+# A custom filter in the data plane, installed through
+# EnvoyExtensionPolicy.
+#
+# Envoy Gateway's extension API is the only way to put a filter of your
+# own into the data plane without rebuilding Envoy. This case uses the
+# lightest one: a Lua script that runs inside the Envoy process.
+#
+# The script marks both directions:
+#   - on the request it adds "x-poc-lua: request", which the echo
+#     backend reflects — so the marker proves the filter ran *before*
+#     the request was forwarded
+#   - on the response it adds "x-poc-lua: response" — a header only the
+#     script could have added
+#
+# Lua is off by default; the control plane has to be installed with
+# extensionApis.enableLua=true (see tests/e2e/common/install-envoy-gateway.sh).
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-lua
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lua
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-lua
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-lua
+  lua:
+    - type: Inline
+      inline: |
+        function envoy_on_request(request_handle)
+          request_handle:headers():add("x-poc-lua", "request")
+        end
+
+        function envoy_on_response(response_handle)
+          response_handle:headers():add("x-poc-lua", "response")
+        end

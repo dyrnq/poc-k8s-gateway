@@ -58,7 +58,8 @@ install_envoy_gateway() {
                 --create-namespace \
                 --wait --timeout 10m \
                 --set deployment.replicas=1 \
-                --set config.envoyGateway.extensionApis.enableBackend=true; then
+                --set config.envoyGateway.extensionApis.enableBackend=true \
+                --set config.envoyGateway.extensionApis.enableLua=true; then
                 break
             fi
             if [ "$i" -eq "$retries" ]; then
@@ -97,7 +98,8 @@ install_envoy_gateway() {
         crd/httproutes.gateway.networking.k8s.io \
         crd/referencegrants.gateway.networking.k8s.io \
         crd/envoyproxies.gateway.envoyproxy.io \
-        crd/backendtrafficpolicies.gateway.envoyproxy.io
+        crd/backendtrafficpolicies.gateway.envoyproxy.io \
+        crd/envoyextensionpolicies.gateway.envoyproxy.io
 
     kubectl --namespace "$namespace" get pods -o wide
 }

@@ -1461,6 +1461,35 @@ case_client_certificate_validation() {
     echo "the client certificate was accepted, and the request without one was rejected at the handshake"
 }
 
+# A Lua filter in the data plane.
+#
+# The EnvoyExtensionPolicy attaches a Lua script to the /lua route. The
+# script marks the request (the echo backend reflects the marker, so it
+# proves the filter ran before the request was forwarded) and the
+# response (a header only the script could have added).
+case_lua_extension() {
+    local url headers body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/lua" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /lua, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "lua=request" <<<"${body}"; then
+        echo "the backend did not see the Lua request marker: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+
+    headers="$(gw_response_headers "${url}/lua")"
+    if ! grep -qi "^x-poc-lua: response" <<<"${headers}"; then
+        echo "the response carries no Lua marker: $(printf '%s' "${headers}" | head -3)"
+        return 1
+    fi
+    echo "the Lua filter ran on both the request and the response"
+}
+
 # A TCP payload must round-trip through Envoy unchanged.
 #
 # The backend answers with "<pod-name>\n" followed by the echoed
@@ -1918,6 +1947,7 @@ validate() {
     run_case "T41 upstream from Host header"         case_dynamic_resolver
     run_case "T42 mTLS to the backend"                case_mtls_backend
     run_case "T43 client certificate required"        case_client_certificate_validation
+    run_case "T44 Lua filter (EnvoyExtensionPolicy)" case_lua_extension
 
     echo
     echo "=========================================="
