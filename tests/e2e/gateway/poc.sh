@@ -424,6 +424,22 @@ setup_basic_auth_secret() {
     echo "secret ${POC_BASIC_AUTH_SECRET} created"
 }
 
+
+# The credential the gateway injects into the request (the
+# credentialInjection case). The value is generated here — the point
+# of the case is the injection, not the secret.
+setup_injected_credential() {
+    local value
+    value="$(openssl rand -hex 8)"
+    kubectl -n "$POC_NAMESPACE" create secret generic eg-poc-injected-credential \
+        --from-literal="credential=${value}" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
+        echo "::error::failed to create the injected credential secret"
+        return 1
+    }
+    echo "secret eg-poc-injected-credential created"
+}
+
 # Wait until every workload of the POC is ready.
 wait_for_workloads() {
     local rc=0
@@ -506,6 +522,7 @@ setup() {
 
     echo "=== generating credentials ==="
     setup_basic_auth_secret || return 1
+    setup_injected_credential || return 1
     setup_mtls_certs || return 1
 
     echo "=== applying manifests ==="
@@ -1828,6 +1845,33 @@ case_path_normalization() {
     echo "the escaped slash was rejected and the adjacent slashes were merged"
 }
 
+# Credential injection — the gateway adds a credential to the request.
+#
+# The client does not send the header at all; the backend sees it
+# anyway, because the gateway put it there.
+case_credential_injection() {
+    local url body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/inject" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /inject, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    echo "backend saw: $(printf '%s' "${body}" | head -1)"
+
+    if ! grep -q "injected=" <<<"${body}"; then
+        echo "the backend saw no injected header at all"
+        return 1
+    fi
+    if grep -q "injected= " <<<"${body}" || grep -q "injected=\\n" <<<"${body}"; then
+        echo "the injected header is empty"
+        return 1
+    fi
+    echo "the gateway injected the credential into the request"
+}
+
 # gRPC ⇄ JSON transcoding — a REST client talking to a gRPC service.
 #
 # The client posts JSON, the gateway transcodes it into a gRPC call to
@@ -2410,6 +2454,7 @@ validate() {
     run_case "T52 path normalization (ClientTrafficPolicy)" case_path_normalization
     run_case "T53 PROXY protocol (ClientTrafficPolicy)" case_proxy_protocol
     run_case "T54 gRPC JSON transcoder (HTTPRouteFilter)" case_grpc_json_transcoder
+    run_case "T55 credential injection (HTTPRouteFilter)" case_credential_injection
 
     echo
     echo "=========================================="
