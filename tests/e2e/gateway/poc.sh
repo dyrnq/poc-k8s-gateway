@@ -1287,6 +1287,15 @@ case_mtls_backend() {
         curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' "${url}/mtls" 2>/dev/null)"
     if [ "$code" != "200" ]; then
         echo "expected 200 over mTLS, got ${code}"
+        # The response body says what Envoy thought ("no healthy
+        # upstream" vs a TLS error), and the cluster counters say
+        # whether it even tried to connect.
+        echo "--- response body ---"
+        kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+            curl -sS -k --max-time 10 "${url}/mtls" 2>&1 | head -5
+        echo "--- envoy cluster counters ---"
+        envoy_admin_get "/stats?filter=eg-poc-mtls" 2>/dev/null |
+            grep -E "upstream_cx_total|upstream_cx_connect_fail|membership_healthy" | head -8
         return 1
     fi
     body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
