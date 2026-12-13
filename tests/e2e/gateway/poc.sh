@@ -1575,6 +1575,70 @@ case_ext_proc() {
     echo "the external processor saw the request and the response, and its changes took effect"
 }
 
+# Rate limiting — the nginx `limit_req` counterpart.
+#
+# The policy puts a token bucket in front of the route: the first
+# requests of a window get through, the rest are rejected with 429.
+#
+# The burst goes over a single connection on purpose: curl reuses it,
+# so every request lands on the same Envoy replica — and a *local*
+# limit keeps one bucket per replica.
+case_rate_limit() {
+    local url codes limited code
+    local -a got
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    codes="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code} ' \
+        -H 'x-poc-tenant: poc' \
+        "${url}/ratelimit" "${url}/ratelimit" "${url}/ratelimit" \
+        "${url}/ratelimit" "${url}/ratelimit" 2>/dev/null)"
+    echo "burst with the tenant header: ${codes}"
+    read -r -a got <<<"${codes}"
+    if [ "${#got[@]}" -ne 5 ]; then
+        echo "expected 5 responses, got ${#got[@]}"
+        return 1
+    fi
+    if [ "${got[0]}" != "200" ]; then
+        echo "the first request should have passed the limiter, got ${got[0]}"
+        return 1
+    fi
+    limited="$(printf '%s\n' "${got[@]}" | grep -c '^429$')"
+    if [ "${limited}" -lt 1 ]; then
+        echo "no request was rate limited"
+        return 1
+    fi
+
+    # A request without the header does not match the rule at all.
+    codes="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code} ' \
+        "${url}/ratelimit" "${url}/ratelimit" "${url}/ratelimit" 2>/dev/null)"
+    echo "burst without the tenant header: ${codes}"
+    read -r -a got <<<"${codes}"
+    if printf '%s\n' "${got[@]}" | grep -q '^429$'; then
+        echo "a request without the tenant header was rate limited"
+        return 1
+    fi
+
+    # The response says how much of the budget is left.
+    if ! gw_response_headers "${url}/ratelimit" -H 'x-poc-tenant: poc' |
+        grep -qi "^x-ratelimit"; then
+        echo "the response carries no X-RateLimit header"
+        return 1
+    fi
+
+    # The bucket refills: a limit is a window, not a block.
+    sleep 2
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code}' \
+        -H 'x-poc-tenant: poc' "${url}/ratelimit" 2>/dev/null)"
+    if [ "$code" != "200" ]; then
+        echo "expected 200 after the window, got ${code}"
+        return 1
+    fi
+    echo "the limiter let the first requests through and rejected the rest"
+}
+
 # A TCP payload must round-trip through Envoy unchanged.
 #
 # The backend answers with "<pod-name>\n" followed by the echoed
@@ -2035,6 +2099,7 @@ validate() {
     run_case "T44 Lua filter (EnvoyExtensionPolicy)" case_lua_extension
     run_case "T45 Lua filter calls a backend"       case_lua_extension_backend
     run_case "T46 external processing (extProc)"     case_ext_proc
+    run_case "T47 rate limit (BackendTrafficPolicy)" case_rate_limit
 
     echo
     echo "=========================================="

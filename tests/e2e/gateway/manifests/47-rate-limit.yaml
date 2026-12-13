@@ -1,0 +1,61 @@
+# Rate limiting — the nginx `limit_req` counterpart.
+#
+# `BackendTrafficPolicy.rateLimit` with `type: Local` puts a token
+# bucket in front of the route: the first requests of a window get
+# through, the rest are rejected with 429.
+#
+# Two things make this more than nginx's `limit_req_zone`:
+#
+#   - the bucket is selected by *request attributes* (here a header),
+#     not just by the client address
+#   - "Local" means every Envoy replica keeps its own bucket, so two
+#     replicas behind one Service allow twice the rate. The global
+#     variant (which needs an external rate limit service) does not.
+#
+# The rule only counts requests that carry the tenant header, so the
+# case can also show that a request which does not match the selector
+# is not limited at all.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-rate-limit
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /ratelimit
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-rate-limit
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-rate-limit
+  rateLimit:
+    type: Local
+    local:
+      rules:
+        - clientSelectors:
+            - headers:
+                - name: x-poc-tenant
+                  value: poc
+          limit:
+            requests: 2
+            unit: Second
+          # Emit X-RateLimit-* headers, so the response says how much
+          # of the budget is left.
+          xRateLimitHeaders: DraftVersion03
