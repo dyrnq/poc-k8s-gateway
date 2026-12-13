@@ -52,8 +52,10 @@ spec:
             - name: http
               containerPort: 8080
           readinessProbe:
-            httpGet:
-              path: /
+            # A TCP check, not an HTTP one: nginx expects a PROXY
+            # header on every connection, and the kubelet's HTTP probe
+            # cannot send one.
+            tcpSocket:
               port: 8080
             initialDelaySeconds: 1
             periodSeconds: 3
