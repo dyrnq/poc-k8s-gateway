@@ -1,0 +1,162 @@
+# External processing (extProc): the request and the response are handed
+# to an external gRPC service, which may look at them and change them.
+#
+# This is the one capability in the extension API that nginx has no
+# counterpart for: nginx's `auth_request` can only ask a service for a
+# yes/no, while an external processor sees the whole request and can
+# rewrite it.
+#
+# The processor is Envoy Gateway's own example
+# (examples/grpc-ext-proc, built by the CI job and imported into k3s —
+# see .github/workflows/envoy-gateway-poc.yml). On the request it sets
+# "x-request-ext-processed: true" and on the response
+# "x-response-ext-processed: true" plus the path it saw.
+#
+# The example always speaks TLS, so the Service needs a
+# BackendTLSPolicy — the same self-signed certificate the other TLS
+# backends use (eg-poc-backend-tls / eg-poc-backend-ca).
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grpc-ext-proc
+  namespace: eg-poc
+  labels:
+    app: grpc-ext-proc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grpc-ext-proc
+  template:
+    metadata:
+      labels:
+        app: grpc-ext-proc
+    spec:
+      containers:
+        - name: ext-proc
+          image: poc-ext-proc:local
+          # The example reads <certPath>/server.crt and server.key.
+          args:
+            - --certPath=/certs/
+          ports:
+            - name: grpc
+              containerPort: 9002
+            - name: health
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+      volumes:
+        - name: certs
+          secret:
+            secretName: eg-poc-backend-tls
+            items:
+              - key: tls.crt
+                path: server.crt
+              - key: tls.key
+                path: server.key
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grpc-ext-proc
+  namespace: eg-poc
+spec:
+  selector:
+    app: grpc-ext-proc
+  ports:
+    - name: grpc
+      port: 9002
+      targetPort: 9002
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: eg-poc-extproc-tls
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: grpc-ext-proc
+      sectionName: grpc
+  validation:
+    hostname: eg-poc.local
+    caCertificateRefs:
+      - group: ""
+        kind: Secret
+        name: eg-poc-backend-ca
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-extproc
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /extproc
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-extproc
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-extproc
+  extProc:
+    - backendRefs:
+        - name: grpc-ext-proc
+          port: 9002
+      backendSettings:
+        healthCheck:
+          active:
+            type: GRPC
+            grpc:
+              service: envoy.service.ext_proc.v3.ExternalProcessor
+            interval: 5s
+            timeout: 1s
+            unhealthyThreshold: 3
+            healthyThreshold: 1
+      processingMode:
+        request:
+          attributes:
+            - xds.route_name
+        response:
+          attributes:
+            - xds.route_name
+            - request.path
+      # The example emits dynamic metadata; without these namespaces
+      # Envoy would reject what it sends back.
+      metadata:
+        accessibleNamespaces:
+          - io.envoyproxy.gateway.e2e
+        writableNamespaces:
+          - io.envoyproxy.gateway.e2e

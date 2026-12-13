@@ -87,6 +87,37 @@ jobs:
           install_envoy_gateway "${EG_VERSION}" "${EG_NAMESPACE}"
           helm --namespace "${EG_NAMESPACE}" list
 
+      # The extProc case needs an external processor: a gRPC service
+      # implementing Envoy's ext_proc protocol. Envoy Gateway ships an
+      # example (examples/grpc-ext-proc) but no published image for it,
+      # so the binary is built here and imported into k3s' containerd.
+      # Building it in the job (instead of `go run` inside the pod)
+      # keeps the Go toolchain out of the cluster and lets the pod
+      # start instantly.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache: false
+
+      - name: Build the ext-proc example image
+        run: |
+          set -euo pipefail
+          SRC=/tmp/grpc-ext-proc
+          mkdir -p "${SRC}"
+          # The example belongs to the Envoy Gateway version under test.
+          for f in go.mod go.sum main.go; do
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://raw.githubusercontent.com/envoyproxy/gateway/${EG_VERSION}/examples/grpc-ext-proc/${f}" \
+              -o "${SRC}/${f}"
+          done
+          cd "${SRC}"
+          CGO_ENABLED=0 go build -o "${SRC}/grpc-ext-proc" .
+          printf 'FROM alpine:3.21\nCOPY grpc-ext-proc /grpc-ext-proc\nENTRYPOINT ["/grpc-ext-proc"]\n' \
+            > "${SRC}/Dockerfile"
+          docker build -t poc-ext-proc:local "${SRC}"
+          docker save poc-ext-proc:local | sudo k3s ctr -n k8s.io images import -
+          sudo k3s ctr -n k8s.io images ls | grep poc-ext-proc
+
       # Applies the Gateway API objects and runs the assertion matrix.
       # The POC script exits non-zero when any assertion fails.
       - name: Run Envoy Gateway POC

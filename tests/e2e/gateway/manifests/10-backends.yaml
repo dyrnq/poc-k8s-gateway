@@ -137,8 +137,9 @@ data:
             # path (see 44-lua-extension.yaml), so a test can tell that
             # the filter really ran before the request was forwarded.
             # lookup= does the same for the answer the Lua filter got
-            # from the lookup service (see 45-lua-backend.yaml).
-            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe lua=$http_x_poc_lua lookup=$http_x_poc_lookup\n";
+            # from the lookup service (see 45-lua-backend.yaml), and
+            # extproc= for the header the external processor added.
+            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed\n";
         }
     }
 ---

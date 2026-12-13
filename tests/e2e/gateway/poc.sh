@@ -410,7 +410,7 @@ wait_for_workloads() {
         deployment/echo-slow deployment/echo-flaky deployment/echo-hash \
         deployment/echo-failover-primary deployment/echo-failover-fallback \
         deployment/auth-service deployment/echo-mtls \
-        deployment/lookup-service --timeout=180s || rc=1
+        deployment/lookup-service deployment/grpc-ext-proc --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -1535,6 +1535,42 @@ case_lua_extension_backend() {
     echo "the Lua filter consulted the lookup service and enforced its answer"
 }
 
+# External processing (extProc).
+#
+# The request and the response are handed to an external gRPC service,
+# which may look at them and change them — the one thing in the
+# extension API that nginx has no counterpart for.
+#
+# The processor (Envoy Gateway's own example) sets a header on the
+# request and one on the response, so both directions are visible: the
+# backend echoes the request header, the client sees the response one.
+case_ext_proc() {
+    local url headers body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/extproc" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /extproc, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "extproc=true" <<<"${body}"; then
+        echo "the backend did not see the header the processor set: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+
+    headers="$(gw_response_headers "${url}/extproc")"
+    if ! grep -qi "^x-response-ext-processed: true" <<<"${headers}"; then
+        echo "the response carries no processor marker: $(printf '%s' "${headers}" | head -5)"
+        return 1
+    fi
+    if ! grep -qi "^x-response-request-path: /extproc" <<<"${headers}"; then
+        echo "the processor did not see the request path: $(printf '%s' "${headers}" | head -5)"
+        return 1
+    fi
+    echo "the external processor saw the request and the response, and its changes took effect"
+}
+
 # A TCP payload must round-trip through Envoy unchanged.
 #
 # The backend answers with "<pod-name>\n" followed by the echoed
@@ -1994,6 +2030,7 @@ validate() {
     run_case "T43 client certificate required"        case_client_certificate_validation
     run_case "T44 Lua filter (EnvoyExtensionPolicy)" case_lua_extension
     run_case "T45 Lua filter calls a backend"       case_lua_extension_backend
+    run_case "T46 external processing (extProc)"     case_ext_proc
 
     echo
     echo "=========================================="
