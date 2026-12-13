@@ -1184,59 +1184,26 @@ case_tls_passthrough() {
 
     if ! grep -q "tls-check" <<<"$out"; then
         echo "the request did not reach the TLS backend"
-        echo "--- curl verbose (where did it actually connect?) ---"
+        # Three things worth knowing when this fails:
+        #   1. where the client actually connected
+        #   2. whether the backend answers TLS at all (bypassing Envoy)
+        #   3. which endpoints the route's cluster resolved to
+        echo "--- curl verbose ---"
         kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
             curl -v -sS -k --max-time 10 \
             --resolve "${POC_TLS_HOSTNAME}:${POC_TLS_PORT}:${ip}" \
-            "https://${POC_TLS_HOSTNAME}:${POC_TLS_PORT}/tls-check" 2>&1 | head -15
-        # Is the backend actually serving TLS? Ask it directly,
-        # bypassing Envoy: that separates "the backend is not a TLS
-        # server" from "the passthrough path is broken".
-        local backend_ip backend_pod_ip
-        backend_ip="$(kubectl -n "$POC_NAMESPACE" get svc echo-tls \
+            "https://${POC_TLS_HOSTNAME}:${POC_TLS_PORT}/tls-check" 2>&1 | head -12
+        local backend_ip
+        backend_ip="$(kubectl -n "$POC_NAMESPACE" get svc echo-tls-passthrough \
             -o jsonpath='{.spec.clusterIP}' 2>/dev/null)"
         if [ -n "$backend_ip" ]; then
             echo "--- direct to the backend, bypassing Envoy ---"
             kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
                 curl -sS -k --max-time 10 "https://${backend_ip}:8443/direct" 2>&1 | head -4
         fi
-        # The runner is the k3s node, so it can reach the pod IP
-        # directly. openssl s_client shows exactly what the peer
-        # answers a ClientHello with — a TLS ServerHello, or garbage.
-        backend_pod_ip="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-tls \
-            -o jsonpath='{.items[0].status.podIP}' 2>/dev/null)"
-        if [ -n "$backend_pod_ip" ]; then
-            echo "--- s_client to the backend pod ${backend_pod_ip}:8443 ---"
-            timeout 10 openssl s_client -connect "${backend_pod_ip}:8443" \
-                -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -8
-        fi
-        if [ -n "$ip" ]; then
-            echo "--- s_client through the gateway ${ip}:8444 ---"
-            timeout 10 openssl s_client -connect "${ip}:8444" \
-                -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -8
-        fi
-        # And straight to the Envoy pod, bypassing the Service: that
-        # separates "the passthrough listener is broken" from "the
-        # Service/kube-proxy path is broken".
-        local envoy_pod_ip
-        envoy_pod_ip="$(kubectl -n "$(envoy_proxy_namespace "$POC_GATEWAY")" \
-            get pods -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
-            -o jsonpath='{.items[0].status.podIP}' 2>/dev/null)"
-        if [ -n "$envoy_pod_ip" ]; then
-            echo "--- s_client straight to the envoy pod ${envoy_pod_ip}:8444 ---"
-            timeout 10 openssl s_client -connect "${envoy_pod_ip}:8444" \
-                -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -8
-        fi
-        echo "--- envoy stats: the tlsroute cluster ---"
-        # Print everything for the cluster and the listener instead of
-        # guessing counter names: the byte counters say how many bytes
-        # came in from the client and went out to the upstream (a
-        # ClientHello is ~1500 bytes, an HTTP request ~100).
-        envoy_admin_get "/stats?filter=tlsroute" 2>/dev/null | head -30
-        echo "--- envoy stats: the 8444 listener ---"
-        envoy_admin_get "/stats?filter=0.0.0.0_8444" 2>/dev/null | head -30
-        # The text form of /clusters lists one line per endpoint:
-        # "<cluster>::<address>:<port>::..."
+        echo "--- s_client through the gateway ---"
+        timeout 10 openssl s_client -connect "${ip}:${POC_TLS_PORT}" \
+            -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -6
         echo "--- cluster endpoints ---"
         envoy_admin_get "/clusters" 2>/dev/null | grep "^tlsroute/" | cut -d: -f1-2
         return 1

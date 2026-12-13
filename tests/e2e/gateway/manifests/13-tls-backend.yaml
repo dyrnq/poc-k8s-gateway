@@ -68,9 +68,20 @@ spec:
           secret:
             secretName: eg-poc-backend-tls
 ---
-# Two Services over the same pods: a BackendTLSPolicy targets a backend
-# (not a route), and two policies may not target the same backend — so
-# the "wrong CA" case needs its own Service.
+# Three Services over the same pods, because a BackendTLSPolicy targets
+# a *backend* and two policies may not target the same backend:
+#
+#   echo-tls              the HTTP route with the correct CA
+#   echo-tls-bad          the HTTP route with an unrelated CA
+#   echo-tls-passthrough  the TLSRoute's backend — deliberately WITHOUT
+#                         any BackendTLSPolicy
+#
+# The third one matters: a BackendTLSPolicy on a backend makes Envoy do
+# its own TLS handshake to that backend (client_ssl_socket_factory).
+# On a TLS passthrough route that breaks the passthrough — Envoy
+# terminates the client's TLS and then forwards the raw ClientHello as
+# application data inside a second TLS session, and the backend answers
+# with a plaintext "400 Bad Request" to a TLS client.
 apiVersion: v1
 kind: Service
 metadata:
@@ -88,6 +99,19 @@ apiVersion: v1
 kind: Service
 metadata:
   name: echo-tls-bad
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-tls
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-tls-passthrough
   namespace: eg-poc
 spec:
   selector:

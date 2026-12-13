@@ -17,5 +17,9 @@ spec:
     - tls.example.com
   rules:
     - backendRefs:
-        - name: echo-tls
+        # A Service without any BackendTLSPolicy: a policy on this
+        # backend would make Envoy terminate the client's TLS and
+        # forward the raw ClientHello inside a second TLS session —
+        # which is not a passthrough any more.
+        - name: echo-tls-passthrough
           port: 8443
