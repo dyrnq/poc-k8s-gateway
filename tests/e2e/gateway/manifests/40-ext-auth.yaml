@@ -118,6 +118,13 @@ spec:
       kind: HTTPRoute
       name: eg-poc-ext-auth
   extAuth:
+    # In HTTP mode only Host, Method, Path, Content-Length and
+    # Authorization are forwarded to the auth service by default — a
+    # custom header has to be listed explicitly. (nginx's auth_request
+    # forwards everything by default, so this is an easy difference to
+    # miss.)
+    headersToExtAuth:
+      - x-poc-credential
     http:
       backendRef:
         name: auth-service
