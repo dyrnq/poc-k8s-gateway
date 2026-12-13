@@ -1309,7 +1309,7 @@ case_dynamic_resolver() {
 # only, and the request may be served by any pod of the fleet — so all
 # of them have to be asked.
 envoy_debug_on() {
-    local ns pod port pf i
+    local ns pod port pf i j
     ns="$(envoy_proxy_namespace "$POC_GATEWAY" 2>/dev/null)" || return 1
     i=0
     for pod in $(kubectl -n "$ns" get pods \
@@ -1319,15 +1319,15 @@ envoy_debug_on() {
         port=$((19100 + i))
         kubectl -n "$ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
         pf=$!
-        local j
-        for j in $(seq 1 15); do
+        # The forward needs a moment before it accepts connections.
+        for j in $(seq 1 30); do
             if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
                 exec 3<&- 2>/dev/null || true
                 break
             fi
             sleep 1
         done
-        curl -sS --max-time 5 "http://127.0.0.1:${port}/logging?level=debug" >/dev/null 2>&1 || true
+        curl -sS --max-time 10 "http://127.0.0.1:${port}/logging?level=debug" >/dev/null 2>&1 || true
         kill "$pf" >/dev/null 2>&1 || true
         wait "$pf" >/dev/null 2>&1 || true
     done
@@ -1392,8 +1392,13 @@ mtls_diagnose() {
     envoy_admin_get "/stats?filter=eg-poc-mtls" 2>/dev/null |
         grep -E "upstream_cx_total|upstream_cx_connect_fail|membership_healthy" | head -8
 
-    echo "--- envoy ssl stats ---"
-    envoy_admin_get "/stats?filter=ssl" 2>/dev/null | head -12
+    echo "--- envoy ssl stats (mtls cluster) ---"
+    envoy_admin_get "/stats?filter=eg-poc-mtls/rule" 2>/dev/null |
+        grep -E "ssl|certificate" | head -25
+
+    echo "--- certificates loaded into the proxy ---"
+    envoy_admin_get "/certs" 2>/dev/null |
+        grep -iE "poc-client|poc-mtls-ca|eg-poc-mtls-client|serial" | head -12
 
     echo "--- envoy log (last 60 lines, all proxy pods) ---"
     ref="$(envoy_pod_ref "$POC_GATEWAY" 2>/dev/null)" && {
