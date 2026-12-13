@@ -1227,15 +1227,14 @@ case_tls_passthrough() {
             timeout 10 openssl s_client -connect "${envoy_pod_ip}:8444" \
                 -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -8
         fi
-        echo "--- envoy counters ---"
-        # The byte counters are the decisive ones: they say how many
-        # bytes came in from the client and how many went out to the
-        # upstream. A ClientHello is ~1500 bytes; an HTTP request is
-        # ~100.
-        envoy_admin_get "/stats?filter=tlsroute" 2>/dev/null |
-            grep -E "upstream_(tx|rx)_bytes|upstream_cx_total|upstream_cx_connect_fail"
-        envoy_admin_get "/stats?filter=listener" 2>/dev/null |
-            grep -E "8444.*downstream_(rx|tx)_bytes"
+        echo "--- envoy stats: the tlsroute cluster ---"
+        # Print everything for the cluster and the listener instead of
+        # guessing counter names: the byte counters say how many bytes
+        # came in from the client and went out to the upstream (a
+        # ClientHello is ~1500 bytes, an HTTP request ~100).
+        envoy_admin_get "/stats?filter=tlsroute" 2>/dev/null | head -30
+        echo "--- envoy stats: the 8444 listener ---"
+        envoy_admin_get "/stats?filter=0.0.0.0_8444" 2>/dev/null | head -30
         # The text form of /clusters lists one line per endpoint:
         # "<cluster>::<address>:<port>::..."
         echo "--- cluster endpoints ---"
