@@ -10,6 +10,9 @@ kubeconfig
 out/
 *.log
 
+# CI failure dumps downloaded while debugging (eg-poc-dump artifact)
+/.artifacts*/
+
 # Editor / OS noise
 .idea/
 .vscode/
