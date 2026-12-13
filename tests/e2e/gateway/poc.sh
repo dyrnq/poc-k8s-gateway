@@ -1192,13 +1192,28 @@ case_tls_passthrough() {
         # Is the backend actually serving TLS? Ask it directly,
         # bypassing Envoy: that separates "the backend is not a TLS
         # server" from "the passthrough path is broken".
-        local backend_ip
+        local backend_ip backend_pod_ip
         backend_ip="$(kubectl -n "$POC_NAMESPACE" get svc echo-tls \
             -o jsonpath='{.spec.clusterIP}' 2>/dev/null)"
         if [ -n "$backend_ip" ]; then
             echo "--- direct to the backend, bypassing Envoy ---"
             kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
                 curl -sS -k --max-time 10 "https://${backend_ip}:8443/direct" 2>&1 | head -4
+        fi
+        # The runner is the k3s node, so it can reach the pod IP
+        # directly. openssl s_client shows exactly what the peer
+        # answers a ClientHello with — a TLS ServerHello, or garbage.
+        backend_pod_ip="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-tls \
+            -o jsonpath='{.items[0].status.podIP}' 2>/dev/null)"
+        if [ -n "$backend_pod_ip" ]; then
+            echo "--- s_client to the backend pod ${backend_pod_ip}:8443 ---"
+            timeout 10 openssl s_client -connect "${backend_pod_ip}:8443" \
+                -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -8
+        fi
+        if [ -n "$ip" ]; then
+            echo "--- s_client through the gateway ${ip}:8444 ---"
+            timeout 10 openssl s_client -connect "${ip}:8444" \
+                -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -8
         fi
         echo "--- envoy counters ---"
         envoy_admin_get "/stats?filter=tlsroute" 2>/dev/null |
