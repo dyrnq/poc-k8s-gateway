@@ -1781,6 +1781,38 @@ case_client_ip_detection() {
     echo "the client address was taken from the forwarded-for header, and nothing was appended"
 }
 
+# Path normalization — nginx's `merge_slashes` counterpart, plus the
+# handling of escaped slashes.
+#
+# A path like /a//b or /a%2Fb is the classic disagreement between the
+# router and the application: some frameworks decode %2F into a slash
+# and route differently than the gateway did. The policy rejects the
+# escaped form outright; the adjacent slashes are merged (the default).
+case_path_normalization() {
+    local url body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # An escaped slash is rejected before it reaches the backend.
+    gw_request "${url}/a%2Fb" || true
+    if [ "$REQ_CODE" != "400" ]; then
+        echo "expected 400 for a path with an escaped slash, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # Adjacent slashes are merged: the backend sees one slash.
+    gw_request "${url}/a//b" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a path with adjacent slashes, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "path=/a/b" <<<"${body}"; then
+        echo "the backend did not see a normalized path: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+    echo "the escaped slash was rejected and the adjacent slashes were merged"
+}
+
 # Cross-namespace references — the ReferenceGrant.
 #
 # A route may only reach a backend in another namespace when that
@@ -2298,6 +2330,7 @@ validate() {
     run_case "T49 fault injection (BackendTrafficPolicy)" case_fault_injection
     run_case "T50 cross-namespace reference (ReferenceGrant)" case_reference_grant
     run_case "T51 client IP detection (ClientTrafficPolicy)" case_client_ip_detection
+    run_case "T52 path normalization (ClientTrafficPolicy)" case_path_normalization
 
     echo
     echo "=========================================="

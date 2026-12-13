@@ -27,3 +27,9 @@ spec:
       numTrustedHops: 1
       # Do not append the (detected) peer address on the way out.
       disableXForwardedForAppend: true
+  # How to treat escaped slashes in the request path. %2F is a slash
+  # that some frameworks decode and others do not — the classic source
+  # of "the routing and the application disagree" bugs. Rejecting is
+  # the safe answer.
+  path:
+    escapedSlashesAction: RejectRequest
