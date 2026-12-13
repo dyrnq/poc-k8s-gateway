@@ -222,6 +222,10 @@ envoy_admin_get() {
 # terminate TLS itself — Envoy only passes the encrypted stream
 # through). Separate Secrets so the two sides can be rotated
 # independently.
+#
+# The same certificate also serves the extProc example: its health
+# check dials itself under the name "grpc-ext-proc.envoygateway" and
+# verifies the certificate against it, so that name has to be a SAN.
 setup_tls_secret() {
     local tmp
     tmp="$(mktemp -d)"
@@ -233,7 +237,7 @@ setup_tls_secret() {
     openssl req -x509 -nodes -newkey rsa:2048 \
         -keyout "${tmp}/tls.key" -out "${tmp}/tls.crt" \
         -days 2 -subj "/CN=eg-poc.local" \
-        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com,DNS:${POC_TLS_HOSTNAME},DNS:echo-tls.${POC_NAMESPACE}.svc.cluster.local" \
+        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com,DNS:${POC_TLS_HOSTNAME},DNS:echo-tls.${POC_NAMESPACE}.svc.cluster.local,DNS:grpc-ext-proc.envoygateway" \
         >/dev/null 2>&1 || {
         echo "::error::openssl failed to generate the self-signed certificate"
         rm -rf "$tmp"
