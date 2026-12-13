@@ -420,7 +420,8 @@ wait_for_workloads() {
         deployment/echo-slow deployment/echo-flaky deployment/echo-hash \
         deployment/echo-failover-primary deployment/echo-failover-fallback \
         deployment/auth-service deployment/echo-mtls \
-        deployment/lookup-service deployment/grpc-ext-proc --timeout=180s || rc=1
+        deployment/lookup-service deployment/grpc-ext-proc \
+        deployment/echo-proxy --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     # The backends of the cross-namespace case live in their own
@@ -1814,6 +1815,32 @@ case_path_normalization() {
     echo "the escaped slash was rejected and the adjacent slashes were merged"
 }
 
+# The PROXY protocol — nginx's `proxy_protocol` counterpart.
+#
+# The client sends a one-line PROXY header in front of the request,
+# and the backend (nginx with `listen ... proxy_protocol`) reads the
+# address back out of it. Both ends of the hop speak the protocol, so
+# the assertion is about the two of them agreeing.
+case_proxy_protocol() {
+    local host out
+    host="$(envoy_service_ref "$POC_GATEWAY")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    host="${host#*/}.${host%%/*}.svc.cluster.local"
+
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- sh -c \
+        "printf 'PROXY TCP4 203.0.113.9 198.51.100.1 12345 80\r\nGET /proxy HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n' | socat -T10 - TCP:${host}:80" \
+        2>/dev/null)"
+    echo "response: $(printf '%s' "${out}" | tr '\n' '|')"
+
+    if ! grep -q "proxy=203.0.113.9" <<<"${out}"; then
+        echo "the backend did not see the address from the PROXY header"
+        return 1
+    fi
+    echo "the PROXY header carried the client address all the way to the backend"
+}
+
 # Cross-namespace references — the ReferenceGrant.
 #
 # A route may only reach a backend in another namespace when that
@@ -2332,6 +2359,7 @@ validate() {
     run_case "T50 cross-namespace reference (ReferenceGrant)" case_reference_grant
     run_case "T51 client IP detection (ClientTrafficPolicy)" case_client_ip_detection
     run_case "T52 path normalization (ClientTrafficPolicy)" case_path_normalization
+    run_case "T53 PROXY protocol (ClientTrafficPolicy)" case_proxy_protocol
 
     echo
     echo "=========================================="

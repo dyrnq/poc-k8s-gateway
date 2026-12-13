@@ -1,0 +1,106 @@
+# The PROXY protocol — nginx's `proxy_protocol` counterpart.
+#
+# Both ends of the hop can speak it: the client sends a one-line
+# header with the real client address before the request, and the
+# gateway passes that address on (here the backend is nginx with
+# `listen ... proxy_protocol`, so it reads it back as
+# $proxy_protocol_addr).
+#
+# The policy sets `optional: true`, so listeners that get no PROXY
+# header keep working normally — the header is honoured where it is
+# there.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-proxy-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        # The PROXY protocol carries the real client address.
+        listen 8080 proxy_protocol;
+        server_name _;
+
+        location / {
+            default_type text/plain;
+            return 200 "proxy=$proxy_protocol_addr\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-proxy
+  namespace: eg-poc
+  labels:
+    app: echo-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-proxy
+  template:
+    metadata:
+      labels:
+        app: echo-proxy
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: echo-proxy-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-proxy
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-proxy-proto
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /proxy
+      backendRefs:
+        - name: echo-proxy
+          port: 8080
