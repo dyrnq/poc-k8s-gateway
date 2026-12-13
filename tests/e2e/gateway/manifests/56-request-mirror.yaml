@@ -1,0 +1,35 @@
+# Traffic mirroring — nginx's `mirror` module counterpart.
+#
+# The request is served normally *and* a copy of it is sent to a
+# second backend. The copy's response is thrown away; the point is to
+# give a shadow version (or a load test) real traffic.
+#
+# The standard Gateway API filter is used — the Envoy Gateway
+# HTTPRouteFilter has the same thing with extra knobs, but the
+# standard filter is what a portable config would use.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-mirror
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /mirror
+      filters:
+        - type: RequestMirror
+          requestMirror:
+            backendRef:
+              name: echo-v2
+              port: 8080
+            percent: 100
+      backendRefs:
+        - name: echo-v1
+          port: 8080

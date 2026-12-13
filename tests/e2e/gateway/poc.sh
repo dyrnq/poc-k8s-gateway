@@ -167,6 +167,37 @@ gw_response_headers() {
         curl -sS --max-time 15 -D - -o /dev/null "$@" "$url" 2>/dev/null
 }
 
+
+# Read a path from the admin endpoint of *every* proxy pod.
+#
+# The proxy fleet has more than one replica and a request is served by
+# an arbitrary one of them, so a counter only tells the truth when all
+# of them are looked at.
+envoy_admin_all_pods() {
+    local path="$1" pattern="$2" ns pod out i port pf j
+    ns="$(envoy_proxy_namespace "$POC_GATEWAY")" || return 1
+    i=0
+    for pod in $(kubectl -n "$ns" get pods \
+        -l "gateway.envoyproxy.io/owning-gateway-name=${POC_GATEWAY}" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        i=$((i + 1))
+        port=$((19200 + i))
+        kubectl -n "$ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
+        pf=$!
+        for j in $(seq 1 20); do
+            if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
+                exec 3<&- 2>/dev/null || true
+                break
+            fi
+            sleep 1
+        done
+        out="$(curl -sS --max-time 10 "http://127.0.0.1:${port}${path}" 2>/dev/null)"
+        kill "$pf" >/dev/null 2>&1 || true
+        wait "$pf" >/dev/null 2>&1 || true
+        printf '%s\n' "${out}" | grep -E "${pattern}" || true
+    done
+}
+
 # Fetch a path from the Envoy admin endpoint.
 #
 # The admin port (19000) is only reachable from inside the pod's network
@@ -1845,6 +1876,33 @@ case_path_normalization() {
     echo "the escaped slash was rejected and the adjacent slashes were merged"
 }
 
+# Traffic mirroring — nginx's `mirror` module counterpart.
+#
+# The request is served by the normal backend and a copy of it goes to
+# the mirror backend. The copy's response is discarded, so the proof
+# that the mirroring happened is Envoy's own counter for the mirror
+# cluster — which lives on whichever replica served the request, hence
+# the lookup across all of them.
+case_request_mirror() {
+    local url mirrored
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/mirror" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /mirror, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    mirrored="$(envoy_admin_all_pods "/stats" "mirror.*upstream_rq_total" |
+        awk -F': ' '{sum += $2} END {print sum + 0}')"
+    echo "the mirror cluster served ${mirrored} request(s)"
+    if [ "${mirrored}" -lt 1 ]; then
+        echo "no request was mirrored"
+        return 1
+    fi
+    echo "the request was served and mirrored to the second backend"
+}
+
 # Credential injection — the gateway adds a credential to the request.
 #
 # The client does not send the header at all; the backend sees it
@@ -2454,7 +2512,8 @@ validate() {
     run_case "T52 path normalization (ClientTrafficPolicy)" case_path_normalization
     run_case "T53 PROXY protocol (ClientTrafficPolicy)" case_proxy_protocol
     run_case "T54 gRPC JSON transcoder (HTTPRouteFilter)" case_grpc_json_transcoder
-    run_case "T55 credential injection (HTTPRouteFilter)" case_credential_injection
+    run_case "T55 credential injection (HTTRouteFilter)" case_credential_injection
+    run_case "T56 traffic mirroring (RequestMirror)" case_request_mirror
 
     echo
     echo "=========================================="
