@@ -1799,14 +1799,15 @@ case_path_normalization() {
         return 1
     fi
 
-    # Adjacent slashes are merged: the backend sees one slash.
-    gw_request "${url}/a//b" || true
+    # Adjacent slashes are merged: the backend sees one slash. The path
+    # has to match a route, so it is built on top of an existing one.
+    gw_request "${url}/headers//x" --path-as-is || true
     if [ "$REQ_CODE" != "200" ]; then
         echo "expected 200 for a path with adjacent slashes, got ${REQ_CODE} ${REQ_ERROR}"
         return 1
     fi
     body="$REQ_BODY"
-    if ! grep -q "path=/a/b" <<<"${body}"; then
+    if ! grep -q "path=/headers/x" <<<"${body}"; then
         echo "the backend did not see a normalized path: $(printf '%s' "${body}" | head -1)"
         return 1
     fi
