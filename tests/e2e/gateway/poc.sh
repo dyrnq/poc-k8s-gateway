@@ -1815,6 +1815,31 @@ case_path_normalization() {
     echo "the escaped slash was rejected and the adjacent slashes were merged"
 }
 
+# gRPC ⇄ JSON transcoding — a REST client talking to a gRPC service.
+#
+# The client posts JSON, the gateway transcodes it into a gRPC call to
+# the backend, and the gRPC answer comes back as JSON. nginx cannot do
+# this at all.
+case_grpc_json_transcoder() {
+    local url body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" --         curl -sS --max-time 15 -X POST \
+        -H 'Content-Type: application/json' -d '{}' \
+        "${url}/gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/Echo" 2>/dev/null)"
+    echo "response: $(printf '%s' "${body}" | head -c 200)"
+
+    if ! grep -q "fullyQualifiedMethod" <<<"${body}"; then
+        echo "the response is not the transcoded gRPC answer: $(printf '%s' "${body}" | head -c 200)"
+        return 1
+    fi
+    if ! grep -q "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/Echo" <<<"${body}"; then
+        echo "the transcoder called the wrong method: $(printf '%s' "${body}" | head -c 200)"
+        return 1
+    fi
+    echo "a JSON request was transcoded into gRPC and back"
+}
+
 # The PROXY protocol — nginx's `proxy_protocol` counterpart.
 #
 # The gateway speaks the protocol towards the backend: the backend is
@@ -2368,6 +2393,7 @@ validate() {
     run_case "T51 client IP detection (ClientTrafficPolicy)" case_client_ip_detection
     run_case "T52 path normalization (ClientTrafficPolicy)" case_path_normalization
     run_case "T53 PROXY protocol (ClientTrafficPolicy)" case_proxy_protocol
+    run_case "T54 gRPC JSON transcoder (HTTPRouteFilter)" case_grpc_json_transcoder
 
     echo
     echo "=========================================="
