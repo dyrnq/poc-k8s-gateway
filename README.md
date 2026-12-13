@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 46 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 50 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -71,7 +71,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 46 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 50 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -179,6 +179,10 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T44 | Lua filter (EnvoyExtensionPolicy) | `EnvoyExtensionPolicy` 把一段 Lua 脚本装进数据面：脚本在请求和响应两个方向上都留下标记 |
 | T45 | Lua filter calls a backend | Lua 脚本回调一个 lookup 服务问"这请求能过吗"，并按答复放行或自己回 403 |
 | T46 | external processing (extProc) | 请求和响应被交给一个外部 gRPC 服务，它看到的请求路径和它改过的头都生效 |
+| T47 | rate limit (BackendTrafficPolicy) | 令牌桶限流：窗口内前几个请求放行、其余 429；不带租户头的请求不受限 |
+| T48 | circuit breaker (BackendTrafficPolicy) | 熔断：超出并发上限的请求立刻被拒（503），而不是排队等慢后端 |
+| T49 | fault injection (BackendTrafficPolicy) | 故障注入：延迟两秒 / 直接以 503 中止，演练下游的降级逻辑 |
+| T50 | cross-namespace reference (ReferenceGrant) | 跨 namespace 引用后端：被 ReferenceGrant 点名的可以引，没点名的被拒 |
 
 ---
 
@@ -283,6 +287,28 @@ T46 是 **extProc**：请求和响应被交给一个外部 gRPC 服务，它能�
 按被测的 EG 版本从官方仓库拉（`go.mod` / `go.sum` / `main.go`），编成
 二进制后打成镜像导入 k3s 的 containerd。在 job 里编译而不是在 pod 里
 `go run`，是为了不让 Go 工具链进集群，pod 也能秒起。
+
+### 流控：限流、熔断、故障注入
+
+`BackendTrafficPolicy` 的三个旋钮，各对标 nginx 的一个能力：
+
+| 用例 | 策略 | nginx 对应 |
+|---|---|---|
+| T47 | `rateLimit.type: Local` | `limit_req_zone`（但按请求属性选桶，且每个副本各算各的） |
+| T48 | `circuitBreaker.maxParallelRequests` | `limit_conn`（nginx 只数连接，不拒请求） |
+| T49 | `faultInjection` | 没有 —— nginx 得真的把后端弄坏才能演练 |
+
+Envoy 的熔断器语义比名字细，两个坑值得写下来：
+
+- **`maxPendingRequests: 0` 会把第一个请求也拒掉**。它限的是"等连接的请求
+  数"，而第一个请求同样要等连接建好 —— 于是 pending 从 1 起算，0 的上限谁
+  都过不去。
+- **限死连接数（`maxConnections`）之后，被拒的请求会先排队**。多出来的请求
+  进等待队列，等连接空出来才轮到派发，那时才检查并发上限 —— 客户端于是先
+  等了一轮慢后端才拿到 503。真正"立刻拒"要靠并发上限（`maxParallelRequests`
+  → Envoy 的 `max_requests`），同时把连接池放开。
+
+断言也印证了这一点：被拒的请求耗时不到 1 秒，被服务的要 5 秒。
 
 ### 集群外访问依赖 k3s ServiceLB
 
