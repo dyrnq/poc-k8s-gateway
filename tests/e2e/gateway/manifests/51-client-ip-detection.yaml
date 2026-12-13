@@ -1,0 +1,29 @@
+# Client IP detection — nginx's `set_real_ip_from` +
+# `real_ip_header` counterpart.
+#
+# Behind a proxy (a load balancer, an ingress, another gateway) the
+# TCP peer is not the client; the client is in the X-Forwarded-For
+# header. `clientIPDetection` tells Envoy Gateway how many hops of that
+# header to trust, and `disableXForwardedForAppend` stops it from
+# appending its own view of the peer address to the header it forwards.
+#
+# The policy is attached to the Gateway, so it applies to every
+# listener — the detection is a property of the connection, not of a
+# route.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-client-ip
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc
+  clientIPDetection:
+    xForwardedFor:
+      # One proxy in front of the gateway.
+      numTrustedHops: 1
+      # Do not append the (detected) peer address on the way out.
+      disableXForwardedForAppend: true

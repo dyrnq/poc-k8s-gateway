@@ -1737,6 +1737,50 @@ case_fault_injection() {
     echo "the injected delay and abort both took effect"
 }
 
+# Client IP detection — nginx's `set_real_ip_from` counterpart.
+#
+# Behind a proxy the TCP peer is not the client; the client is in the
+# X-Forwarded-For header. The policy trusts one hop of it and stops
+# the gateway from appending its own view of the peer address.
+#
+# The request carries a two-address XFF, as if a proxy had added one:
+#
+#     X-Forwarded-For: 198.51.100.1, 203.0.113.7
+#
+# The backend must see the untrusted part, and *not* the address of
+# the client pod — that address is what the gateway appends when the
+# policy is not there.
+case_client_ip_detection() {
+    local url body client_ip
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    client_ip="$(kubectl -n "$POC_NAMESPACE" get pod "$POC_CLIENT" \
+        -o jsonpath='{.status.podIP}' 2>/dev/null)"
+    if [ -z "${client_ip}" ]; then
+        echo "could not determine the client pod address"
+        return 1
+    fi
+
+    gw_request "${url}/headers" \
+        -H 'X-Forwarded-For: 198.51.100.1, 203.0.113.7' || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    echo "backend saw: $(printf '%s' "${body}" | head -1)"
+
+    if ! grep -q "xff=198.51.100.1" <<<"${body}"; then
+        echo "the forwarded-for header did not reach the backend: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+    if grep -q "${client_ip}" <<<"${body}"; then
+        echo "the gateway appended its own address to the forwarded-for header"
+        return 1
+    fi
+    echo "the client address was taken from the forwarded-for header, and nothing was appended"
+}
+
 # Cross-namespace references — the ReferenceGrant.
 #
 # A route may only reach a backend in another namespace when that
@@ -2253,6 +2297,7 @@ validate() {
     run_case "T48 circuit breaker (BackendTrafficPolicy)" case_circuit_breaker
     run_case "T49 fault injection (BackendTrafficPolicy)" case_fault_injection
     run_case "T50 cross-namespace reference (ReferenceGrant)" case_reference_grant
+    run_case "T51 client IP detection (ClientTrafficPolicy)" case_client_ip_detection
 
     echo
     echo "=========================================="
