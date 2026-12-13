@@ -1817,28 +1817,36 @@ case_path_normalization() {
 
 # The PROXY protocol — nginx's `proxy_protocol` counterpart.
 #
-# The client sends a one-line PROXY header in front of the request,
-# and the backend (nginx with `listen ... proxy_protocol`) reads the
-# address back out of it. Both ends of the hop speak the protocol, so
-# the assertion is about the two of them agreeing.
+# The gateway speaks the protocol towards the backend: the backend is
+# nginx with `listen ... proxy_protocol` and reads the address back
+# out of the header.
+#
+# What the backend must see is the *client's* address — not the
+# gateway's, which is what it would see over a plain connection.
 case_proxy_protocol() {
-    local host out
-    host="$(envoy_service_ref "$POC_GATEWAY")" || {
-        echo "gateway service not found"
-        return 1
-    }
-    host="${host#*/}.${host%%/*}.svc.cluster.local"
+    local url body client_ip
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
-    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- sh -c \
-        "printf 'PROXY TCP4 203.0.113.9 198.51.100.1 12345 80\r\nGET /proxy HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n' | socat -T10 - TCP:${host}:80" \
-        2>/dev/null)"
-    echo "response: $(printf '%s' "${out}" | tr '\n' '|')"
-
-    if ! grep -q "proxy=203.0.113.9" <<<"${out}"; then
-        echo "the backend did not see the address from the PROXY header"
+    client_ip="$(kubectl -n "$POC_NAMESPACE" get pod "$POC_CLIENT" \
+        -o jsonpath='{.status.podIP}' 2>/dev/null)"
+    if [ -z "${client_ip}" ]; then
+        echo "could not determine the client pod address"
         return 1
     fi
-    echo "the PROXY header carried the client address all the way to the backend"
+
+    gw_request "${url}/proxy" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /proxy, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    echo "backend saw: $(printf '%s' "${body}" | head -1)"
+
+    if ! grep -q "proxy=${client_ip}" <<<"${body}"; then
+        echo "the backend did not get the client address from the PROXY header"
+        return 1
+    fi
+    echo "the client address reached the backend through the PROXY protocol"
 }
 
 # Cross-namespace references — the ReferenceGrant.

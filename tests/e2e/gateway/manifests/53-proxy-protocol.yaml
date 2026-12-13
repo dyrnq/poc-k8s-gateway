@@ -1,14 +1,14 @@
 # The PROXY protocol — nginx's `proxy_protocol` counterpart.
 #
-# Both ends of the hop can speak it: the client sends a one-line
-# header with the real client address before the request, and the
-# gateway passes that address on (here the backend is nginx with
-# `listen ... proxy_protocol`, so it reads it back as
-# $proxy_protocol_addr).
+# The gateway speaks it towards the backend: the backend is nginx with
+# `listen ... proxy_protocol`, so it reads the address back out of the
+# header as $proxy_protocol_addr.
 #
-# The policy sets `optional: true`, so listeners that get no PROXY
-# header keep working normally — the header is honoured where it is
-# there.
+# The direction matters. A policy on the *listener* side would make
+# the gateway expect the header from the client — but that policy
+# applies to every listener of the Gateway, and it takes the TCP
+# listener (the plain TCP proxy) down with it. Per route, on the
+# backend side, only this one route is affected.
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -106,3 +106,18 @@ spec:
       backendRefs:
         - name: echo-proxy
           port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-proxy-proto
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-proxy-proto
+  # Speak the PROXY protocol towards the backend, so it learns the
+  # real client address instead of seeing the gateway's.
+  proxyProtocol:
+    version: V1

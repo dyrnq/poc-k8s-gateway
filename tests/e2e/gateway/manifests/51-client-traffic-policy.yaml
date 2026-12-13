@@ -33,10 +33,3 @@ spec:
   # the safe answer.
   path:
     escapedSlashesAction: RejectRequest
-  # The PROXY protocol: a one-line header in front of the request that
-  # carries the real client address.
-  #
-  # "optional" because the other listeners of this Gateway get plain
-  # requests — where the header is there, it is honoured.
-  proxyProtocol:
-    optional: true
