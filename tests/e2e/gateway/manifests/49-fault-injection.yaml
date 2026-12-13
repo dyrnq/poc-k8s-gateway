@@ -1,0 +1,80 @@
+# Fault injection — practising for failures without causing them.
+#
+# nginx has no equivalent: to make a request slow or to drop it, you
+# have to break the backend (or use tc/netem under the pod). Here the
+# gateway is told to inject the fault itself, which is what a chaos
+# rehearsal needs.
+#
+# Two routes, two policies:
+#
+#   /fault-delay  every request is delayed by two seconds
+#   /fault-abort  every request is aborted with 503 before it ever
+#                 reaches the backend
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-fault-delay
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /fault-delay
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-fault-delay
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-fault-delay
+  faultInjection:
+    delay:
+      fixedDelay: 2s
+      percentage: 100
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-fault-abort
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /fault-abort
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-fault-abort
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-fault-abort
+  faultInjection:
+    abort:
+      httpStatus: 503
+      percentage: 100

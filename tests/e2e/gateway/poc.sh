@@ -1689,6 +1689,44 @@ case_circuit_breaker() {
     echo "the breaker rejected the excess requests instead of queueing them"
 }
 
+# Fault injection — practising for failures without causing them.
+#
+# One route is delayed by two seconds, the other is aborted with 503
+# before it ever reaches the backend. nginx has no equivalent: there
+# you have to break the backend for real.
+case_fault_injection() {
+    local url out code elapsed
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{time_total}' \
+        "${url}/fault-delay" 2>/dev/null)"
+    code="${out%% *}"
+    elapsed="${out##* }"
+    echo "delayed request: ${code} in ${elapsed}s"
+    if [ "$code" != "200" ]; then
+        echo "expected 200 from the delayed route, got ${code}"
+        return 1
+    fi
+    # The injected delay is two seconds; a wide margin still catches
+    # "the delay did not happen at all".
+    if ! awk "BEGIN{exit !(${elapsed} > 1.5)}"; then
+        echo "the injected delay did not show up (${elapsed}s)"
+        return 1
+    fi
+
+    gw_request "${url}/fault-abort" || true
+    if [ "$REQ_CODE" != "503" ]; then
+        echo "expected 503 from the aborted route, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if grep -q "backend-v1" <<<"$REQ_BODY"; then
+        echo "the aborted request still reached the backend: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "the injected delay and abort both took effect"
+}
+
 # A TCP payload must round-trip through Envoy unchanged.
 #
 # The backend answers with "<pod-name>\n" followed by the echoed
@@ -2151,6 +2189,7 @@ validate() {
     run_case "T46 external processing (extProc)"     case_ext_proc
     run_case "T47 rate limit (BackendTrafficPolicy)" case_rate_limit
     run_case "T48 circuit breaker (BackendTrafficPolicy)" case_circuit_breaker
+    run_case "T49 fault injection (BackendTrafficPolicy)" case_fault_injection
 
     echo
     echo "=========================================="
