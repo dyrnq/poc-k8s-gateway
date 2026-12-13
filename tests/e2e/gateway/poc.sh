@@ -1057,13 +1057,16 @@ case_failover() {
 # deliberately not asserted: with two replicas two different cookies
 # can hash to the same one, and asserting that would be flaky.
 case_consistent_hash_cookie() {
-    local url cookie body pod first="" i distinct
+    local url body pod first="" i distinct
+    # The cookie *name* has to match the one the policy hashes on —
+    # Envoy generates a random cookie when the expected one is missing,
+    # and then every request hashes to a different replica.
+    local cookie_name="poc_session" cookie_value="poc-session-value-1"
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
-    cookie="poc-session-value-1"
 
     for i in $(seq 1 10); do
         body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-            curl -sS --max-time 10 -H "Cookie: ${cookie}=${cookie}" "${url}/cookie-hash" 2>/dev/null)"
+            curl -sS --max-time 10 -H "Cookie: ${cookie_name}=${cookie_value}" "${url}/cookie-hash" 2>/dev/null)"
         pod="$(printf '%s' "$body" | jq -r '.pod // empty' 2>/dev/null)"
         if [ -z "$pod" ]; then
             echo "no pod name in the response: $(printf '%s' "$body" | head -c 200)"
@@ -1082,7 +1085,7 @@ case_consistent_hash_cookie() {
     body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
         curl -sS --max-time 10 -H "Cookie: poc_session=another-value" "${url}/cookie-hash" 2>/dev/null)"
     distinct="$(printf '%s' "$body" | jq -r '.pod // empty' 2>/dev/null)"
-    echo "cookie ${cookie} always reached ${first}; another cookie reached ${distinct}"
+    echo "cookie ${cookie_name}=${cookie_value} always reached ${first}; another value reached ${distinct}"
 
     if [ "$distinct" = "$first" ]; then
         echo "note: the other cookie hashed to the same replica (a legitimate collision)"
