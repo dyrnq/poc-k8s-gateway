@@ -1876,6 +1876,27 @@ case_path_normalization() {
     echo "the escaped slash was rejected and the adjacent slashes were merged"
 }
 
+# Bandwidth limit — nginx's `limit_rate` counterpart.
+#
+# The same backend is reachable with and without the limit, so the
+# comparison says something: the limit is what makes the difference.
+case_bandwidth_limit() {
+    local url slow fast
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    fast="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 30 -o /dev/null -w '%{time_total}' "${url}/bandwidth-free" 2>/dev/null)"
+    slow="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 60 -o /dev/null -w '%{time_total}' "${url}/bandwidth" 2>/dev/null)"
+    echo "without the limit: ${fast}s, with the limit: ${slow}s"
+
+    if ! awk "BEGIN{exit !(${slow} > ${fast} * 5 + 0.5)}"; then
+        echo "the throttled response was not noticeably slower"
+        return 1
+    fi
+    echo "the response was throttled to the configured rate"
+}
+
 # Session persistence — the sticky-session counterpart.
 #
 # Ten requests with the same cookie must all end up on the same
@@ -2547,6 +2568,7 @@ validate() {
     run_case "T55 credential injection (HTTRouteFilter)" case_credential_injection
     run_case "T56 traffic mirroring (RequestMirror)" case_request_mirror
     run_case "T57 session persistence (HTTPRoute)" case_session_persistence
+    run_case "T58 bandwidth limit (BackendTrafficPolicy)" case_bandwidth_limit
 
     echo
     echo "=========================================="

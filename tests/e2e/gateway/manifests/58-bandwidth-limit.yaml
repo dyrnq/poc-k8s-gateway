@@ -1,0 +1,63 @@
+# Bandwidth limit — nginx's `limit_rate` counterpart.
+#
+# The response is throttled to a fixed number of bytes per second. The
+# same backend is reachable through a second route without the limit,
+# so the two can be compared: the limit is what makes the difference,
+# not the backend.
+#
+# The value is in bytes per unit — 128 bytes per second is enough to
+# turn a ~230 byte answer into a visible wait.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-bandwidth
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /bandwidth
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-bandwidth-free
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /bandwidth-free
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-bandwidth
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-bandwidth
+  bandwidthLimit:
+    response:
+      limit:
+        value: "128"
+        unit: Second
