@@ -1215,6 +1215,18 @@ case_tls_passthrough() {
             timeout 10 openssl s_client -connect "${ip}:8444" \
                 -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -8
         fi
+        # And straight to the Envoy pod, bypassing the Service: that
+        # separates "the passthrough listener is broken" from "the
+        # Service/kube-proxy path is broken".
+        local envoy_pod_ip
+        envoy_pod_ip="$(kubectl -n "$(envoy_proxy_namespace "$POC_GATEWAY")" \
+            get pods -l gateway.envoyproxy.io/owning-gateway-name="$POC_GATEWAY" \
+            -o jsonpath='{.items[0].status.podIP}' 2>/dev/null)"
+        if [ -n "$envoy_pod_ip" ]; then
+            echo "--- s_client straight to the envoy pod ${envoy_pod_ip}:8444 ---"
+            timeout 10 openssl s_client -connect "${envoy_pod_ip}:8444" \
+                -servername "$POC_TLS_HOSTNAME" -brief </dev/null 2>&1 | head -8
+        fi
         echo "--- envoy counters ---"
         envoy_admin_get "/stats?filter=tlsroute" 2>/dev/null |
             grep -E "upstream_cx_total|upstream_cx_connect_fail|upstream_cx_destroy"
