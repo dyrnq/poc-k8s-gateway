@@ -1097,8 +1097,8 @@ case_consistent_hash_cookie() {
 # its own.
 #
 # Two checks, and both matter:
-#   /override/status/503  → the upstream's 503 is replaced
-#   /override/           → a normal 200 is left alone
+#   /status/503  → the upstream's 503 is replaced
+#   /status/200  → a normal 200 is left alone
 #
 # Without the second one, a gateway that replaced *every* response would
 # pass the first check too.
@@ -1107,9 +1107,9 @@ case_response_override() {
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
     code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-        curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/override/status/503" 2>/dev/null)"
+        curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/status/503" 2>/dev/null)"
     body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-        curl -sS --max-time 10 "${url}/override/status/503" 2>/dev/null)"
+        curl -sS --max-time 10 "${url}/status/503" 2>/dev/null)"
 
     if [ "$code" != "418" ]; then
         echo "expected the overridden status 418, got ${code}"
@@ -1121,7 +1121,7 @@ case_response_override() {
     fi
 
     code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-        curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/override/" 2>/dev/null)"
+        curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/status/200" 2>/dev/null)"
     if [ "$code" != "200" ]; then
         echo "a normal response was overridden too (got ${code})"
         return 1

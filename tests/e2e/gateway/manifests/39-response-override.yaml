@@ -23,7 +23,11 @@ spec:
     - matches:
         - path:
             type: PathPrefix
-            value: /override
+            # The prefix has to stay "/status": the echo server matches
+            # ^/status/(\d\d\d)$ against the request URI, so any
+            # other prefix ("/override/status/503") would not match
+            # and the backend would answer 200 instead of 503.
+            value: /status
       backendRefs:
         - name: echo-failover-primary
           port: 8080
