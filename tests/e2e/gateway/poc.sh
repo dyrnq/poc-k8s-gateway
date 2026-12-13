@@ -286,6 +286,74 @@ apply_manifests() {
 # Envoy Gateway expects the Secret's ".htpasswd" key in htpasswd format:
 # "user:{SHA}<base64(sha1(password))>". The hash is generated here so
 # that no credential material lives in the repository.
+# A CA plus a server and a client certificate for the mTLS case.
+#
+# The CA signs both leaves. The server certificate carries the
+# backend's Service DNS name as a SAN, because that is the name Envoy
+# connects to and verifies the server certificate against.
+setup_mtls_certs() {
+    local tmp san
+    tmp="$(mktemp -d)"
+    san="echo-mtls.${POC_NAMESPACE}.svc.cluster.local"
+
+    if ! openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/ca.key" -out "${tmp}/ca.crt" \
+        -days 2 -subj "/CN=poc-mtls-ca" >/dev/null 2>&1; then
+        echo "::error::openssl failed to create the CA"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    if ! openssl req -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/server.key" -out "${tmp}/server.csr" \
+        -subj "/CN=${san}" >/dev/null 2>&1; then
+        echo "::error::openssl failed to create the server key"
+        rm -rf "$tmp"
+        return 1
+    fi
+    printf 'subjectAltName=DNS:%s\n' "$san" > "${tmp}/server.ext"
+    if ! openssl x509 -req -in "${tmp}/server.csr" \
+        -CA "${tmp}/ca.crt" -CAkey "${tmp}/ca.key" -CAcreateserial \
+        -out "${tmp}/server.crt" -days 2 -extfile "${tmp}/server.ext" >/dev/null 2>&1; then
+        echo "::error::openssl failed to sign the server certificate"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    if ! openssl req -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/client.key" -out "${tmp}/client.csr" \
+        -subj "/CN=poc-client" >/dev/null 2>&1; then
+        echo "::error::openssl failed to create the client key"
+        rm -rf "$tmp"
+        return 1
+    fi
+    if ! openssl x509 -req -in "${tmp}/client.csr" \
+        -CA "${tmp}/ca.crt" -CAkey "${tmp}/ca.key" -CAcreateserial \
+        -out "${tmp}/client.crt" -days 2 >/dev/null 2>&1; then
+        echo "::error::openssl failed to sign the client certificate"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    local rc=0
+    kubectl -n "$POC_NAMESPACE" create secret generic eg-poc-mtls-ca \
+        --from-file="ca.crt=${tmp}/ca.crt" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || rc=1
+    kubectl -n "$POC_NAMESPACE" create secret tls eg-poc-mtls-server \
+        --cert="${tmp}/server.crt" --key="${tmp}/server.key" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || rc=1
+    kubectl -n "$POC_NAMESPACE" create secret tls eg-poc-mtls-client \
+        --cert="${tmp}/client.crt" --key="${tmp}/client.key" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || rc=1
+    rm -rf "$tmp"
+
+    if [ "$rc" -ne 0 ]; then
+        echo "::error::failed to create the mTLS secrets"
+        return 1
+    fi
+    echo "secrets eg-poc-mtls-ca, eg-poc-mtls-server, eg-poc-mtls-client created"
+}
+
 setup_basic_auth_secret() {
     local hash
     hash="$(printf '%s' "$POC_BASIC_AUTH_PASSWORD" |
@@ -310,7 +378,7 @@ wait_for_workloads() {
         deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls \
         deployment/echo-slow deployment/echo-flaky deployment/echo-hash \
         deployment/echo-failover-primary deployment/echo-failover-fallback \
-        deployment/auth-service --timeout=180s || rc=1
+        deployment/auth-service deployment/echo-mtls --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -370,6 +438,7 @@ setup() {
 
     echo "=== generating credentials ==="
     setup_basic_auth_secret || return 1
+    setup_mtls_certs || return 1
 
     echo "=== applying manifests ==="
     apply_manifests || return 1
@@ -1204,6 +1273,38 @@ case_dynamic_resolver() {
     echo "the Host header picked the upstream each time"
 }
 
+
+# mTLS from the gateway to the backend.
+#
+# The backend requires a client certificate; the gateway presents one
+# when the Backend says so. The contrast case uses the same backend
+# without a client certificate — the handshake has to be rejected.
+case_mtls_backend() {
+    local url code body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' "${url}/mtls" 2>/dev/null)"
+    if [ "$code" != "200" ]; then
+        echo "expected 200 over mTLS, got ${code}"
+        return 1
+    fi
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 "${url}/mtls" 2>/dev/null)"
+    if ! grep -q "mTLS ok" <<<"$body"; then
+        echo "unexpected body: $(printf '%s' "$body" | head -c 200)"
+        return 1
+    fi
+
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' "${url}/mtls-nocert" 2>/dev/null)"
+    if [ "$code" = "200" ]; then
+        echo "the backend accepted a connection without a client certificate"
+        return 1
+    fi
+    echo "the gateway presented the client certificate, and the backend rejected the one without it"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1670,6 +1771,7 @@ validate() {
     run_case "T39 upstream error replaced"          case_response_override
     run_case "T40 external auth (extAuth)"           case_ext_auth
     run_case "T41 upstream from Host header"         case_dynamic_resolver
+    run_case "T42 mTLS to the backend"                case_mtls_backend
 
     echo
     echo "=========================================="
