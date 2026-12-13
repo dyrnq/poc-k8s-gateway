@@ -1876,6 +1876,34 @@ case_path_normalization() {
     echo "the escaped slash was rejected and the adjacent slashes were merged"
 }
 
+# Session persistence — the sticky-session counterpart.
+#
+# Ten requests with the same cookie must all end up on the same
+# backend. A plain load balancer would spread them over the two
+# replicas, so the assertion is about the *stickiness*, not about luck.
+case_session_persistence() {
+    local url body pod first="" i
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    for i in $(seq 1 10); do
+        body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+            curl -sS --max-time 10 -H "Cookie: poc-session=poc-value-1" "${url}/sticky" 2>/dev/null)"
+        pod="$(printf '%s' "$body" | jq -r '.pod // empty' 2>/dev/null)"
+        if [ -z "$pod" ]; then
+            echo "the backend did not report which replica served the request: ${body}"
+            return 1
+        fi
+        if [ -z "$first" ]; then
+            first="$pod"
+        elif [ "$pod" != "$first" ]; then
+            echo "the session moved from ${first} to ${pod} on request ${i}"
+            return 1
+        fi
+    done
+    echo "ten requests with the same cookie all reached ${first}"
+    echo "the session stuck to one backend"
+}
+
 # Traffic mirroring — nginx's `mirror` module counterpart.
 #
 # The request is served by the normal backend and a copy of it goes to
@@ -2514,6 +2542,7 @@ validate() {
     run_case "T54 gRPC JSON transcoder (HTTPRouteFilter)" case_grpc_json_transcoder
     run_case "T55 credential injection (HTTRouteFilter)" case_credential_injection
     run_case "T56 traffic mirroring (RequestMirror)" case_request_mirror
+    run_case "T57 session persistence (HTTPRoute)" case_session_persistence
 
     echo
     echo "=========================================="
