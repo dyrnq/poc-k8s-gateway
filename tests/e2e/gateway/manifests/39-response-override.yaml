@@ -41,7 +41,9 @@ spec:
   responseOverride:
     - match:
         statusCodes:
-          - 503
+          # A StatusCodeMatch object, not a bare integer: {type, value}
+          # or {type, range}.
+          - value: 503
       # Only upstream responses — "Local" would be the ones Envoy
       # generates itself (auth failures and the like).
       source: Backend
