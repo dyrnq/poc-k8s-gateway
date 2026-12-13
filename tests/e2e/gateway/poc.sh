@@ -1885,9 +1885,13 @@ case_session_persistence() {
     local url body pod first="" i
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
+    # The session cookie is issued by the gateway: its value holds the
+    # address of the backend that served the request, so the client has
+    # to send it back. curl's cookie jar does that.
     for i in $(seq 1 10); do
         body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-            curl -sS --max-time 10 -H "Cookie: poc-session=poc-value-1" "${url}/sticky" 2>/dev/null)"
+            curl -sS --max-time 10 -c /tmp/poc-jar -b /tmp/poc-jar \
+            "${url}/sticky" 2>/dev/null)"
         pod="$(printf '%s' "$body" | jq -r '.pod // empty' 2>/dev/null)"
         if [ -z "$pod" ]; then
             echo "the backend did not report which replica served the request: ${body}"
