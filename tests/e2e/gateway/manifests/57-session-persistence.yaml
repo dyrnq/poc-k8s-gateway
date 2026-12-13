@@ -31,4 +31,4 @@ spec:
       backendRefs:
         # Two replicas, so the session has something to stick to.
         - name: echo-hash
-          port: 3000
+          port: 8080
