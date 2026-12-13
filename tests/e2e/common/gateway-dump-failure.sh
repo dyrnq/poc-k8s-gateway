@@ -51,7 +51,7 @@ gateway_dump_failure() {
     # a TLS backend from a plain HTTP one.
     for pod in $(kubectl -n "$ns" get pods -o name 2>/dev/null | cut -d/ -f2); do
         echo "=== ${pod} log ===" >> "${out_dir}/poc-pod-logs.txt"
-        kubectl -n "$ns" logs "$pod" --tail=20 >> "${out_dir}/poc-pod-logs.txt" 2>&1 || true
+        kubectl -n "$ns" logs "$pod" --tail=50 >> "${out_dir}/poc-pod-logs.txt" 2>&1 || true
     done
     _dump "poc-services.txt" kubectl -n "$ns" get svc,endpoints -o wide
     # The gateway Service with its targetPorts — a wrong port mapping
@@ -83,8 +83,12 @@ gateway_dump_failure() {
             break
         fi
     done
+    # Envoy's access log is written through a buffered file sink, so the
+    # last requests can still be sitting in the buffer when the dump
+    # runs. Give it a moment and then take everything the pod has.
+    sleep 5
     for pod in $envoy_pods; do
-        _dump "envoy-${pod}.log" kubectl -n "$envoy_ns" logs "$pod" -c envoy --tail=200
+        _dump "envoy-${pod}.log" kubectl -n "$envoy_ns" logs "$pod" -c envoy --tail=-1
     done
 
     # Envoy's own view of the configuration it was given (routes,

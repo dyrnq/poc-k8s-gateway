@@ -46,6 +46,11 @@ POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
 POC_BASIC_AUTH_USER="${POC_BASIC_AUTH_USER:-poc-user}"
 POC_BASIC_AUTH_PASSWORD="${POC_BASIC_AUTH_PASSWORD:-poc-pass}"
 POC_BASIC_AUTH_SECRET="${POC_BASIC_AUTH_SECRET:-eg-poc-htpasswd}"
+# Where the mTLS certificates are kept on the runner. The files are
+# copied into the client pod so the test can talk to the backend
+# directly — that separates "the backend rejects the handshake" from
+# "the gateway does not present the client certificate".
+POC_MTLS_CERT_DIR="${POC_MTLS_CERT_DIR:-/tmp/eg-poc-mtls-certs}"
 EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -293,7 +298,11 @@ apply_manifests() {
 # connects to and verifies the server certificate against.
 setup_mtls_certs() {
     local tmp san
-    tmp="$(mktemp -d)"
+    # The files are kept (not deleted) so the test can copy them into
+    # the client pod for a direct handshake against the backend.
+    tmp="${POC_MTLS_CERT_DIR}"
+    rm -rf "${tmp}"
+    mkdir -p "${tmp}" || return 1
     san="echo-mtls.${POC_NAMESPACE}.svc.cluster.local"
 
     if ! openssl req -x509 -newkey rsa:2048 -nodes \
@@ -345,13 +354,33 @@ setup_mtls_certs() {
     kubectl -n "$POC_NAMESPACE" create secret tls eg-poc-mtls-client \
         --cert="${tmp}/client.crt" --key="${tmp}/client.key" \
         --dry-run=client -o yaml | kubectl apply -f - >/dev/null || rc=1
-    rm -rf "$tmp"
 
     if [ "$rc" -ne 0 ]; then
         echo "::error::failed to create the mTLS secrets"
         return 1
     fi
     echo "secrets eg-poc-mtls-ca, eg-poc-mtls-server, eg-poc-mtls-client created"
+}
+
+# Copy the mTLS certificates into the client pod.
+#
+# The pod image (curlimages/curl) has no kubectl, so the files are
+# piped in through "kubectl exec -i ... cat > file" instead of
+# "kubectl cp" (which needs tar inside the container).
+mtls_copy_certs_to_client() {
+    local f
+    for f in ca.crt client.crt client.key; do
+        if [ ! -f "${POC_MTLS_CERT_DIR}/${f}" ]; then
+            echo "missing ${POC_MTLS_CERT_DIR}/${f}"
+            return 1
+        fi
+        kubectl -n "$POC_NAMESPACE" exec -i "$POC_CLIENT" -- \
+            sh -c "cat > /tmp/${f}" < "${POC_MTLS_CERT_DIR}/${f}" 2>/dev/null || {
+            echo "could not copy ${f} into ${POC_CLIENT}"
+            return 1
+        }
+    done
+    return 0
 }
 
 setup_basic_auth_secret() {
@@ -1274,6 +1303,36 @@ case_dynamic_resolver() {
 }
 
 
+# Turn on debug logging on every Envoy proxy pod.
+#
+# Envoy logs the reason for a failed upstream handshake at debug level
+# only, and the request may be served by any pod of the fleet — so all
+# of them have to be asked.
+envoy_debug_on() {
+    local ns pod port pf i
+    ns="$(envoy_proxy_namespace "$POC_GATEWAY" 2>/dev/null)" || return 1
+    i=0
+    for pod in $(kubectl -n "$ns" get pods \
+        -l "gateway.envoyproxy.io/owning-gateway-name=${POC_GATEWAY}" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        i=$((i + 1))
+        port=$((19100 + i))
+        kubectl -n "$ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
+        pf=$!
+        local j
+        for j in $(seq 1 15); do
+            if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
+                exec 3<&- 2>/dev/null || true
+                break
+            fi
+            sleep 1
+        done
+        curl -sS --max-time 5 "http://127.0.0.1:${port}/logging?level=debug" >/dev/null 2>&1 || true
+        kill "$pf" >/dev/null 2>&1 || true
+        wait "$pf" >/dev/null 2>&1 || true
+    done
+}
+
 # mTLS from the gateway to the backend.
 #
 # The backend requires a client certificate; the gateway presents one
@@ -1283,19 +1342,16 @@ case_mtls_backend() {
     local url code body
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
+    # Envoy only logs the reason for a failed upstream handshake at
+    # debug level, so the proxy has to be asked for it *before* the
+    # request is made.
+    envoy_debug_on || true
+
     code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
         curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' "${url}/mtls" 2>/dev/null)"
     if [ "$code" != "200" ]; then
         echo "expected 200 over mTLS, got ${code}"
-        # The response body says what Envoy thought ("no healthy
-        # upstream" vs a TLS error), and the cluster counters say
-        # whether it even tried to connect.
-        echo "--- response body ---"
-        kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-            curl -sS -k --max-time 10 "${url}/mtls" 2>&1 | head -5
-        echo "--- envoy cluster counters ---"
-        envoy_admin_get "/stats?filter=eg-poc-mtls" 2>/dev/null |
-            grep -E "upstream_cx_total|upstream_cx_connect_fail|membership_healthy" | head -8
+        mtls_diagnose "${url}"
         return 1
     fi
     body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
@@ -1312,6 +1368,62 @@ case_mtls_backend() {
         return 1
     fi
     echo "the gateway presented the client certificate, and the backend rejected the one without it"
+}
+
+# Everything that is needed to tell apart the three ways the mTLS
+# handshake can die:
+#
+#   1. the backend does not accept the client certificate  (nginx log)
+#   2. the gateway does not present one                  (envoy log)
+#   3. the gateway rejects the backend's certificate      (envoy log)
+#
+# The direct probe from the client pod closes the loop: it talks to
+# the backend with the very same certificate, without the gateway in
+# between.
+mtls_diagnose() {
+    local url="$1" ref pod ns
+    url="${url}"
+
+    echo "--- response body ---"
+    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 10 "${url}/mtls" 2>&1 | head -5
+
+    echo "--- envoy cluster counters ---"
+    envoy_admin_get "/stats?filter=eg-poc-mtls" 2>/dev/null |
+        grep -E "upstream_cx_total|upstream_cx_connect_fail|membership_healthy" | head -8
+
+    echo "--- envoy ssl stats ---"
+    envoy_admin_get "/stats?filter=ssl" 2>/dev/null | head -12
+
+    echo "--- envoy log (last 60 lines, all proxy pods) ---"
+    ref="$(envoy_pod_ref "$POC_GATEWAY" 2>/dev/null)" && {
+        ns="${ref%%/*}"
+        for pod in $(kubectl -n "$ns" get pods \
+            -l "gateway.envoyproxy.io/owning-gateway-name=${POC_GATEWAY}" \
+            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            echo "  [${pod}]"
+            kubectl -n "$ns" logs "$pod" -c envoy --tail=60 2>&1 |
+                grep -iE "ssl|tls|certificate|sni|handshake|upstream|mTLS" | tail -12
+        done
+    }
+
+    echo "--- backend (nginx) log (last 20 lines) ---"
+    kubectl -n "$POC_NAMESPACE" logs deployment/echo-mtls --tail=20 2>&1 | tail -20
+
+    echo "--- direct handshake against the backend (client certificate) ---"
+    if mtls_copy_certs_to_client; then
+        kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+            curl -sS -v --max-time 10 \
+            --cert /tmp/client.crt --key /tmp/client.key --cacert /tmp/ca.crt \
+            "https://echo-mtls.${POC_NAMESPACE}.svc.cluster.local:8443/" 2>&1 |
+            grep -iE "SSL connection|subject:|issuer:|certificat|verify|error|refused|alert|HTTP/" | head -12
+    fi
+
+    echo "--- direct handshake against the backend (no client certificate) ---"
+    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -v --max-time 10 --cacert /tmp/ca.crt \
+        "https://echo-mtls.${POC_NAMESPACE}.svc.cluster.local:8443/" 2>&1 |
+        grep -iE "SSL connection|subject:|issuer:|certificat|verify|error|refused|alert|HTTP/" | head -12
 }
 
 # ---------------------------------------------------------------------------
