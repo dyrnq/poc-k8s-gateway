@@ -1644,6 +1644,53 @@ case_rate_limit() {
     echo "the limiter let the first requests through and rejected the rest"
 }
 
+# Circuit breaking — the nginx `limit_conn` counterpart.
+#
+# The route points at the slow backend (5 seconds per request) and the
+# policy allows a single connection to it without a queue. The
+# requests that do not fit are rejected right away.
+#
+# Six requests go out at the same time. Every Envoy replica allows one
+# connection, so some of them are served (after five seconds) and the
+# rest are rejected immediately.
+case_circuit_breaker() {
+    local url tmp codes limited served started elapsed
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    tmp="$(mktemp -d)"
+
+    started="$(date +%s)"
+    local i
+    for i in $(seq 1 6); do
+        kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+            curl -sS --max-time 30 -o /dev/null -w '%{http_code}' \
+            "${url}/breaker" > "${tmp}/${i}" 2>&1 &
+    done
+    wait
+    elapsed=$(( $(date +%s) - started ))
+
+    codes="$(cat "${tmp}"/* 2>/dev/null | tr -d '\n')"
+    rm -rf "${tmp}"
+    echo "concurrent requests: ${codes} (${elapsed}s)"
+
+    served="$(printf '%s' "${codes}" | grep -o '200' | wc -l)"
+    limited="$(printf '%s' "${codes}" | grep -o '503' | wc -l)"
+    if [ "${served}" -lt 1 ]; then
+        echo "no request reached the backend"
+        return 1
+    fi
+    if [ "${limited}" -lt 1 ]; then
+        echo "no request was rejected by the circuit breaker"
+        return 1
+    fi
+    # Rejected right away, not queued: with a queue in front of the
+    # breaker the six requests would take six times five seconds.
+    if [ "${elapsed}" -gt 20 ]; then
+        echo "the rejected requests waited for the backend instead of being rejected (${elapsed}s)"
+        return 1
+    fi
+    echo "the breaker rejected the excess requests instead of queueing them"
+}
+
 # A TCP payload must round-trip through Envoy unchanged.
 #
 # The backend answers with "<pod-name>\n" followed by the echoed
@@ -2105,6 +2152,7 @@ validate() {
     run_case "T45 Lua filter calls a backend"       case_lua_extension_backend
     run_case "T46 external processing (extProc)"     case_ext_proc
     run_case "T47 rate limit (BackendTrafficPolicy)" case_rate_limit
+    run_case "T48 circuit breaker (BackendTrafficPolicy)" case_circuit_breaker
 
     echo
     echo "=========================================="

@@ -1,0 +1,47 @@
+# Circuit breaking — the nginx `limit_conn` counterpart.
+#
+# The route points at the slow backend (5 seconds per request). The
+# policy allows a single connection to it, and forbids queueing, so
+# the requests that do not fit are rejected right away instead of
+# waiting for a free connection.
+#
+# That is the difference between breaking the circuit and queueing:
+# without `maxPendingRequests: 0` the excess requests would wait for
+# the slow ones and all of them would eventually succeed — just late.
+# nginx has no equivalent: `limit_conn` counts connections, it does
+# not reject anything.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-breaker
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /breaker
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-breaker
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-breaker
+  circuitBreaker:
+    # One connection to the backend ...
+    maxConnections: 1
+    # ... and no queue in front of it.
+    maxPendingRequests: 0
