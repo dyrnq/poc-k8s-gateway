@@ -380,17 +380,30 @@ setup_mtls_certs() {
 # piped in through "kubectl exec -i ... cat > file" instead of
 # "kubectl cp" (which needs tar inside the container).
 mtls_copy_certs_to_client() {
-    local f
+    local f size copied i
     for f in ca.crt client.crt client.key; do
         if [ ! -f "${POC_MTLS_CERT_DIR}/${f}" ]; then
             echo "missing ${POC_MTLS_CERT_DIR}/${f}"
             return 1
         fi
-        kubectl -n "$POC_NAMESPACE" exec -i "$POC_CLIENT" -- \
-            sh -c "cat > /tmp/${f}" < "${POC_MTLS_CERT_DIR}/${f}" 2>/dev/null || {
+        size="$(wc -c < "${POC_MTLS_CERT_DIR}/${f}")"
+        # The exec's stdin stream can come up short (a transport
+        # hiccup), which leaves a truncated file behind — and the
+        # failure only shows up much later as "could not load PEM
+        # client certificate". So check what actually landed.
+        copied=""
+        for i in 1 2 3; do
+            kubectl -n "$POC_NAMESPACE" exec -i "$POC_CLIENT" -- \
+                sh -c "cat > /tmp/${f}" < "${POC_MTLS_CERT_DIR}/${f}" 2>/dev/null || true
+            copied="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+                sh -c "wc -c < /tmp/${f}" 2>/dev/null | tr -d ' ')"
+            [ "${copied}" = "${size}" ] && break
+            echo "the copy of ${f} came up short (${copied:-0} of ${size} bytes), retrying"
+        done
+        if [ "${copied}" != "${size}" ]; then
             echo "could not copy ${f} into ${POC_CLIENT}"
             return 1
-        }
+        fi
     done
     return 0
 }
@@ -1824,8 +1837,11 @@ case_grpc_json_transcoder() {
     local url body
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
-    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" --         curl -sS --max-time 15 -X POST \
-        -H 'Content-Type: application/json' -d '{}' \
+    # The transcoder wants both headers: it rejects anything else
+    # with 415.
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -X POST \
+        -H 'Content-Type: application/json' -H 'Accept: application/json' -d '{}' \
         "${url}/gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/Echo" 2>/dev/null)"
     echo "response: $(printf '%s' "${body}" | head -c 200)"
 
