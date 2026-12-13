@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 43 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 44 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -71,7 +71,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 43 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 44 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -176,6 +176,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T41 | upstream from Host header | Backend CRD 的 DynamicResolver：上游地址从请求的 Host 头取 |
 | T42 | mTLS to the backend | 网关向上游出示客户端证书（`Backend.spec.tls.clientCertificateRef`）；后端要求证书，不带就握手失败 |
 | T43 | client certificate required | 网关要求客户端出示证书（Gateway API 的 frontend validation，nginx 的 `ssl_verify_client on`） |
+| T44 | Lua filter (EnvoyExtensionPolicy) | `EnvoyExtensionPolicy` 把一段 Lua 脚本装进数据面：脚本在请求和响应两个方向上都留下标记 |
 
 ---
 
@@ -239,6 +240,28 @@ TCP listener 选 8443 而不是 9000，是因为 k3s ServiceLB 默认的端口�
 | `hashicorp/http-echo:1.0` | 响应体固定（`backend-v1` / `backend-v2`），用来断言"请求打到了哪个后端" |
 | `nginx:alpine` | 把 method/path/host/自定义头原样反射出来，用来断言"路径改写和请求头确实穿过了 Envoy" |
 | `alpine/socat:1.7.4.3-r0` | TCP 回显，兼作 TCP 客户端（集群内外都用它，runner 上不需要额外工具） |
+
+### 扩展 API：EnvoyExtensionPolicy
+
+Envoy Gateway 唯一能把"自己的过滤器"装进数据面、而不重编 Envoy 的办法。
+v1.10 里它只剩四种能装的东西：**Lua**、**Wasm**、**extProc**（外部 gRPC
+处理）、**dynamicModule**（运行时加载 `.so`）—— 当年那个
+`spec.headers` 已经删掉了，响应头改写改走标准 Gateway API 的
+`ResponseHeaderModifier` 过滤器（见 T31）。
+
+T44 用最轻的 Lua：脚本直接写在 `EnvoyExtensionPolicy` 里，不需要额外镜像、
+不需要出网。Lua **默认是关的**，装控制面时得显式打开：
+
+```bash
+--set config.envoyGateway.extensionApis.enableLua=true
+```
+
+脚本在请求和响应两个方向上都留标记（`x-poc-lua`），断言才能证明它真的
+在过滤器链里跑过，而不只是资源被接受了。
+
+⚠️ Lua 跑在 Envoy 进程内、**没有强沙箱**。官方文档建议用 RBAC 加
+admission（OPA Gatekeeper / Kyverno）限制谁能创建带 Lua 的
+EnvoyExtensionPolicy。
 
 ### 集群外访问依赖 k3s ServiceLB
 
