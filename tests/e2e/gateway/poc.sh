@@ -1876,6 +1876,35 @@ case_path_normalization() {
     echo "the escaped slash was rejected and the adjacent slashes were merged"
 }
 
+# Response compression — nginx's `gzip` counterpart.
+#
+# The gateway compresses the answer, but only for a client that says
+# it can handle it. curl decompresses on the fly, so --raw is needed
+# to see the Content-Encoding header at all.
+case_response_compression() {
+    local url headers
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    headers="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --raw --max-time 15 -D - -o /dev/null \
+        -H 'Accept-Encoding: gzip' "${url}/compress" 2>/dev/null)"
+    echo "with Accept-Encoding: $(printf '%s' "${headers}" | grep -i '^content-encoding' | tr -d '\r')"
+    if ! printf '%s' "${headers}" | grep -qi "^content-encoding: gzip"; then
+        echo "the response was not compressed"
+        return 1
+    fi
+
+    # Without the header the client does not want gzip — and gets none.
+    headers="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --raw --max-time 15 -D - -o /dev/null \
+        -H 'Accept-Encoding: identity' "${url}/compress" 2>/dev/null)"
+    if printf '%s' "${headers}" | grep -qi "^content-encoding: gzip"; then
+        echo "the response was compressed although the client did not ask for it"
+        return 1
+    fi
+    echo "the response was compressed only for a client that accepts gzip"
+}
+
 # Bandwidth limit — nginx's `limit_rate` counterpart.
 #
 # The same backend is reachable with and without the limit, so the
@@ -2573,6 +2602,7 @@ validate() {
     run_case "T56 traffic mirroring (RequestMirror)" case_request_mirror
     run_case "T57 session persistence (HTTPRoute)" case_session_persistence
     run_case "T58 bandwidth limit (BackendTrafficPolicy)" case_bandwidth_limit
+    run_case "T59 response compression (BackendTrafficPolicy)" case_response_compression
 
     echo
     echo "=========================================="
