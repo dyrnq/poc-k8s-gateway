@@ -1,0 +1,37 @@
+# Response compression — nginx's `gzip` counterpart.
+#
+# The gateway compresses the response on its way to the client. Only
+# when the client says it can handle it: `Accept-Encoding: gzip`.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-compression
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /compress
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-compression
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-compression
+  compressor:
+    - type: Gzip
+      gzip: {}
