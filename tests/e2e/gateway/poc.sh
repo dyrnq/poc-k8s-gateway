@@ -40,6 +40,8 @@ POC_TCP_CLIENT="${POC_TCP_CLIENT:-poc-tcp-client}"
 POC_TCP_PORT="${POC_TCP_PORT:-8443}"
 POC_GRPC_PORT="${POC_GRPC_PORT:-8081}"
 POC_TLS_PORT="${POC_TLS_PORT:-8444}"
+# The listener that asks the client for a certificate.
+POC_CLIENT_CERT_PORT="${POC_CLIENT_CERT_PORT:-8445}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -443,6 +445,14 @@ gateway_service_url_tls() {
     local ref
     ref="$(envoy_service_ref "$POC_GATEWAY")" || return 1
     echo "https://${ref#*/}.${ref%%/*}.svc.cluster.local"
+}
+
+# The gateway's Service URL on one of its HTTPS ports. The Service
+# exposes every listener the Gateway has.
+gateway_service_url_https_port() {
+    local port="$1" ref
+    ref="$(envoy_service_ref "$POC_GATEWAY")" || return 1
+    echo "https://${ref#*/}.${ref%%/*}.svc.cluster.local:${port}"
 }
 
 setup() {
@@ -1390,6 +1400,67 @@ tcp_gateway_address() {
     echo "${ref#*/}.${ref%%/*}.svc.cluster.local:${POC_TCP_PORT}"
 }
 
+# Client certificate validation at the gateway.
+#
+# The `mtls-client` listener terminates TLS and asks the client for a
+# certificate — Gateway API's `spec.tls.frontend.perPort[].tls.validation`,
+# nginx's `ssl_verify_client on` on the server side (T42 covers the
+# other direction, gateway to backend).
+#
+# Two assertions, and they only mean something together: with the
+# certificate the request gets through, without it the handshake is
+# rejected — no HTTP response at all, not an error page.
+case_client_certificate_validation() {
+    local url code body err err_text
+    err="$(mktemp)"
+
+    if ! mtls_copy_certs_to_client; then
+        rm -f "${err}"
+        return 1
+    fi
+
+    url="$(gateway_service_url_https_port "${POC_CLIENT_CERT_PORT}")/clientcert" || {
+        echo "gateway service not found"
+        rm -f "${err}"
+        return 1
+    }
+
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 \
+        --cert /tmp/client.crt --key /tmp/client.key \
+        -o /dev/null -w '%{http_code}' "${url}" 2>"${err}")"
+    if [ "$code" != "200" ]; then
+        echo "expected 200 with a client certificate, got ${code}: $(cat "${err}")"
+        rm -f "${err}"
+        return 1
+    fi
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 \
+        --cert /tmp/client.crt --key /tmp/client.key "${url}" 2>/dev/null)"
+    if ! grep -q "backend-v1" <<<"$body"; then
+        echo "unexpected body: $(printf '%s' "$body" | head -c 200)"
+        rm -f "${err}"
+        return 1
+    fi
+
+    # Without the certificate: no HTTP response at all (000), because
+    # the handshake never got that far.
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 \
+        -o /dev/null -w '%{http_code}' "${url}" 2>"${err}")"
+    err_text="$(cat "${err}")"
+    rm -f "${err}"
+    if [ "$code" != "000" ]; then
+        echo "the gateway answered ${code} without a client certificate"
+        return 1
+    fi
+    if ! grep -qiE "ssl|tls|certificat|alert|reset|empty reply|closed" <<<"${err_text}"; then
+        echo "the request failed, but not with a TLS error: ${err_text}"
+        return 1
+    fi
+    echo "the client certificate was accepted, and the request without one was rejected at the handshake"
+}
+
 # A TCP payload must round-trip through Envoy unchanged.
 #
 # The backend answers with "<pod-name>\n" followed by the echoed
@@ -1846,6 +1917,7 @@ validate() {
     run_case "T40 external auth (extAuth)"           case_ext_auth
     run_case "T41 upstream from Host header"         case_dynamic_resolver
     run_case "T42 mTLS to the backend"                case_mtls_backend
+    run_case "T43 client certificate required"        case_client_certificate_validation
 
     echo
     echo "=========================================="

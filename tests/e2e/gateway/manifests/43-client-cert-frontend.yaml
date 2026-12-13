@@ -1,0 +1,28 @@
+# The route behind the `mtls-client` listener.
+#
+# The listener (see 22-gateway.yaml) terminates TLS and requires the
+# client to present a certificate signed by the POC's CA — Gateway API's
+# `spec.tls.frontend.perPort[].tls.validation`, nginx's
+# `ssl_verify_client on` on the server side.
+#
+# The route itself is ordinary: the point of the case is the handshake,
+# not the routing. It points at the plain echo backend so that a
+# successful request proves the request went all the way through.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-client-cert
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: mtls-client
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /clientcert
+      backendRefs:
+        - name: echo-v1
+          port: 8080

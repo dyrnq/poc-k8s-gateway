@@ -14,6 +14,28 @@ metadata:
   namespace: eg-poc
 spec:
   gatewayClassName: eg-poc
+  # Frontend TLS validation: the client has to prove who it is.
+  #
+  # This is nginx's `ssl_verify_client on` on the *server* side (as
+  # opposed to `proxy_ssl_certificate`, which is the gateway-to-backend
+  # direction covered by T42).
+  #
+  # The setting is per port, so only the `mtls-client` listener below
+  # asks for a certificate — the plain HTTPS listener on 443 stays open
+  # for the other cases.
+  #
+  # The CA is the one that signed the POC's client certificate
+  # (eg-poc-mtls-ca, generated at test time).
+  tls:
+    frontend:
+      perPort:
+        - port: 8445
+          tls:
+            validation:
+              caCertificateRefs:
+                - group: ""
+                  kind: Secret
+                  name: eg-poc-mtls-ca
   listeners:
     - name: http
       protocol: HTTP
@@ -63,5 +85,20 @@ spec:
       allowedRoutes:
         kinds:
           - kind: TLSRoute
+        namespaces:
+          from: Same
+    # The same TLS termination as the `https` listener, but the client
+    # has to present a certificate signed by the CA above. It lives on
+    # its own port so that the other cases can keep using plain
+    # `curl -k` against 443.
+    - name: mtls-client
+      protocol: HTTPS
+      port: 8445
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
         namespaces:
           from: Same
