@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 50 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 60 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -71,7 +71,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 50 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 60 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -183,6 +183,16 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T48 | circuit breaker (BackendTrafficPolicy) | 熔断：超出并发上限的请求立刻被拒（503），而不是排队等慢后端 |
 | T49 | fault injection (BackendTrafficPolicy) | 故障注入：延迟两秒 / 直接以 503 中止，演练下游的降级逻辑 |
 | T50 | cross-namespace reference (ReferenceGrant) | 跨 namespace 引用后端：被 ReferenceGrant 点名的可以引，没点名的被拒 |
+| T51 | client IP detection (ClientTrafficPolicy) | 用 X-Forwarded-For 还原真实客户端 IP，且不再往转发出去的头里追加对端地址 |
+| T52 | path normalization (ClientTrafficPolicy) | 转义斜杠（%2F）直接拒掉，相邻斜杠合并掉 |
+| T53 | PROXY protocol (BackendTrafficPolicy) | 网关用 PROXY 协议把客户端地址告诉后端（nginx 的 `proxy_protocol` 对标） |
+| T54 | gRPC JSON transcoder (HTTPRouteFilter) | JSON 请求转成 gRPC 调下游、答复再转回 JSON（nginx 做不到） |
+| T55 | credential injection (HTTPRouteFilter) | 网关在转发前给请求注入凭据，调用方自己不用管 |
+| T56 | traffic mirroring (RequestMirror) | 请求照常服务，同时复制一份给另一个后端 |
+| T57 | session persistence (HTTPRoute) | 标准 Gateway API 的会话保持：同一个 cookie 总是落到同一个后端 |
+| T58 | bandwidth limit (BackendTrafficPolicy) | 限后端传输的带宽（nginx 的 `limit_rate` 对标） |
+| T59 | response compression (BackendTrafficPolicy) | 按客户端的 Accept-Encoding 压缩响应（nginx 的 `gzip` 对标） |
+| T60 | Wasm extension (EnvoyExtensionPolicy) | 装一个 Wasm 插件进数据面（扩展 API 里唯一有沙箱的那种） |
 
 ---
 
@@ -287,6 +297,12 @@ T46 是 **extProc**：请求和响应被交给一个外部 gRPC 服务，它能�
 按被测的 EG 版本从官方仓库拉（`go.mod` / `go.sum` / `main.go`），编成
 二进制后打成镜像导入 k3s 的 containerd。在 job 里编译而不是在 pod 里
 `go run`，是为了不让 Go 工具链进集群，pod 也能秒起。
+
+T44/T45 是 **Lua**（T45 还演示了脚本回调另一个服务），T60 是 **Wasm**
+（扩展 API 里唯一有沙箱的那种：插件跑在自己的沙箱里，可以用任何能编译
+到 Wasm 的语言写）。四种里只剩 **dynamicModule**（运行时加载 `.so`，
+例如 Coraza WAF）还没碰 —— 它要往 Envoy 容器里塞 `.so` 并开白名单，比
+其它三种重得多。
 
 ### 流控：限流、熔断、故障注入
 
