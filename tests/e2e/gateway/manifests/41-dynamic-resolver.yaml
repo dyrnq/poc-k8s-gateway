@@ -1,0 +1,40 @@
+# DynamicResolver: the upstream is resolved from the request's Host
+# header.
+#
+# The counterpart of nginx's `resolver` + variable proxy_pass
+# (`proxy_pass http://$upstream`) — the standard nginx way to forward
+# to different upstreams depending on the request.
+#
+# Envoy Gateway's Backend CRD with `type: DynamicResolver` resolves the
+# upstream address and port from the Host header: an IP is used as-is, a
+# hostname is resolved via DNS. The two backends below are ordinary
+# Services; only the Host header decides which one answers.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-dynamic
+  namespace: eg-poc
+spec:
+  # No endpoints: the address comes from the request's Host header.
+  type: DynamicResolver
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-dynamic
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /dynamic
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-dynamic

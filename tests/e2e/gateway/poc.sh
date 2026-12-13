@@ -1167,6 +1167,43 @@ case_ext_auth() {
     echo "the auth service allowed one request and denied the other"
 }
 
+
+# DynamicResolver: the Host header decides which upstream answers.
+#
+# The two backends are ordinary Services; the Host header carries the
+# upstream's DNS name and port, and Envoy resolves it per request.
+case_dynamic_resolver() {
+    local url body primary_pod fallback_pod
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    primary_pod="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-failover-primary \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    fallback_pod="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-failover-fallback \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    if [ -z "$primary_pod" ] || [ -z "$fallback_pod" ]; then
+        echo "the dynamic resolver backends are not running"
+        return 1
+    fi
+
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 \
+        -H "Host: echo-failover-primary.eg-poc.svc.cluster.local:8080" \
+        "${url}/dynamic" 2>/dev/null)"
+    if ! grep -q "$primary_pod" <<<"$body"; then
+        echo "the Host header did not select the primary backend: $(printf '%s' "$body" | head -c 200)"
+        return 1
+    fi
+
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 \
+        -H "Host: echo-failover-fallback.eg-poc.svc.cluster.local:8080" \
+        "${url}/dynamic" 2>/dev/null)"
+    if ! grep -q "$fallback_pod" <<<"$body"; then
+        echo "the Host header did not select the fallback backend: $(printf '%s' "$body" | head -c 200)"
+        return 1
+    fi
+    echo "the Host header picked the upstream each time"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1632,6 +1669,7 @@ validate() {
     run_case "T38 consistent hash by cookie"          case_consistent_hash_cookie
     run_case "T39 upstream error replaced"          case_response_override
     run_case "T40 external auth (extAuth)"           case_ext_auth
+    run_case "T41 upstream from Host header"         case_dynamic_resolver
 
     echo
     echo "=========================================="
