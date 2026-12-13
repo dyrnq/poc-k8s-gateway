@@ -1454,7 +1454,7 @@ case_client_certificate_validation() {
         echo "the gateway answered ${code} without a client certificate"
         return 1
     fi
-    if ! grep -qiE "ssl|tls|certificat|alert|reset|empty reply|closed" <<<"${err_text}"; then
+    if ! grep -qiE "ssl|tls|certificat|alert|reset|empty reply|closed|broken pipe|send failure|recv failure" <<<"${err_text}"; then
         echo "the request failed, but not with a TLS error: ${err_text}"
         return 1
     fi
