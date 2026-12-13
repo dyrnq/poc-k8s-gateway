@@ -61,6 +61,10 @@ spec:
             - name: certs
               mountPath: /certs
               readOnly: true
+            # The example also opens a Unix socket under /var/run and
+            # exits if the directory is not there.
+            - name: socket
+              mountPath: /var/run/ext-proc
       volumes:
         - name: certs
           secret:
@@ -70,6 +74,8 @@ spec:
                 path: server.crt
               - key: tls.key
                 path: server.key
+        - name: socket
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
