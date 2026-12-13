@@ -1,12 +1,14 @@
 # Bandwidth limit — nginx's `limit_rate` counterpart.
 #
-# The response is throttled to a fixed number of bytes per second. The
-# same backend is reachable through a second route without the limit,
-# so the two can be compared: the limit is what makes the difference,
-# not the backend.
+# The traffic to the backend is throttled to a fixed number of bytes per
+# second. The same backend is reachable through a second route without
+# the limit, so the two can be compared: the limit is what makes the
+# difference, not the backend.
 #
-# The value is in bytes per unit — 128 bytes per second is enough to
-# turn a ~230 byte answer into a visible wait.
+# The value is in bytes per unit, and the smallest limit Envoy accepts
+# is 1 KiB/s. To make that visible the *request* has to be bigger
+# than that: the client sends a 4 KiB header, which at 1 KiB/s takes
+# about four seconds to reach the backend.
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -57,7 +59,9 @@ spec:
       kind: HTTPRoute
       name: eg-poc-bandwidth
   bandwidthLimit:
-    response:
+    request:
       limit:
-        value: "128"
+        # 1024 bytes per second = 1 KiB/s (the smallest limit Envoy
+        # takes). The value has to be a number, not a string.
+        value: 1024
         unit: Second

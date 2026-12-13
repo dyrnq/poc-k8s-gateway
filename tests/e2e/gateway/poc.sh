@@ -1884,10 +1884,13 @@ case_bandwidth_limit() {
     local url slow fast
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
+    # A 4 KiB header: the limit is 1 KiB/s, so the request needs about
+    # four seconds to reach the backend.
+    local req='curl -sS --max-time 60 -o /dev/null -w "%{time_total}" -H "x-bulk: $(head -c 4096 /dev/zero | tr "\\0" x)"'
     fast="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-        curl -sS --max-time 30 -o /dev/null -w '%{time_total}' "${url}/bandwidth-free" 2>/dev/null)"
+        sh -c "${req} ${url}/bandwidth-free" 2>/dev/null)"
     slow="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-        curl -sS --max-time 60 -o /dev/null -w '%{time_total}' "${url}/bandwidth" 2>/dev/null)"
+        sh -c "${req} ${url}/bandwidth" 2>/dev/null)"
     echo "without the limit: ${fast}s, with the limit: ${slow}s"
 
     if ! awk "BEGIN{exit !(${slow} > ${fast} * 5 + 0.5)}"; then
