@@ -1876,6 +1876,25 @@ case_path_normalization() {
     echo "the escaped slash was rejected and the adjacent slashes were merged"
 }
 
+# A Wasm extension in the data plane.
+#
+# The plugin runs in its own sandbox and marks the response. That the
+# header is there at all means the module was fetched, verified against
+# its sha256 and executed.
+case_wasm_extension() {
+    local url headers
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    headers="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 20 -D - -o /dev/null "${url}/wasm" 2>/dev/null)"
+    echo "response headers: $(printf '%s' "${headers}" | grep -i '^x-wasm-custom' | tr -d '\r')"
+    if ! printf '%s' "${headers}" | grep -qi "^x-wasm-custom: FOO"; then
+        echo "the response carries no marker from the Wasm plugin"
+        return 1
+    fi
+    echo "the Wasm plugin ran and marked the response"
+}
+
 # Response compression — nginx's `gzip` counterpart.
 #
 # The gateway compresses the answer, but only for a client that says
@@ -2603,6 +2622,7 @@ validate() {
     run_case "T57 session persistence (HTTPRoute)" case_session_persistence
     run_case "T58 bandwidth limit (BackendTrafficPolicy)" case_bandwidth_limit
     run_case "T59 response compression (BackendTrafficPolicy)" case_response_compression
+    run_case "T60 Wasm extension (EnvoyExtensionPolicy)" case_wasm_extension
 
     echo
     echo "=========================================="

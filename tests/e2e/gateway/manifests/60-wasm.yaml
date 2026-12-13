@@ -1,0 +1,52 @@
+# A Wasm extension in the data plane.
+#
+# The last of the extension API's four surfaces (Lua, extProc, Wasm,
+# dynamicModule). Wasm is the sandboxed one: the plugin runs in its own
+# sandbox, written in any language that compiles to Wasm — here the
+# example from the Envoy examples repository, which adds a header to the
+# response.
+#
+# The URL is pinned to a commit: "main" would move, and the sha256 would
+# stop matching (Envoy refuses a module whose hash does not match).
+# The sha256 is the one from the Envoy Gateway documentation.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-wasm
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-wasm
+  wasm:
+    - name: wasm-filter
+      rootID: my_root_id
+      code:
+        type: HTTP
+        http:
+          url: https://raw.githubusercontent.com/envoyproxy/examples/09a0032266a321d8cf6cb371a0cea03ba40cfe6c/wasm-cc/lib/envoy_filter_http_wasm_example.wasm
+          sha256: 79c9f85128bb0177b6511afa85d587224efded376ac0ef76df56595f1e6315c0
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-wasm
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /wasm
+      # The EnvoyExtensionPolicy targets this route directly — unlike
+      # the route-level filters (credentialInjection, grpcJSONTranscoder),
+      # which live in an HTTPRouteFilter and are referenced from here.
+      backendRefs:
+        - name: echo-v1
+          port: 8080
