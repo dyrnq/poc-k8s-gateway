@@ -46,7 +46,13 @@ spec:
       kind: HTTPRoute
       name: eg-poc-breaker
   circuitBreaker:
-    # One connection to the backend ...
-    maxConnections: 1
-    # ... and one request in flight.
+    # One request in flight per proxy. Envoy Gateway maps this to
+    # Envoy's max_requests.
+    #
+    # The connection limit is deliberately left alone: with
+    # maxConnections set, the excess requests queue up for a free
+    # connection first and are only rejected once they would be
+    # dispatched — the client waits for the slow backend first. With
+    # the connection pool left at its default, the requests are shed
+    # right away.
     maxParallelRequests: 1
