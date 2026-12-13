@@ -1,0 +1,178 @@
+# Cross-namespace references — the ReferenceGrant.
+#
+# A route may only reach a backend in another namespace when the owner
+# of that namespace says so. The ReferenceGrant in eg-poc-shared
+# allows exactly one Service; a second Service in the same namespace
+# stays off limits, which is the point of the mechanism.
+#
+# nginx has nothing like this: it does not know about namespaces at
+# all. Here the boundary between tenants is declared, and enforced by
+# the control plane rather than by convention.
+#
+# The second namespace needs its own cleanup — see ci-cleanup.sh.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: eg-poc-shared
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shared-backend
+  namespace: eg-poc-shared
+  labels:
+    app: shared-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shared-backend
+  template:
+    metadata:
+      labels:
+        app: shared-backend
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=shared-backend"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shared-backend
+  namespace: eg-poc-shared
+spec:
+  selector:
+    app: shared-backend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shared-denied
+  namespace: eg-poc-shared
+  labels:
+    app: shared-denied
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shared-denied
+  template:
+    metadata:
+      labels:
+        app: shared-denied
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=shared-denied"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shared-denied
+  namespace: eg-poc-shared
+spec:
+  selector:
+    app: shared-denied
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# The grant: routes in eg-poc may reference the Service
+# "shared-backend" — and only that one.
+apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: eg-poc-shared-backend
+  namespace: eg-poc-shared
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: eg-poc
+  to:
+    - group: ""
+      kind: Service
+      name: shared-backend
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-shared-ref
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /shared
+      backendRefs:
+        - name: shared-backend
+          namespace: eg-poc-shared
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-shared-denied
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /shared-denied
+      backendRefs:
+        - name: shared-denied
+          namespace: eg-poc-shared
+          port: 8080

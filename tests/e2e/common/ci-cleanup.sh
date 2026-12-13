@@ -45,7 +45,10 @@ cleanup_envoy_gateway() {
 cleanup_envoy_gateway_poc() {
     local ns="${1:-eg-poc}"
     local eg_ns="${2:-envoy-gateway-system}"
+    local shared_ns="${3:-eg-poc-shared}"
     cleanup_poc_namespace "$ns"
+    # The cross-namespace case has backends in a namespace of its own.
+    cleanup_poc_namespace "$shared_ns"
     cleanup_envoy_gateway "$eg_ns"
     echo "=== cleanup done ==="
 }
@@ -53,5 +56,5 @@ cleanup_envoy_gateway_poc() {
 # Direct invocation dispatch (when not sourced).
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     set -euo pipefail
-    cleanup_envoy_gateway_poc "${1:-eg-poc}" "${2:-envoy-gateway-system}"
+    cleanup_envoy_gateway_poc "${1:-eg-poc}" "${2:-envoy-gateway-system}" "${3:-eg-poc-shared}"
 fi

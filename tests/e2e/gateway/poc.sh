@@ -32,6 +32,12 @@ POC_GATEWAY="${POC_GATEWAY:-eg-poc}"
 POC_GATEWAYCLASS="${POC_GATEWAYCLASS:-eg-poc}"
 POC_ROUTE="${POC_ROUTE:-eg-poc}"
 POC_ROUTE_HOST="${POC_ROUTE_HOST:-eg-poc-host}"
+# The second namespace: the cross-namespace reference case. Its
+# backends live there, the routes that point at them live in
+# POC_NAMESPACE.
+POC_SHARED_NAMESPACE="${POC_SHARED_NAMESPACE:-eg-poc-shared}"
+POC_ROUTE_SHARED="${POC_ROUTE_SHARED:-eg-poc-shared-ref}"
+POC_ROUTE_SHARED_DENIED="${POC_ROUTE_SHARED_DENIED:-eg-poc-shared-denied}"
 POC_ROUTE_TCP="${POC_ROUTE_TCP:-eg-poc-tcp}"
 POC_ROUTE_GRPC="${POC_ROUTE_GRPC:-eg-poc-grpc}"
 POC_ROUTE_TLS="${POC_ROUTE_TLS:-eg-poc-tls}"
@@ -417,6 +423,10 @@ wait_for_workloads() {
         deployment/lookup-service deployment/grpc-ext-proc --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
+    # The backends of the cross-namespace case live in their own
+    # namespace.
+    kubectl -n "$POC_SHARED_NAMESPACE" wait --for=condition=Available \
+        deployment/shared-backend deployment/shared-denied --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
         # Say *why* a workload never came up. A bare "timed out" sends
         # the reader hunting, and a container that crash-loops still
@@ -1727,6 +1737,58 @@ case_fault_injection() {
     echo "the injected delay and abort both took effect"
 }
 
+# Cross-namespace references — the ReferenceGrant.
+#
+# A route may only reach a backend in another namespace when that
+# namespace says so. The grant in eg-poc-shared names one Service; a
+# second Service in the same namespace stays off limits.
+#
+# Both halves are needed: "the granted one works" alone would also be
+# true if Envoy Gateway did not check at all, and "the other one is
+# rejected" alone would not show that the reference itself is valid.
+case_reference_grant() {
+    local url body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # Granted: the route is accepted and the request reaches the
+    # backend in the other namespace.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_SHARED}" 30 || return 1
+    gw_request "${url}/shared" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /shared, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "shared-backend" <<<"${body}"; then
+        echo "the request did not reach the shared backend: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+
+    # Not granted: the same kind of reference is rejected, and the
+    # route says so.
+    wait_for_route_refs_rejected "${POC_NAMESPACE}" "${POC_ROUTE_SHARED_DENIED}" 30 || return 1
+    echo "the cross-namespace reference worked with the grant and was rejected without one"
+}
+
+# Wait until a route reports ResolvedRefs=False — the reference was
+# refused.
+wait_for_route_refs_rejected() {
+    local ns="$1" name="$2" timeout="${3:-30}" i
+    for i in $(seq 1 "$timeout"); do
+        if kubectl -n "$ns" get httproute "$name" -o json 2>/dev/null |
+            jq -e '[.status.parents[]?.conditions[]? |
+                    select(.type == "ResolvedRefs" and .status == "False")] | length > 0' \
+            >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "HTTPRoute/${name} never reported ResolvedRefs=False"
+    kubectl -n "$ns" get httproute "$name" -o json 2>/dev/null |
+        jq -c '[.status.parents[]?.conditions[]? | {type, status, reason, message}]' 2>/dev/null
+    return 1
+}
+
 # A TCP payload must round-trip through Envoy unchanged.
 #
 # The backend answers with "<pod-name>\n" followed by the echoed
@@ -2190,6 +2252,7 @@ validate() {
     run_case "T47 rate limit (BackendTrafficPolicy)" case_rate_limit
     run_case "T48 circuit breaker (BackendTrafficPolicy)" case_circuit_breaker
     run_case "T49 fault injection (BackendTrafficPolicy)" case_fault_injection
+    run_case "T50 cross-namespace reference (ReferenceGrant)" case_reference_grant
 
     echo
     echo "=========================================="
