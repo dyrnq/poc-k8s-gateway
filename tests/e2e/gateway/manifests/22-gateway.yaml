@@ -28,6 +28,10 @@ spec:
   # (eg-poc-mtls-ca, generated at test time).
   tls:
     frontend:
+      # The default is required by the API but stays empty: without a
+      # validation of its own, a listener without a per-port entry
+      # accepts every client (that is what the other listeners do).
+      default: {}
       perPort:
         - port: 8445
           tls:
