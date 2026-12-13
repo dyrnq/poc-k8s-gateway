@@ -1189,6 +1189,17 @@ case_tls_passthrough() {
             curl -v -sS -k --max-time 10 \
             --resolve "${POC_TLS_HOSTNAME}:${POC_TLS_PORT}:${ip}" \
             "https://${POC_TLS_HOSTNAME}:${POC_TLS_PORT}/tls-check" 2>&1 | head -15
+        # Is the backend actually serving TLS? Ask it directly,
+        # bypassing Envoy: that separates "the backend is not a TLS
+        # server" from "the passthrough path is broken".
+        local backend_ip
+        backend_ip="$(kubectl -n "$POC_NAMESPACE" get svc echo-tls \
+            -o jsonpath='{.spec.clusterIP}' 2>/dev/null)"
+        if [ -n "$backend_ip" ]; then
+            echo "--- direct to the backend, bypassing Envoy ---"
+            kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+                curl -sS -k --max-time 10 "https://${backend_ip}:8443/direct" 2>&1 | head -4
+        fi
         echo "--- envoy counters ---"
         envoy_admin_get "/stats?filter=tlsroute" 2>/dev/null |
             grep -E "upstream_cx_total|upstream_cx_connect_fail|upstream_cx_destroy"

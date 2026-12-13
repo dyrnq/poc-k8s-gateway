@@ -46,6 +46,13 @@ gateway_dump_failure() {
     _dump "eg-controller.log" \
         kubectl -n "$eg_ns" logs deployment/envoy-gateway --tail=200
     _dump "poc-pods.txt" kubectl -n "$ns" get pods -o wide
+    # The backend logs say which ports the echo server actually
+    # listens on ("listening on port 8443 (https)") — that is what tells
+    # a TLS backend from a plain HTTP one.
+    for pod in $(kubectl -n "$ns" get pods -o name 2>/dev/null | cut -d/ -f2); do
+        echo "=== ${pod} log ===" >> "${out_dir}/poc-pod-logs.txt"
+        kubectl -n "$ns" logs "$pod" --tail=20 >> "${out_dir}/poc-pod-logs.txt" 2>&1 || true
+    done
     _dump "poc-services.txt" kubectl -n "$ns" get svc,endpoints -o wide
     # The gateway Service with its targetPorts — a wrong port mapping
     # here is invisible in `kubectl get svc` (which only shows nodePorts).
