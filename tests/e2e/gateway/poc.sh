@@ -1465,7 +1465,6 @@ validate() {
     run_case "T25 TLS passthrough (TLSRoute)"           case_tls_passthrough
     run_case "T26 proxy rollout without traffic loss"   case_rolling_update_no_loss
     run_case "T27 control plane restart self-heals"     case_control_plane_restart
-    run_case "T28 insecureSkipVerify (Backend CRD)"  case_insecure_skip_verify
     run_case "T28 basic auth enforced (SecurityPolicy)" case_basic_auth
     run_case "T29 CORS enforced (SecurityPolicy)"     case_cors
     run_case "T30 direct response (HTTPRouteFilter)" case_direct_response
@@ -1474,6 +1473,7 @@ validate() {
     run_case "T33 retry on 5xx (BackendTrafficPolicy)"  case_retry
     run_case "T34 consistent hash (BackendTrafficPolicy)" case_consistent_hash
     run_case "T35 backend TLS validated (BackendTLSPolicy)" case_backend_tls_validation
+    run_case "T36 insecureSkipVerify (Backend CRD)"  case_insecure_skip_verify
 
     echo
     echo "=========================================="
