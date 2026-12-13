@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 44 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 45 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -71,7 +71,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 44 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 45 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -177,6 +177,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T42 | mTLS to the backend | 网关向上游出示客户端证书（`Backend.spec.tls.clientCertificateRef`）；后端要求证书，不带就握手失败 |
 | T43 | client certificate required | 网关要求客户端出示证书（Gateway API 的 frontend validation，nginx 的 `ssl_verify_client on`） |
 | T44 | Lua filter (EnvoyExtensionPolicy) | `EnvoyExtensionPolicy` 把一段 Lua 脚本装进数据面：脚本在请求和响应两个方向上都留下标记 |
+| T45 | Lua filter calls a backend | Lua 脚本回调一个 lookup 服务问"这请求能过吗"，并按答复放行或自己回 403 |
 
 ---
 
@@ -258,6 +259,17 @@ T44 用最轻的 Lua：脚本直接写在 `EnvoyExtensionPolicy` 里，不需要
 
 脚本在请求和响应两个方向上都留标记（`x-poc-lua`），断言才能证明它真的
 在过滤器链里跑过，而不只是资源被接受了。
+
+T45 再进一步：脚本**回调另一个服务**问"这个请求能过吗"，按答复放行或
+自己回 403 —— 形状上是 nginx 的 `auth_request`，但做决定的是跑在数据面
+里的代码。调用由 Envoy Gateway 路由：策略里用**别名**声明后端
+（`spec.backends`），EG 把它变成一个 cluster 并把 cluster 名放进 route
+metadata，脚本按别名去取。这样生成的 cluster 名不会漏进脚本，换后端也
+不用改脚本。这个开关同样默认关闭：
+
+```bash
+--set config.envoyGateway.extensionApis.enableExtensionBackends=true
+```
 
 ⚠️ Lua 跑在 Envoy 进程内、**没有强沙箱**。官方文档建议用 RBAC 加
 admission（OPA Gatekeeper / Kyverno）限制谁能创建带 Lua 的
