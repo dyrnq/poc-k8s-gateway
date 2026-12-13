@@ -1050,6 +1050,45 @@ case_failover() {
     return 1
 }
 
+
+# Consistent hashing by cookie.
+#
+# The same cookie must always reach the same replica. The reverse is
+# deliberately not asserted: with two replicas two different cookies
+# can hash to the same one, and asserting that would be flaky.
+case_consistent_hash_cookie() {
+    local url cookie body pod first="" i distinct
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    cookie="poc-session-value-1"
+
+    for i in $(seq 1 10); do
+        body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+            curl -sS --max-time 10 -H "Cookie: ${cookie}=${cookie}" "${url}/cookie-hash" 2>/dev/null)"
+        pod="$(printf '%s' "$body" | jq -r '.pod // empty' 2>/dev/null)"
+        if [ -z "$pod" ]; then
+            echo "no pod name in the response: $(printf '%s' "$body" | head -c 200)"
+            return 1
+        fi
+        if [ -z "$first" ]; then
+            first="$pod"
+        elif [ "$pod" != "$first" ]; then
+            echo "the same cookie reached two replicas (${first} vs ${pod})"
+            return 1
+        fi
+    done
+
+    # A different cookie should (usually) land elsewhere — reported, not
+    # asserted, because a hash collision is legitimate.
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 10 -H "Cookie: poc_session=another-value" "${url}/cookie-hash" 2>/dev/null)"
+    distinct="$(printf '%s' "$body" | jq -r '.pod // empty' 2>/dev/null)"
+    echo "cookie ${cookie} always reached ${first}; another cookie reached ${distinct}"
+
+    if [ "$distinct" = "$first" ]; then
+        echo "note: the other cookie hashed to the same replica (a legitimate collision)"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1512,6 +1551,7 @@ validate() {
     run_case "T35 backend TLS validated (BackendTLSPolicy)" case_backend_tls_validation
     run_case "T36 insecureSkipVerify (Backend CRD)"  case_insecure_skip_verify
     run_case "T37 failover on unhealthy backend"       case_failover
+    run_case "T38 consistent hash by cookie"          case_consistent_hash_cookie
 
     echo
     echo "=========================================="
