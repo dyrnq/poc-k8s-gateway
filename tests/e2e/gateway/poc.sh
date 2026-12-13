@@ -1588,11 +1588,15 @@ case_rate_limit() {
     local -a got
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
 
+    # One "-o /dev/null" per URL: curl's -o applies to the next URL
+    # only, so without it the bodies would land in the output next to
+    # the status codes.
     codes="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-        curl -sS --max-time 15 -o /dev/null -w '%{http_code} ' \
+        curl -sS --max-time 15 -w '%{http_code} ' \
         -H 'x-poc-tenant: poc' \
-        "${url}/ratelimit" "${url}/ratelimit" "${url}/ratelimit" \
-        "${url}/ratelimit" "${url}/ratelimit" 2>/dev/null)"
+        -o /dev/null "${url}/ratelimit" -o /dev/null "${url}/ratelimit" \
+        -o /dev/null "${url}/ratelimit" -o /dev/null "${url}/ratelimit" \
+        -o /dev/null "${url}/ratelimit" 2>/dev/null)"
     echo "burst with the tenant header: ${codes}"
     read -r -a got <<<"${codes}"
     if [ "${#got[@]}" -ne 5 ]; then
@@ -1611,8 +1615,9 @@ case_rate_limit() {
 
     # A request without the header does not match the rule at all.
     codes="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
-        curl -sS --max-time 15 -o /dev/null -w '%{http_code} ' \
-        "${url}/ratelimit" "${url}/ratelimit" "${url}/ratelimit" 2>/dev/null)"
+        curl -sS --max-time 15 -w '%{http_code} ' \
+        -o /dev/null "${url}/ratelimit" -o /dev/null "${url}/ratelimit" \
+        -o /dev/null "${url}/ratelimit" 2>/dev/null)"
     echo "burst without the tenant header: ${codes}"
     read -r -a got <<<"${codes}"
     if printf '%s\n' "${got[@]}" | grep -q '^429$'; then
