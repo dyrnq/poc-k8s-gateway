@@ -308,7 +308,8 @@ wait_for_workloads() {
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
         deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp \
         deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls \
-        deployment/echo-slow deployment/echo-flaky deployment/echo-hash --timeout=180s || rc=1
+        deployment/echo-slow deployment/echo-flaky deployment/echo-hash \
+        deployment/echo-failover-primary deployment/echo-failover-fallback --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -1013,6 +1014,42 @@ case_insecure_skip_verify() {
     echo "insecureSkipVerify accepted the self-signed backend (200), the wrong CA was rejected (${verify_code})"
 }
 
+
+# Failover: the active health check marks the primary backend as
+# unhealthy and the traffic moves to the fallback backend.
+#
+# Both backends report their pod name in the response, so the assertion
+# can tell which one actually served the request.
+case_failover() {
+    local url primary_pod fallback_pod body i
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    primary_pod="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-failover-primary \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    fallback_pod="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-failover-fallback \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    if [ -z "$primary_pod" ] || [ -z "$fallback_pod" ]; then
+        echo "the failover backends are not running"
+        return 1
+    fi
+
+    # The health check needs a moment to mark the primary unhealthy.
+    for i in $(seq 1 30); do
+        body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+            curl -sS --max-time 10 "${url}/failover" 2>/dev/null)"
+        if grep -q "$fallback_pod" <<<"$body"; then
+            echo "the request was served by the fallback backend ${fallback_pod}"
+            if grep -q "$primary_pod" <<<"$body"; then
+                echo "the response mentions the primary backend too"
+                return 1
+            fi
+            return 0
+        fi
+        sleep 2
+    done
+    echo "the traffic never moved to the fallback backend (last response: $(printf '%s' "$body" | head -c 200))"
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1474,6 +1511,7 @@ validate() {
     run_case "T34 consistent hash (BackendTrafficPolicy)" case_consistent_hash
     run_case "T35 backend TLS validated (BackendTLSPolicy)" case_backend_tls_validation
     run_case "T36 insecureSkipVerify (Backend CRD)"  case_insecure_skip_verify
+    run_case "T37 failover on unhealthy backend"       case_failover
 
     echo
     echo "=========================================="
