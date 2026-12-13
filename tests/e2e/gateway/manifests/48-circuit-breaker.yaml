@@ -1,13 +1,18 @@
 # Circuit breaking — the nginx `limit_conn` counterpart.
 #
 # The route points at the slow backend (5 seconds per request). The
-# policy allows a single connection to it, and forbids queueing, so
-# the requests that do not fit are rejected right away instead of
-# waiting for a free connection.
+# policy allows a single connection and a single in-flight request, so
+# everything above that is shed right away.
 #
-# That is the difference between breaking the circuit and queueing:
-# without `maxPendingRequests: 0` the excess requests would wait for
-# the slow ones and all of them would eventually succeed — just late.
+# `maxParallelRequests` is what does the shedding: Envoy Gateway maps it
+# to Envoy's `max_requests`, the number of requests a proxy handles at
+# the same time. The excess is rejected *before* it is queued — so the
+# client learns immediately instead of waiting for the slow ones.
+#
+# (Do not reach for `maxPendingRequests: 0` here: that one counts the
+# requests waiting for a connection, and the very first request waits
+# for the connection to be established — so it rejects that one too.)
+#
 # nginx has no equivalent: `limit_conn` counts connections, it does
 # not reject anything.
 ---
@@ -43,5 +48,5 @@ spec:
   circuitBreaker:
     # One connection to the backend ...
     maxConnections: 1
-    # ... and no queue in front of it.
-    maxPendingRequests: 0
+    # ... and one request in flight.
+    maxParallelRequests: 1
