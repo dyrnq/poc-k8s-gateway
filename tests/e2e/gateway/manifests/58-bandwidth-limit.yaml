@@ -6,9 +6,10 @@
 # difference, not the backend.
 #
 # The value is in bytes per unit, and the smallest limit Envoy accepts
-# is 1 KiB/s. To make that visible the *request* has to be bigger
-# than that: the client sends a 4 KiB header, which at 1 KiB/s takes
-# about four seconds to reach the backend.
+# is 1 KiB/s. To make that visible the *response* has to be bigger
+# than one token: the echo backend reflects the probe header, so the
+# client sends a 4 KiB one and gets a 4 KiB answer — which at 1 KiB/s
+# takes about four seconds.
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -59,7 +60,7 @@ spec:
       kind: HTTPRoute
       name: eg-poc-bandwidth
   bandwidthLimit:
-    request:
+    response:
       limit:
         # 1024 bytes per second = 1 KiB/s (the smallest limit Envoy
         # takes). The value has to be a number, not a string.
