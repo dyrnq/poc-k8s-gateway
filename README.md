@@ -2,9 +2,9 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 27 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 43 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
-conformance 套件。整条流水线约 1-2 分钟跑完。
+conformance 套件。整条流水线约 2-3 分钟跑完。
 
 CI 流水线每次运行都新建一个一次性的 k3s 集群，安装控制面，跑完整验证
 矩阵，失败时导出状态快照，最后清理干净。
@@ -71,7 +71,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 27 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 43 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -160,6 +160,22 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T25 | TLS passthrough (TLSRoute) | TLS 透传：Envoy 按 SNI 选路，密文原样转发给后端由其终止 TLS |
 | T26 | proxy rollout without traffic loss | 逐个替换 Envoy 代理 Pod，全程 150 个请求零失败，Pod UID 确实变了 |
 | T27 | control plane restart self-heals | 删掉 Envoy Gateway 控制面 Pod，Gateway 重新 Programmed，流量恢复 |
+| T28 | basic auth enforced (SecurityPolicy) | `SecurityPolicy` 的 basicAuth：没凭据 → 401，带凭据 → 200 |
+| T29 | CORS enforced (SecurityPolicy) | `SecurityPolicy` 的 CORS：带 Origin 的请求放行并回 CORS 头，预检请求由网关直接应答 |
+| T30 | direct response (HTTPRouteFilter) | `HTTPRoute` 的 directResponse 过滤器：不碰后端，由网关自己应答 |
+| T31 | response headers modified (filter) | 响应头改写过滤器：后端返回的头被网关改写/追加 |
+| T32 | request timeout (BackendTrafficPolicy) | 后端要 5s、策略限 1s → 约 1s 后网关自己超时 |
+| T33 | retry on 5xx (BackendTrafficPolicy) | 后端先返 5xx，策略重试 → 最终 200 |
+| T34 | consistent hash (BackendTrafficPolicy) | 一致性哈希：同一个会话标识总是落到同一个后端副本 |
+| T35 | backend TLS validated (BackendTLSPolicy) | `BackendTLSPolicy`：CA 对得上 → 200，对不上 → 握手被拒 |
+| T36 | insecureSkipVerify (Backend CRD) | Backend CRD 的 `insecureSkipVerify`（nginx 的 `proxy_ssl_verify off`）：自签证书也认；换成不对的 CA 则被拒 |
+| T37 | failover on unhealthy backend | Backend 的 fallback + 主动健康检查：主后端不健康时请求落到备用后端 |
+| T38 | consistent hash by cookie | 按 cookie 的一致性哈希：同一个 cookie 落到同一个副本 |
+| T39 | upstream error replaced | `BackendTrafficPolicy` 的 responseOverride：上游 503 被换成 418，正常响应不受影响 |
+| T40 | external auth (extAuth) | `SecurityPolicy` 的 extAuth（nginx 的 `auth_request`）：放行与否由外部认证服务决定 |
+| T41 | upstream from Host header | Backend CRD 的 DynamicResolver：上游地址从请求的 Host 头取 |
+| T42 | mTLS to the backend | 网关向上游出示客户端证书（`Backend.spec.tls.clientCertificateRef`）；后端要求证书，不带就握手失败 |
+| T43 | client certificate required | 网关要求客户端出示证书（Gateway API 的 frontend validation，nginx 的 `ssl_verify_client on`） |
 
 ---
 
@@ -167,7 +183,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 
 ### 路由拓扑
 
-Gateway 上挂了五个 listener，每条路由用 `sectionName` **显式**指定自己服务
+Gateway 上挂了六个 listener，每条路由用 `sectionName` **显式**指定自己服务
 哪个 listener：
 
 | listener | 协议/端口 | 路由 | 后端 |
@@ -177,6 +193,7 @@ Gateway 上挂了五个 listener，每条路由用 `sectionName` **显式**指�
 | `tcp` | TCP 8443 | TCPRoute eg-poc-tcp | echo-tcp（2 副本） |
 | `grpc` | HTTP 8081 | GRPCRoute eg-poc-grpc | echo-grpc-v1 / v2 |
 | `tls-passthrough` | TLS 8444（透传） | TLSRoute eg-poc-tls | echo-tls |
+| `mtls-client` | HTTPS 8445（TLS 终止 + 要客户端证书） | HTTPRoute eg-poc-client-cert | echo-v1 |
 
 **`sectionName` 不能省**：`parentRefs` 不带它的路由会挂到 Gateway 上所有
 允许该 kind 的 listener——HTTP listener 默认允许 GRPCRoute，于是 gRPC 的
@@ -311,6 +328,14 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    herestring（`grep -q "pat" <<<"$var"`）就没有管道，也就没有信号。
 4. **shell 里 0 才是成功**。`local ok=1` 之后 `return $ok` 会把"全部就绪"
    报成失败——而它只表现为"setup 提前退出"，不看日志很难定位。
+5. **上游 TLS 的 SNI 拿下游 Host 头**。Backend CRD 开了
+   `auto_sni_san_validation`，而 SNI 来自 HTTP 层的 `auto_sni`——也就是
+   **客户端访问网关用的那个名字**。网关于是拿"网关自己的域名"去校验后端
+   证书的 SAN，握手必然失败（`ssl.fail_verify_san`）。要校验后端自己的
+   名字，得显式开 `autoSNIFromEndpointHostname`。
+6. **Envoy 的访问日志是带缓冲的**。它写的是 `/dev/stdout` 上的 file sink，
+   最后几条请求还留在缓冲区里。dump 的时候只看到"最后一条日志"之前的内容，
+   很容易误判成"请求根本没到 Envoy"。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。
