@@ -1,0 +1,89 @@
+# Envoy Gateway's Backend CRD with TLS options that the standard
+# Gateway API does not offer — in particular `insecureSkipVerify`,
+# which is nginx's `proxy_ssl_verify off`: talk TLS to the backend, but
+# do not verify its certificate.
+#
+# The standard BackendTLSPolicy has no such switch: its `validation`
+# only has caCertificateRefs / wellKnownCACertificates / hostname /
+# subjectAltNames, and a CEL rule forces a CA to be given — turning on
+# upstream TLS always turns on verification. The Backend CRD is where
+# Envoy Gateway relaxes that.
+#
+# Two Backends over the same TLS backend (the self-signed echo-tls):
+#
+#   eg-poc-skip-verify   insecureSkipVerify: true    → the request works
+#   eg-poc-wrong-ca      an unrelated CA               → the handshake is
+#                                                          rejected
+#
+# Both together show the switch really does something: without the
+# second one, "the request worked" would also be true if Envoy were
+# not speaking TLS to the backend at all.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-skip-verify
+  namespace: eg-poc
+spec:
+  endpoints:
+    - fqdn:
+        hostname: echo-tls.eg-poc.svc.cluster.local
+        port: 8443
+  tls:
+    insecureSkipVerify: true
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-wrong-ca
+  namespace: eg-poc
+spec:
+  endpoints:
+    - fqdn:
+        hostname: echo-tls.eg-poc.svc.cluster.local
+        port: 8443
+  tls:
+    caCertificateRefs:
+      - group: ""
+        kind: Secret
+        name: eg-poc-bogus-ca
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-skip-verify
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /tls-skip
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-skip-verify
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-wrong-ca
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /tls-verify
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-wrong-ca

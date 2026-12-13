@@ -982,6 +982,37 @@ case_backend_tls_validation() {
     echo "the correct CA was accepted (200), the unrelated one was rejected (${bad_code})"
 }
 
+
+# Envoy Gateway's Backend CRD with `tls.insecureSkipVerify` — the
+# counterpart of nginx's `proxy_ssl_verify off`: TLS to the backend,
+# but no certificate validation.
+#
+# Two backends over the same TLS backend:
+#   /tls-skip    insecureSkipVerify → the request succeeds
+#   /tls-verify  an unrelated CA     → the handshake is rejected
+#
+# Both are needed: "the request worked" would also be true if Envoy
+# were not speaking TLS to the backend at all.
+case_insecure_skip_verify() {
+    local url skip_code verify_code
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    skip_code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' "${url}/tls-skip" 2>/dev/null)"
+    if [ "$skip_code" != "200" ]; then
+        echo "expected 200 with insecureSkipVerify, got ${skip_code}"
+        return 1
+    fi
+
+    verify_code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' "${url}/tls-verify" 2>/dev/null)"
+    if [ "$verify_code" = "200" ]; then
+        echo "the request succeeded with an unrelated CA — the certificate was not verified"
+        return 1
+    fi
+    echo "insecureSkipVerify accepted the self-signed backend (200), the wrong CA was rejected (${verify_code})"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1434,6 +1465,7 @@ validate() {
     run_case "T25 TLS passthrough (TLSRoute)"           case_tls_passthrough
     run_case "T26 proxy rollout without traffic loss"   case_rolling_update_no_loss
     run_case "T27 control plane restart self-heals"     case_control_plane_restart
+    run_case "T28 insecureSkipVerify (Backend CRD)"  case_insecure_skip_verify
     run_case "T28 basic auth enforced (SecurityPolicy)" case_basic_auth
     run_case "T29 CORS enforced (SecurityPolicy)"     case_cors
     run_case "T30 direct response (HTTPRouteFilter)" case_direct_response

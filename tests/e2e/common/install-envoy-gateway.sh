@@ -57,7 +57,8 @@ install_envoy_gateway() {
                 --namespace "$namespace" \
                 --create-namespace \
                 --wait --timeout 10m \
-                --set deployment.replicas=1; then
+                --set deployment.replicas=1 \
+                --set config.envoyGateway.extensionApis.enableBackend=true; then
                 break
             fi
             if [ "$i" -eq "$retries" ]; then
