@@ -1,0 +1,52 @@
+# responseOverride: the gateway replaces an upstream error response
+# with its own.
+#
+# The counterpart of nginx's `proxy_intercept_errors` + `error_page`:
+# without it, the backend's raw 503 reaches the client and the frontend
+# has to guess what it means.
+#
+# The backend is the echo-basic image, whose /status/<code> path returns
+# an arbitrary status code — so /status/503 gives a real upstream 503 to
+# intercept, and any other path stays untouched.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-override
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /override
+      backendRefs:
+        - name: echo-failover-primary
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-response-override
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-override
+  responseOverride:
+    - match:
+        statusCodes:
+          - 503
+      # Only upstream responses — "Local" would be the ones Envoy
+      # generates itself (auth failures and the like).
+      source: Backend
+      response:
+        statusCode: 418
+        contentType: text/plain
+        body:
+          inline: "the backend is unavailable, try again later\n"

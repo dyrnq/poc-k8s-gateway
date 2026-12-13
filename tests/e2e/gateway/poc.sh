@@ -1092,6 +1092,43 @@ case_consistent_hash_cookie() {
     fi
 }
 
+
+# responseOverride: the gateway replaces an upstream error response with
+# its own.
+#
+# Two checks, and both matter:
+#   /override/status/503  → the upstream's 503 is replaced
+#   /override/           → a normal 200 is left alone
+#
+# Without the second one, a gateway that replaced *every* response would
+# pass the first check too.
+case_response_override() {
+    local url code body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/override/status/503" 2>/dev/null)"
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 10 "${url}/override/status/503" 2>/dev/null)"
+
+    if [ "$code" != "418" ]; then
+        echo "expected the overridden status 418, got ${code}"
+        return 1
+    fi
+    if ! grep -q "the backend is unavailable" <<<"$body"; then
+        echo "the overridden body is missing: $(printf '%s' "$body" | head -c 200)"
+        return 1
+    fi
+
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/override/" 2>/dev/null)"
+    if [ "$code" != "200" ]; then
+        echo "a normal response was overridden too (got ${code})"
+        return 1
+    fi
+    echo "the upstream 503 was replaced with 418, normal responses are untouched"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1555,6 +1592,7 @@ validate() {
     run_case "T36 insecureSkipVerify (Backend CRD)"  case_insecure_skip_verify
     run_case "T37 failover on unhealthy backend"       case_failover
     run_case "T38 consistent hash by cookie"          case_consistent_hash_cookie
+    run_case "T39 upstream error replaced"          case_response_override
 
     echo
     echo "=========================================="
