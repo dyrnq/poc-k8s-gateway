@@ -1,0 +1,124 @@
+# External authorization (extAuth), the counterpart of nginx's
+# `auth_request`: an external service decides whether the request may
+# pass.
+#
+# The auth service is nginx: it answers 200 unless the request carries
+# `x-poc-credential: deny`, in which case it answers 403. nginx is used
+# rather than the echo image because the echo image decides by path, and
+# the path is already taken by the responseOverride case.
+#
+# The request headers are forwarded to the auth service by default, so
+# the credential header reaches it.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auth-service-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+
+        location / {
+            if ($http_x_poc_credential = "deny") {
+                return 403;
+            }
+            default_type text/plain;
+            return 200 "allowed by the auth service\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: eg-poc
+  labels:
+    app: auth-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auth-service
+  template:
+    metadata:
+      labels:
+        app: auth-service
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: auth-service-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: eg-poc
+spec:
+  selector:
+    app: auth-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-ext-auth
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /extauth
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-ext-auth
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-ext-auth
+  extAuth:
+    http:
+      backendRef:
+        name: auth-service
+        port: 8080

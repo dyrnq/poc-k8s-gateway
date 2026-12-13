@@ -309,7 +309,8 @@ wait_for_workloads() {
         deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp \
         deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls \
         deployment/echo-slow deployment/echo-flaky deployment/echo-hash \
-        deployment/echo-failover-primary deployment/echo-failover-fallback --timeout=180s || rc=1
+        deployment/echo-failover-primary deployment/echo-failover-fallback \
+        deployment/auth-service --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -1129,6 +1130,43 @@ case_response_override() {
     echo "the upstream 503 was replaced with 418, normal responses are untouched"
 }
 
+
+# External authorization: an external service decides whether the
+# request may pass.
+#
+# The auth service answers 200 unless the request carries
+# "x-poc-credential: deny", in which case it answers 403.
+case_ext_auth() {
+    local url code body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # No credential header → the auth service allows it.
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "${url}/extauth" 2>/dev/null)"
+    if [ "$code" != "200" ]; then
+        echo "expected 200 when the auth service allows the request, got ${code}"
+        return 1
+    fi
+
+    # The credential header tells the auth service to deny.
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code}' \
+        -H "x-poc-credential: deny" "${url}/extauth" 2>/dev/null)"
+    if [ "$code" != "403" ]; then
+        echo "expected 403 when the auth service denies the request, got ${code}"
+        return 1
+    fi
+
+    # And the allowed request really reached the business backend.
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 "${url}/extauth" 2>/dev/null)"
+    if ! grep -q "backend-v1" <<<"$body"; then
+        echo "the allowed request did not reach the backend: $(printf '%s' "$body" | head -c 200)"
+        return 1
+    fi
+    echo "the auth service allowed one request and denied the other"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -1593,6 +1631,7 @@ validate() {
     run_case "T37 failover on unhealthy backend"       case_failover
     run_case "T38 consistent hash by cookie"          case_consistent_hash_cookie
     run_case "T39 upstream error replaced"          case_response_override
+    run_case "T40 external auth (extAuth)"           case_ext_auth
 
     echo
     echo "=========================================="
