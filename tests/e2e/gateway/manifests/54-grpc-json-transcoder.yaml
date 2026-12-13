@@ -87,5 +87,7 @@ spec:
             kind: HTTPRouteFilter
             name: eg-poc-grpc-json
       backendRefs:
+        # The gRPC backend speaks HTTP/2 (appProtocol: h2c) — the
+        # transcoder talks gRPC over it.
         - name: echo-grpc-v1
-          port: 3000
+          port: 8080
