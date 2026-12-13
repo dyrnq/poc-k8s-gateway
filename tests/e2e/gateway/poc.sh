@@ -409,7 +409,8 @@ wait_for_workloads() {
         deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls \
         deployment/echo-slow deployment/echo-flaky deployment/echo-hash \
         deployment/echo-failover-primary deployment/echo-failover-fallback \
-        deployment/auth-service deployment/echo-mtls --timeout=180s || rc=1
+        deployment/auth-service deployment/echo-mtls \
+        deployment/lookup-service --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     if [ "$rc" -ne 0 ]; then
@@ -1490,6 +1491,50 @@ case_lua_extension() {
     echo "the Lua filter ran on both the request and the response"
 }
 
+# A Lua filter that calls out to another service.
+#
+# The script asks a lookup service whether the request may pass — the
+# shape of nginx's `auth_request`, except the decision is made by code
+# running inside the proxy. Envoy Gateway routes the callout itself:
+# the policy declares the backend under an alias, the script finds the
+# generated cluster through the route metadata.
+#
+# Two assertions that only mean something together: allowed → the
+# request reaches the backend (and the backend sees what the lookup
+# service answered); denied → the proxy answers 403 itself and the
+# backend is never reached.
+case_lua_extension_backend() {
+    local url body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/lookup" -H "x-poc-decision: allow" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 when the lookup service allows the request, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "backend=echo-hdr" <<<"${body}"; then
+        echo "the request did not reach the backend: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+    if ! grep -q "lookup=allowed" <<<"${body}"; then
+        echo "the backend did not see the answer of the lookup service: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+
+    gw_request "${url}/lookup" -H "x-poc-decision: deny" || true
+    if [ "$REQ_CODE" != "403" ]; then
+        echo "expected 403 when the lookup service denies the request, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if grep -q "backend=echo-hdr" <<<"${body}"; then
+        echo "the request reached the backend although it was denied: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+    echo "the Lua filter consulted the lookup service and enforced its answer"
+}
+
 # A TCP payload must round-trip through Envoy unchanged.
 #
 # The backend answers with "<pod-name>\n" followed by the echoed
@@ -1948,6 +1993,7 @@ validate() {
     run_case "T42 mTLS to the backend"                case_mtls_backend
     run_case "T43 client certificate required"        case_client_certificate_validation
     run_case "T44 Lua filter (EnvoyExtensionPolicy)" case_lua_extension
+    run_case "T45 Lua filter calls a backend"       case_lua_extension_backend
 
     echo
     echo "=========================================="

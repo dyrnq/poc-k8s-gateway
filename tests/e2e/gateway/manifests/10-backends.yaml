@@ -136,7 +136,9 @@ data:
             # lua= echoes the header the Lua filter adds on the request
             # path (see 44-lua-extension.yaml), so a test can tell that
             # the filter really ran before the request was forwarded.
-            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe lua=$http_x_poc_lua\n";
+            # lookup= does the same for the answer the Lua filter got
+            # from the lookup service (see 45-lua-backend.yaml).
+            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe lua=$http_x_poc_lua lookup=$http_x_poc_lookup\n";
         }
     }
 ---

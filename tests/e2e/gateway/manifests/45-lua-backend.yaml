@@ -1,0 +1,160 @@
+# A Lua filter that calls out to another service.
+#
+# This is where the extension API gets interesting: the script asks a
+# lookup service whether the request may pass, the same shape as
+# nginx's `auth_request` — but the decision is made by code running
+# inside the proxy, and the script can forward the answer along.
+#
+# Envoy Gateway routes the callout itself: the policy declares the
+# backend under an alias, Envoy Gateway turns it into a cluster and
+# puts the cluster's name into the route metadata, and the script
+# looks the alias up there. The alias keeps the generated cluster name
+# out of the script, so the backend can be swapped without touching it.
+#
+# `enableExtensionBackends` is off by default — without it such a
+# policy is rejected with Accepted=False and the route answers 500.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lookup-service-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+
+        # The decision travels in a header, like the extAuth case: the
+        # script forwards the request's x-poc-decision header, and this
+        # service answers 403 when it says "deny".
+        location / {
+            if ($http_x_poc_decision = "deny") {
+                return 403;
+            }
+            default_type text/plain;
+            return 200 "allowed by the lookup service\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lookup-service
+  namespace: eg-poc
+  labels:
+    app: lookup-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lookup-service
+  template:
+    metadata:
+      labels:
+        app: lookup-service
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: lookup-service-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lookup-service
+  namespace: eg-poc
+spec:
+  selector:
+    app: lookup-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-lua-backend
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lookup
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-lua-backend
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-lua-backend
+  # The alias the script uses to find the cluster. It does not have to
+  # be the name of the Service.
+  backends:
+    - name: lookup
+      backendRef:
+        name: lookup-service
+        port: 8080
+  lua:
+    - type: Inline
+      inline: |
+        function envoy_on_request(handle)
+          -- Envoy Gateway put the generated cluster name into the route
+          -- metadata under the alias declared in spec.backends.
+          local cluster = handle:route():metadata():get("lookup")
+          if cluster == nil then
+            handle:respond({[":status"] = "500"}, "no lookup binding")
+            return
+          end
+
+          local response_headers = handle:httpCall(cluster, {
+            [":method"] = "GET",
+            [":path"] = "/lookup",
+            [":authority"] = "lookup-service",
+            ["x-poc-decision"] = handle:headers():get("x-poc-decision") or ""
+          }, nil, 2000)
+
+          if response_headers[":status"] ~= "200" then
+            handle:respond({[":status"] = "403"}, "denied by the lookup service")
+            return
+          end
+
+          -- Let the backend see what the lookup service answered.
+          handle:headers():add("x-poc-lookup", "allowed")
+        end

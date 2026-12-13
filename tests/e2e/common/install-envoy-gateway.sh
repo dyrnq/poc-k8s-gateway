@@ -59,7 +59,8 @@ install_envoy_gateway() {
                 --wait --timeout 10m \
                 --set deployment.replicas=1 \
                 --set config.envoyGateway.extensionApis.enableBackend=true \
-                --set config.envoyGateway.extensionApis.enableLua=true; then
+                --set config.envoyGateway.extensionApis.enableLua=true \
+                --set config.envoyGateway.extensionApis.enableExtensionBackends=true; then
                 break
             fi
             if [ "$i" -eq "$retries" ]; then
