@@ -204,8 +204,10 @@ envoy_admin_all_pods() {
         kubectl -n "$ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
         pf=$!
         for j in $(seq 1 20); do
-            if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
-                exec 3<&- 2>/dev/null || true
+            # The probe runs in a subshell: bash reports a refused
+            # connection itself, and that message would show up in the
+            # log every time — the port-forward is simply not up yet.
+            if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
                 break
             fi
             sleep 1
@@ -243,8 +245,10 @@ envoy_admin_get() {
     # with a fixed sleep, and use a distinct local port per call so
     # two forwards in a row cannot collide on the same socket.
     for i in $(seq 1 30); do
-        if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
-            exec 3<&- 2>/dev/null || true
+        # The probe runs in a subshell: bash reports a refused
+        # connection itself, and that message would show up in the log
+        # every time — the port-forward is simply not up yet.
+        if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
             break
         fi
         sleep 1
@@ -2708,8 +2712,10 @@ presented_cert_fingerprint() {
     # Wait for the forward to accept connections instead of guessing
     # with a fixed sleep.
     for i in $(seq 1 30); do
-        if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
-            exec 3<&- 2>/dev/null || true
+        # The probe runs in a subshell: bash reports a refused
+        # connection itself, and that message would show up in the log
+        # every time — the port-forward is simply not up yet.
+        if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
             break
         fi
         sleep 1
