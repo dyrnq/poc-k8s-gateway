@@ -1,0 +1,166 @@
+# The order of the filters in the chain — EnvoyProxy.filterOrder.
+#
+# The default order puts the fault filter (envoy.filters.http.fault)
+# *before* the CORS filter (envoy.filters.http.cors): a request that
+# carries both policies is aborted by the fault filter before the CORS
+# filter gets to answer the preflight request — the browser sees a 503
+# where it expected a CORS answer.
+#
+# The Gateway of this case moves the CORS filter in front of the fault
+# filter. Both routes carry the same two policies, so the only
+# difference between them is the order of the chain:
+#
+#   /filter-order          the reordered Gateway — the preflight is
+#                          answered (200), a real request still hits
+#                          the injected fault (503)
+#   /filter-order-default  the main Gateway, default order — the
+#                          preflight is aborted by the fault (503)
+#
+# nginx has no equivalent: the order of its modules (ngx_http_*_module)
+# is fixed when nginx is compiled.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-filterorder-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+  # The CORS filter moves in front of the fault filter. Only the
+  # filters that move are listed; the router filter is always the last
+  # one in the chain and cannot be reordered.
+  filterOrder:
+    - name: envoy.filters.http.cors
+      before: envoy.filters.http.fault
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-filterorder
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-filterorder-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8088
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-filter-order
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-filterorder
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /filter-order
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-filter-order
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-filter-order
+  cors:
+    allowOrigins:
+      - https://poc.example.com
+    allowMethods:
+      - GET
+    allowHeaders:
+      - x-poc-header
+    maxAge: 600s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-filter-order
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-filter-order
+  faultInjection:
+    abort:
+      httpStatus: 503
+      percentage: 100
+---
+# The same two policies on the main Gateway, where the filter order is
+# the default one.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-filter-order-default
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /filter-order-default
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-filter-order-default
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-filter-order-default
+  cors:
+    allowOrigins:
+      - https://poc.example.com
+    allowMethods:
+      - GET
+    allowHeaders:
+      - x-poc-header
+    maxAge: 600s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-filter-order-default
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-filter-order-default
+  faultInjection:
+    abort:
+      httpStatus: 503
+      percentage: 100

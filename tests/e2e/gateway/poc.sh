@@ -94,6 +94,16 @@ POC_BREAKER_PORT="${POC_BREAKER_PORT:-8086}"
 # replicas, so it needs a proxy fleet with more than one replica.
 POC_GLOBAL_GATEWAY="${POC_GLOBAL_GATEWAY:-eg-poc-global}"
 POC_GLOBAL_PORT="${POC_GLOBAL_PORT:-8087}"
+# The filter order case: the order of the filters is a property of the
+# proxy, so it needs a Gateway of its own.
+POC_FILTERORDER_GATEWAY="${POC_FILTERORDER_GATEWAY:-eg-poc-filterorder}"
+POC_FILTERORDER_PORT="${POC_FILTERORDER_PORT:-8088}"
+# The Lua validation case: the validation level is a property of the
+# proxy as well, and the case compares two of them — so two Gateways.
+POC_LUA_STRICT_GATEWAY="${POC_LUA_STRICT_GATEWAY:-eg-poc-lua-strict}"
+POC_LUA_STRICT_PORT="${POC_LUA_STRICT_PORT:-8089}"
+POC_LUA_INSECURE_GATEWAY="${POC_LUA_INSECURE_GATEWAY:-eg-poc-lua-insecure}"
+POC_LUA_INSECURE_PORT="${POC_LUA_INSECURE_PORT:-8090}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -919,6 +929,22 @@ setup() {
     # The rate limit service of Envoy Gateway started with the control
     # plane, before the Redis of this POC existed — it is ready now.
     wait_for_ratelimit_service 300 || return 1
+
+    # The filter order case has a Gateway of its own: the order of the
+    # filters is a property of the proxy, not of a route.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_FILTERORDER_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_FILTERORDER_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-filter-order" 180 || return 1
+
+    # The Lua validation case has two Gateways of its own: the
+    # validation level is a property of the proxy, and the case
+    # compares two of them.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_LUA_STRICT_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_LUA_STRICT_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-lua-strict" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_LUA_INSECURE_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_LUA_INSECURE_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-lua-insecure" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -3103,6 +3129,134 @@ case_request_buffer() {
     echo "the buffering route refused the big body, the LimitOnly route let it through"
 }
 
+# The order of the filters in the chain (EnvoyProxy.spec.filterOrder).
+#
+# The default order puts the fault filter in front of the CORS filter,
+# so a request that carries both policies is aborted before the CORS
+# filter can answer the preflight request. The Gateway of this case
+# moves the CORS filter in front of the fault filter — the preflight is
+# answered, and a real request still hits the injected fault.
+#
+# The contrast is the same pair of policies on the main Gateway, where
+# the order is the default one: there the preflight is aborted.
+case_filter_order() {
+    local url_default url_reordered headers order
+
+    url_default="$(gateway_service_url_for "${POC_GATEWAY}")" || {
+        echo "gateway service not found"; return 1; }
+    url_reordered="$(gateway_service_url_for "${POC_FILTERORDER_GATEWAY}" "${POC_FILTERORDER_PORT}")" || {
+        echo "gateway service not found"; return 1; }
+
+    # The default order: the fault filter runs first and aborts the
+    # preflight request.
+    headers="$(gw_response_headers "${url_default}/filter-order-default" -X OPTIONS \
+        -H "Origin: https://poc.example.com" \
+        -H "Access-Control-Request-Method: GET")"
+    echo "default order, preflight: $(head -1 <<<"${headers}")"
+    if ! grep -qi '^HTTP/.* 503' <<<"${headers}"; then
+        echo "expected 503 — the fault filter does not run before the CORS filter"
+        echo "${headers}" | head -5
+        return 1
+    fi
+
+    # The reordered chain: the CORS filter answers the preflight.
+    headers="$(gw_response_headers "${url_reordered}/filter-order" -X OPTIONS \
+        -H "Origin: https://poc.example.com" \
+        -H "Access-Control-Request-Method: GET")"
+    echo "reordered chain, preflight: $(head -1 <<<"${headers}")"
+    if ! grep -qi '^HTTP/.* 200' <<<"${headers}"; then
+        echo "expected 200 — the CORS filter does not answer the preflight"
+        echo "${headers}" | head -5
+        return 1
+    fi
+    if ! grep -qi "^access-control-allow-origin: https://poc.example.com" <<<"${headers}"; then
+        echo "the preflight response carries no Access-Control-Allow-Origin"
+        echo "${headers}" | head -5
+        return 1
+    fi
+
+    # A real request still hits the injected fault: only the order
+    # changed, not the policies.
+    headers="$(gw_response_headers "${url_reordered}/filter-order")"
+    echo "reordered chain, plain request: $(head -1 <<<"${headers}")"
+    if ! grep -qi '^HTTP/.* 503' <<<"${headers}"; then
+        echo "expected 503 — the injected fault does not fire any more"
+        echo "${headers}" | head -5
+        return 1
+    fi
+
+    # The chain itself: the CORS filter is in front of the fault filter
+    # in the reordered proxy, and behind it in the main one.
+    order="$(envoy_admin_all_pods "/config_dump" \
+        'envoy\.filters\.http\.(cors|fault)' "${POC_FILTERORDER_GATEWAY}")"
+    echo "reordered chain: $(printf '%s\n' "${order}" | head -1 | tr -d ' ')"
+    if ! printf '%s\n' "${order}" | head -1 | grep -q "cors"; then
+        echo "the CORS filter is not in front of the fault filter"
+        printf '%s\n' "${order}" | head -3
+        return 1
+    fi
+    order="$(envoy_admin_all_pods "/config_dump" \
+        'envoy\.filters\.http\.(cors|fault)' "${POC_GATEWAY}")"
+    echo "default chain: $(printf '%s\n' "${order}" | head -1 | tr -d ' ')"
+    if ! printf '%s\n' "${order}" | head -1 | grep -q "fault"; then
+        echo "the fault filter is not in front of the CORS filter"
+        printf '%s\n' "${order}" | head -3
+        return 1
+    fi
+
+    echo "the CORS filter answers the preflight only when it runs before the fault filter"
+}
+
+# How strictly the Lua scripts are validated (EnvoyProxy.spec.lua).
+#
+# Strict is the default: the control plane *runs* the script in a
+# sandbox, and a script that reads an environment variable is refused
+# there — it never reaches the proxy, so the proxy has no Lua filter at
+# all. InsecureSyntax only looks at the syntax: the same script goes
+# straight to the proxy and runs there.
+case_lua_validation() {
+    local url_strict url_insecure headers dump
+
+    url_strict="$(gateway_service_url_for "${POC_LUA_STRICT_GATEWAY}" "${POC_LUA_STRICT_PORT}")" || {
+        echo "gateway service not found"; return 1; }
+    url_insecure="$(gateway_service_url_for "${POC_LUA_INSECURE_GATEWAY}" "${POC_LUA_INSECURE_PORT}")" || {
+        echo "gateway service not found"; return 1; }
+
+    # Strict: the script was refused by the control plane, so the
+    # proxy has no Lua filter at all.
+    dump="$(envoy_admin_all_pods "/config_dump" \
+        'envoy\.filters\.http\.lua' "${POC_LUA_STRICT_GATEWAY}")"
+    if [ -n "${dump}" ]; then
+        echo "the strict proxy runs a Lua filter — the script was not refused"
+        printf '%s\n' "${dump}" | head -3
+        return 1
+    fi
+    headers="$(gw_response_headers "${url_strict}/lua-strict")"
+    echo "strict gateway: $(head -1 <<<"${headers}")"
+    if grep -qi "^x-poc-lua-token:" <<<"${headers}"; then
+        echo "the script ran even though the strict validation should have refused it"
+        echo "${headers}" | head -5
+        return 1
+    fi
+
+    # InsecureSyntax: the script went straight to the proxy and ran.
+    dump="$(envoy_admin_all_pods "/config_dump" \
+        'envoy\.filters\.http\.lua' "${POC_LUA_INSECURE_GATEWAY}")"
+    if [ -z "${dump}" ]; then
+        echo "the insecure proxy has no Lua filter — the script did not reach it"
+        return 1
+    fi
+    headers="$(gw_response_headers "${url_insecure}/lua-insecure")"
+    echo "insecure gateway: $(head -1 <<<"${headers}")"
+    if ! grep -qi "^x-poc-lua-token:" <<<"${headers}"; then
+        echo "the script did not run in the proxy"
+        echo "${headers}" | head -5
+        return 1
+    fi
+
+    echo "the strict validation refused the script, the insecure one let it through"
+}
+
 # Fault injection — practising for failures without causing them.
 #
 # One route is delayed by two seconds, the other is aborted with 503
@@ -4407,6 +4561,8 @@ validate() {
     run_case "T77 retry timeout and trigger (BackendTrafficPolicy)" case_retry_per_try
     run_case "T78 global rate limit (BackendTrafficPolicy)" case_global_rate_limit
     run_case "T79 request buffer limit (BackendTrafficPolicy)" case_request_buffer
+    run_case "T80 filter order (EnvoyProxy)" case_filter_order
+    run_case "T81 Lua validation level (EnvoyProxy)" case_lua_validation
 
     echo
     echo "=========================================="

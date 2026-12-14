@@ -1,0 +1,173 @@
+# How strictly the Lua scripts are validated — EnvoyProxy.spec.lua.
+#
+# The default level (Strict) makes the *control plane* run the script in
+# a sandbox before it is allowed into the data plane: a script that
+# reads an environment variable is refused there, so it never reaches
+# the proxy. InsecureSyntax only looks at the syntax — the same script
+# goes straight to the proxy and runs there.
+#
+# Two Gateways, two EnvoyProxies, one script: the only difference
+# between them is the validation level. The script reads an environment
+# variable that is not set in the proxy container, so the header it adds
+# says "unset" — what matters is that the header is there at all.
+#
+# The sandbox can be told what a script may reach:
+# `strictValidation.allowedEnvVars` (os.getenv, os.setenv) and
+# `strictValidation.allowedPaths` (io.open and friends). It has no
+# effect in the other two modes — they do not run the sandbox at all.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-lua-strict-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+  lua:
+    # Strict is the default — it is written out here so that the
+    # difference to the other Gateway is visible.
+    validationType: Strict
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-lua-strict
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-lua-strict-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8089
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-lua-insecure-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+  lua:
+    # Only syntax errors are caught: the script is not run by the
+    # control plane, it goes to the proxy as it is.
+    validationType: InsecureSyntax
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-lua-insecure
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-lua-insecure-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8090
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-lua-strict
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-lua-strict
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lua-strict
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-lua-strict
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-lua-strict
+  lua:
+    - type: Inline
+      inline: |
+        function envoy_on_request(request_handle)
+          local token = os.getenv("POC_LUA_TOKEN")
+          request_handle:headers():add("x-poc-lua-token", token or "unset")
+        end
+
+        function envoy_on_response(response_handle)
+          local token = os.getenv("POC_LUA_TOKEN")
+          response_handle:headers():add("x-poc-lua-token", token or "unset")
+        end
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-lua-insecure
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-lua-insecure
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lua-insecure
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-lua-insecure
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-lua-insecure
+  lua:
+    - type: Inline
+      inline: |
+        function envoy_on_request(request_handle)
+          local token = os.getenv("POC_LUA_TOKEN")
+          request_handle:headers():add("x-poc-lua-token", token or "unset")
+        end
+
+        function envoy_on_response(response_handle)
+          local token = os.getenv("POC_LUA_TOKEN")
+          response_handle:headers():add("x-poc-lua-token", token or "unset")
+        end

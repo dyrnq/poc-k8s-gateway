@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 80 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 82 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 80 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 82 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -213,6 +213,8 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T77 | retry timeout and trigger (BackendTrafficPolicy) | 重试的两个边角：每次尝试自己的时限（超时回 504）和到底什么算"值得重试"（409 只有 `retriable-4xx` 认） |
 | T78 | global rate limit (BackendTrafficPolicy) | 全局限流：计数器放在 Redis 里，**所有副本共用一份预算**（本地限流是每个副本各算各的）；超预算的请求回 429，响应头带 `x-ratelimit-remaining: 0`（注意**没有** `x-envoy-ratelimited`） |
 | T79 | request buffer limit (BackendTrafficPolicy) | 请求缓冲上限：`BufferAndLimit` 先把整个 body 收下来再转发，超限回 413；`LimitOnly` 只抬高缓冲上限、自己不缓存 body，body 直接流给后端 |
+| T80 | filter order (EnvoyProxy) | 过滤器顺序（`EnvoyProxy.spec.filterOrder`）：默认顺序里**故障注入在 CORS 之前**，所以预检请求被注入的 503 掐掉；把 CORS 挪到故障注入前面，预检就有人答了（200），普通请求照样撞上注入的故障（503） |
+| T81 | Lua validation level (EnvoyProxy) | Lua 校验级别（`EnvoyProxy.spec.lua.validationType`）：`Strict`（默认）下控制面**把脚本在沙箱里跑一遍**，读环境变量的脚本在那里就被拒了，根本进不了数据面；`InsecureSyntax` 只查语法，同一个脚本直接下发到代理里跑 |
 | T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
 
 ---
@@ -472,7 +474,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化、下游 PROXY 协议、请求头处理 | T51、T52、T73、T74 | 51、73、74 | 是 |
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
-| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标 | T03、T04、T05、T16、T17、T18、T26、T76 | 20、21、76 | 是 |
+| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）和 **Lua 校验级别**（`lua.validationType`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81 | 20、21、76、80、81 | 是 |
 | `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径 | T30、T54、T55、T61、T62、T63、T65 | 30、54、55、61、62、63、65 | 是 |
 | `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证、API key、JWT、授权规则、CSRF 防护 | T28、T29、T40、T69、T70、T71、T72 | 28、29、40、69、70、71、72 | 是 |
 
@@ -700,6 +702,8 @@ ClusterIP Service）：SDS 服务器必须和要用它的 Envoy 在同一个 Pod
 | T77 | `retry.perRetry.timeout` / `retryOn.triggers` | 部分对标 `proxy_next_upstream`（但 nginx 的重试条件只有连接错误和超时，没有"409 也重试"） |
 | T78 | `rateLimit.type: Global` | 没有 —— nginx 的 `limit_req` 是每个 worker 各算各的，跨实例共享得自己接 njs/lua 共享字典 |
 | T79 | `requestBuffer.limit` / `mode` | 部分对标 `client_max_body_size`（但 nginx 是直接拒；EG 的 `LimitOnly` 只是把缓冲上限抬高，body 照样流过去） |
+| T80 | `filterOrder` | 没有 —— nginx 的模块顺序（`ngx_http_*_module`）编译时就定死了 |
+| T81 | `lua.validationType` | 没有 —— nginx 的 Lua 模块要靠 LuaJIT 挂在 nginx 里，没有"控制面先验一遍"这一层 |
 
 Envoy 的熔断器语义比名字细，两个坑值得写下来：
 
@@ -762,6 +766,64 @@ manifest 装的话得改 ConfigMap `envoy-gateway-config` 再重启控制面。�
   流给后端，所以"超限"的请求照样通（**200**）。
 
 两条路由指向同一个后端，唯一的区别就是模式，所以差别只能来自模式本身。
+
+### 过滤器顺序：谁先跑，谁说了算
+
+Envoy 的 HTTP 过滤器是一条**链**，一个过滤器看到的东西取决于它前面的人放
+了什么过去。默认顺序（v1.10 的 API 参考里写着）是：
+
+```
+custom_response → health_check → fault → cors → header_mutation → ext_authz → …
+```
+
+`fault`（故障注入）排在 `cors` **前面**，于是：一条既带 CORS 策略、又带故障
+注入的路由上，浏览器的**预检请求**（OPTIONS）先被故障注入掐掉，客户端拿到
+**503**，压根等不到 CORS 的应答。默认顺序是"有意见"的（Envoy Gateway 的
+文档自己就这么形容），所以 `EnvoyProxy.spec.filterOrder` 让人挪：
+
+```yaml
+spec:
+  filterOrder:
+    - name: envoy.filters.http.cors
+      before: envoy.filters.http.fault
+```
+
+挪完以后，同一条路由上：预检请求由 CORS 过滤器**直接应答**（200，带
+`Access-Control-Allow-Origin`），普通请求照样撞上注入的故障（503）—— 变的
+只是顺序，策略一条没少。
+
+过滤器顺序是**代理**的属性，不是路由的属性，所以这条用例另起了一个 Gateway
+（`eg-poc-filterorder`，自带 EnvoyProxy）：路由 `/filter-order` 挂在它上面；
+作为对照，**同样的两条策略**（CORS + 故障注入）挂在主 Gateway 的
+`/filter-order-default` 上 —— 那里是默认顺序，预检请求被注入的 503 掐掉。
+
+（`envoy.filters.http.router` 永远是链上最后一个，不能挪。用例还从 config
+dump 里把两条链的过滤器顺序读出来对了一遍。）
+
+### Lua 校验级别：控制面先把脚本跑一遍
+
+`EnvoyProxy.spec.lua.validationType` 有三档：
+
+- **`Strict`**（默认）：控制面**在沙箱里真的把脚本跑一遍**，跑不通就**拒**
+  掉这个策略 —— 脚本压根进不了数据面。
+- **`InsecureSyntax`**：只查语法，脚本原样下发到代理里。
+- **`Disabled`**：连语法都不查。
+
+为什么默认这么严：`EnvoyExtensionPolicy` 是跨 namespace 被监听的，任何人都能
+在自己的 namespace 里建一个带 Lua 的策略 —— 如果控制面不验，**这段代码就是在
+控制面进程里跑的**。沙箱管的是脚本能碰什么：`strictValidation.allowedEnvVars`
+（`os.getenv` / `os.setenv`）和 `strictValidation.allowedPaths`（`io.open`
+那一类文件操作）—— 不在名单里的访问一律拒绝，另外 `/etc`、`/proc`、`/sys`、
+`/certs`、`/var/run/secrets`、`/run/secrets` 这些路径**永远**拒绝，加进名单
+也不行。
+
+用例的办法：同一个脚本（读一个环境变量）挂在两个 Gateway 上，两个 Gateway
+各带一个 EnvoyProxy，**只有校验级别不同**：
+
+| Gateway | 校验级别 | 结果 |
+|---|---|---|
+| `eg-poc-lua-strict` | `Strict` | 脚本在控制面被拒 → 代理的过滤器链里**没有** Lua 过滤器，请求照常 200，响应里没有脚本加的头 |
+| `eg-poc-lua-insecure` | `InsecureSyntax` | 脚本直接下发 → 链里有 Lua 过滤器，脚本在代理里跑起来，响应里带着它加的头 |
 
 ### 集群外访问依赖 k3s ServiceLB
 
@@ -926,6 +988,13 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     生成的过滤器配置里恰恰把它设成了真（config dump 里能直接看到）。手册里
     那些 2023 年的示例输出已经过期。能看的是 `x-ratelimit-*` 那几个头
     （`xRateLimitHeaders: DraftVersion03` 要的）和 `retry-after`（T78）。
+18. **默认的 Lua 校验级别会让控制面替你跑脚本**。`Strict`（默认）不是"查一遍
+    语法"，而是控制面**在沙箱里把脚本执行一遍**：读环境变量、碰文件这些操作在
+    沙箱里被拒，脚本就通不过，**进不了数据面**。所以一个在代理里跑得好好的
+    脚本，换到默认配置下可能压根不生效 —— 而症状是"网关像没装这个过滤器
+    一样"，不报错。`InsecureSyntax` 只查语法，但那样控制面就成了跑别人代码
+    的地方（策略是跨 namespace 被监听的）。沙箱的白名单在
+    `strictValidation.allowedEnvVars` / `allowedPaths` 里（T81）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。
