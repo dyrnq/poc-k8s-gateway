@@ -1233,6 +1233,126 @@ case_jwt_auth() {
     echo "JWT enforced, the sub claim reached the backend"
 }
 
+# Authorization, enforced by an Envoy Gateway SecurityPolicy.
+#
+# Authentication answers "who is this?", authorization answers "is this
+# request allowed at all?". The rules are evaluated in order and the
+# **first match wins** — the rest are skipped. `defaultAction` decides
+# what happens to a request that matches no rule (Deny, if it is not
+# set).
+#
+# The policy allows every read, allows writes for one team (matched by
+# a request header) and denies the rest. The last rule is shadowed on
+# purpose: a request that carries both headers matches the allow rule
+# first and goes through — that is what "first match wins" means.
+case_authorization() {
+    local url
+
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # A read matches the first rule.
+    gw_request "${url}/authz" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a GET, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # A write from the team the second rule names is allowed.
+    gw_request "${url}/authz" -X POST -d '{}' -H "x-poc-team: team-a" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a POST from team-a, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # A write from another team matches no rule → denied.
+    gw_request "${url}/authz" -X POST -d '{}' -H "x-poc-team: team-b" || true
+    if [ "$REQ_CODE" != "403" ]; then
+        echo "expected 403 for a POST from team-b, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # A write without any identity matches no rule either.
+    gw_request "${url}/authz" -X POST -d '{}' || true
+    if [ "$REQ_CODE" != "403" ]; then
+        echo "expected 403 for a POST without a team header, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # The deny rule comes last, so the allow rule above wins for a
+    # request that carries both headers.
+    gw_request "${url}/authz" -X POST -d '{}' \
+        -H "x-poc-team: team-a" -H "x-poc-legacy: true" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a POST carrying both headers, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # The same request without the team header hits the deny rule.
+    gw_request "${url}/authz" -X POST -d '{}' -H "x-poc-legacy: true" || true
+    if [ "$REQ_CODE" != "403" ]; then
+        echo "expected 403 for a POST from a legacy client, got ${REQ_CODE}"
+        return 1
+    fi
+
+    echo "reads are allowed, writes only for team-a, the rest is denied"
+}
+
+# CSRF protection, enforced by an Envoy Gateway SecurityPolicy.
+#
+# The CSRF filter looks at the Origin header of **mutating** requests
+# (POST/PUT/DELETE/PATCH) and refuses the ones that come from another
+# site. The browser sends Origin on its own, so a cross-site form post
+# is exactly what this stops. GET and HEAD are never blocked — a
+# cross-site read is not what this filter is for.
+#
+# The origin the client used to reach the gateway is always allowed;
+# `additionalOrigins` adds more.
+case_csrf() {
+    local url origin allowed="http://allowed.example.com" denied="http://evil.example.com"
+
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    # The origin of the request itself: the host the client used.
+    origin="http://${url#http://}"
+
+    # A write from another site is refused.
+    gw_request "${url}/csrf" -X POST -d '{}' -H "Origin: ${denied}" || true
+    if [ "$REQ_CODE" != "403" ]; then
+        echo "expected 403 for a POST from ${denied}, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # A write without any Origin is refused as well (curl sends no
+    # Referer either, so there is nothing to fall back to).
+    gw_request "${url}/csrf" -X POST -d '{}' || true
+    if [ "$REQ_CODE" != "403" ]; then
+        echo "expected 403 for a POST without an Origin header, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # A write from a site on the allow list goes through.
+    gw_request "${url}/csrf" -X POST -d '{}' -H "Origin: ${allowed}" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a POST from ${allowed}, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # The site's own origin is allowed too.
+    gw_request "${url}/csrf" -X POST -d '{}' -H "Origin: ${origin}" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a POST from ${origin}, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # A read is never blocked, whatever the Origin says.
+    gw_request "${url}/csrf" -H "Origin: ${denied}" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a GET from ${denied}, got ${REQ_CODE}"
+        return 1
+    fi
+
+    echo "only mutating requests from a foreign origin are refused"
+}
+
 # CORS, enforced by an Envoy Gateway SecurityPolicy.
 #
 # The interesting assertion is the third one: for a disallowed origin
@@ -3441,6 +3561,8 @@ validate() {
     run_case "T68 extProc without the processor (failOpen)" case_ext_proc_fail_open
     run_case "T69 API key enforced (SecurityPolicy)" case_api_key_auth
     run_case "T70 JWT enforced (SecurityPolicy)" case_jwt_auth
+    run_case "T71 authorization rules (SecurityPolicy)" case_authorization
+    run_case "T72 CSRF protection (SecurityPolicy)" case_csrf
 
     echo
     echo "=========================================="

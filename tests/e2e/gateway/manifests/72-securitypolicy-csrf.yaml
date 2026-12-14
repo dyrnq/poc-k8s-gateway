@@ -1,0 +1,49 @@
+# CSRF protection via an Envoy Gateway SecurityPolicy.
+#
+# The CSRF filter looks at the Origin header of **mutating** requests
+# (POST/PUT/DELETE/PATCH) and refuses the ones that come from another
+# site. The browser sends Origin on its own, so a cross-site form post
+# is exactly what this stops. GET and HEAD are never blocked — a
+# cross-site read is not the problem this filter solves.
+#
+# The origin the client used to reach the gateway is always allowed;
+# `additionalOrigins` adds more. The syntax is the same as
+# `cors.allowOrigins`: a full origin, a wildcard label, an explicit
+# port, or "*" for any origin.
+#
+# Envoy compares the host and the port of the origin only — the scheme
+# is ignored, so "http://www.example.com" and "https://www.example.com"
+# are the same origin here.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-csrf
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /csrf
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-csrf
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-csrf
+  csrf:
+    additionalOrigins:
+      - http://allowed.example.com

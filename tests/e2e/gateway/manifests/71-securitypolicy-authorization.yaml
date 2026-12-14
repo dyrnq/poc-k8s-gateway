@@ -1,0 +1,82 @@
+# Authorization via an Envoy Gateway SecurityPolicy.
+#
+# Authentication answers "who is this?"; authorization answers "is this
+# request allowed at all?". The `authorization` field holds a list of
+# rules that are evaluated **in order** — the first matching rule wins
+# and the rest are skipped — and `defaultAction` decides what happens
+# to a request that matches no rule at all (Deny, if it is not set).
+#
+# The rules below are deliberately not all equivalent:
+#
+#   1. every read is allowed
+#   2. writes are allowed for one team, matched by a request header
+#   3. writes from a "legacy" client are denied — but this rule comes
+#      last, so a request that carries both headers matches rule 2
+#      first and goes through. Swapping rules 2 and 3 would deny it.
+#
+# The header principal is the simplest of the principals
+# (`clientCIDRs` / `jwt` / `headers` / `clientIPGeoLocations`); a rule
+# matches only when *all* of its principals match.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-authorization
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /authz
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-authorization
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-authorization
+  authorization:
+    defaultAction: Deny
+    rules:
+      - name: allow-reads
+        action: Allow
+        operation:
+          methods:
+            - GET
+            - HEAD
+      - name: allow-team-a-writes
+        action: Allow
+        principal:
+          headers:
+            - name: x-poc-team
+              values:
+                - team-a
+        operation:
+          methods:
+            - POST
+            - PUT
+            - DELETE
+      - name: deny-legacy-writes
+        action: Deny
+        principal:
+          headers:
+            - name: x-poc-legacy
+              values:
+                - "true"
+        operation:
+          methods:
+            - POST
+            - PUT
+            - DELETE

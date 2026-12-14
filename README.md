@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 70 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 72 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 70 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 72 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -204,6 +204,8 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T68 | extProc without the processor (failOpen) | 外部处理器被下线：一条路由放行（`failOpen`），一条路由拦下（`statusOnError`） |
 | T69 | API key enforced (SecurityPolicy) | API key 认证：没带、带错都拒；带对了放行，而且只有客户端 id 到达后端（`x-api-client`），key 本身被剥掉 |
 | T70 | JWT enforced (SecurityPolicy) | JWT 认证：签名对着 ConfigMap 里的 JWKS 验（`localJWKS`，不联网取）；没带 token、拿别的 key 签的 token 都拒，对了才放行，`sub` 声明转发到 `x-jwt-sub` |
+| T71 | authorization rules (SecurityPolicy) | `SecurityPolicy` 的 `authorization`：读一律放行，写只放行一个团队（按请求头匹配），其余 403；规则按顺序比对，**第一条命中的说了算** |
+| T72 | CSRF protection (SecurityPolicy) | `SecurityPolicy` 的 `csrf`：改写类请求（POST 等）的 `Origin` 既不是本站也不在白名单里 → 403；GET 一律放行 |
 
 ---
 
@@ -323,7 +325,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
 | `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、访问日志格式、Prometheus 指标 | T03、T04、T05、T16、T17、T18、T26 | 20、21 | 是 |
 | `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径 | T30、T54、T55、T61、T62、T63、T65 | 30、54、55、61、62、63、65 | 是 |
-| `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证、API key、JWT | T28、T29、T40、T69、T70 | 28、29、40、69、70 | 是 |
+| `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证、API key、JWT、授权规则、CSRF 防护 | T28、T29、T40、T69、T70、T71、T72 | 28、29、40、69、70、71、72 | 是 |
 
 "清单"列是 `tests/e2e/gateway/manifests/` 下的文件名前缀。
 
@@ -362,6 +364,45 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 - `HTTPRouteFilter` 只覆盖标准 API 装不下的那部分：直接应答、gRPC 转码、
   注入凭据、正则改路径。响应头改写（T31）和整条路径替换（T64）走的是标准
   `ResponseHeaderModifier` / `ReplaceFullPath`，**不是**这个 CRD。
+
+### 认证和授权是两回事
+
+`SecurityPolicy` 里 `basicAuth` / `apiKeyAuth` / `jwt` / `extAuth` / `oidc`
+回答的是"**你是谁**"，`authorization` 回答的是"**你能不能做这件事**"。
+
+`authorization` 的规则是**按顺序**比对的，**第一条命中的说了算**，后面的规则
+不再看：
+
+```yaml
+authorization:
+  defaultAction: Deny      # 一条都没命中 → 拒绝（不写 defaultAction 也是拒绝）
+  rules:
+    - action: Allow
+      operation: {methods: [GET, HEAD]}
+    - action: Allow
+      principal:
+        headers: [{name: x-poc-team, values: [team-a]}]
+      operation: {methods: [POST, PUT, DELETE]}
+```
+
+所以"先写 Allow 再写 Deny"和"先写 Deny 再写 Allow"结果完全相反 —— 写在
+后面那条永远轮不到。T71 里就故意留了一条**被遮住的** Deny 规则来证明这件事：
+带着两个头的写请求命中的是前面那条 Allow，所以放行。
+
+`principal` 有四种：`clientCIDRs`（客户端网段）、`jwt`（JWT 声明，要求同一个
+`SecurityPolicy` 里配好 JWT 认证）、`headers`（自定义头）、`clientIPGeoLocations`
+（按地理信息）。一条规则里有多个 principal 时，**全部**匹配才算匹配。
+
+### CSRF：只管改写类请求
+
+`csrf` 字段打开的是 Envoy 的 CSRF 过滤器：它检查 **POST/PUT/DELETE/PATCH**
+的 `Origin` 头，跟"请求自己的来源"或 `additionalOrigins` 比对，对不上就 403。
+**GET/HEAD 一律放行** —— 跨站读不是它要解决的问题（那是 SameSite cookie
+属性管的事）。
+
+Envoy 比对时**只看 host 和 port，scheme 不看**：`http://www.example.com` 和
+`https://www.example.com` 在这里是同一个来源。请求不带 `Origin` 也会被拒
+（没有 `Referer` 可以退守）。
 
 ### 扩展 API：EnvoyExtensionPolicy
 
@@ -640,6 +681,10 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    那 4 KiB 的 `x-probe` 头没到后端、响应小到限速看不出差别而挂。现在每个
    策略各有各的头：`x-probe`（客户端自带 / basicAuth）、`x-api-client`、
    `x-jwt-sub`。
+8. **授权规则是先匹配先赢**。`SecurityPolicy.authorization` 的规则按顺序比对，
+   **第一条命中的说了算**，后面的不再看 —— 写在 Allow 后面的 Deny 规则是条死
+   规则。想"除了 X 都放行"，Deny 必须写在 Allow **前面**；顺序反了，放行范围
+   会悄悄变大。T71 里专门留了一条被遮住的 Deny 规则来证明这件事。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。
