@@ -9,6 +9,11 @@
 # upstream address and port from the Host header: an IP is used as-is, a
 # hostname is resolved via DNS. The two backends below are ordinary
 # Services; only the Host header decides which one answers.
+#
+# A Host header that points back at the gateway itself is the obvious
+# abuse of this, so Envoy Gateway puts an RBAC filter on the route
+# ("envoy.filters.http.rbac.dfp_loopback_deny") that denies the
+# loopback addresses — see T82.
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: Backend

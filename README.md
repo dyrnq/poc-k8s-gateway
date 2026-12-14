@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 72 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 73 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 72 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 73 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -206,6 +206,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T70 | JWT enforced (SecurityPolicy) | JWT 认证：签名对着 ConfigMap 里的 JWKS 验（`localJWKS`，不联网取）；没带 token、拿别的 key 签的 token 都拒，对了才放行，`sub` 声明转发到 `x-jwt-sub` |
 | T71 | authorization rules (SecurityPolicy) | `SecurityPolicy` 的 `authorization`：读一律放行，写只放行一个团队（按请求头匹配），其余 403；规则按顺序比对，**第一条命中的说了算** |
 | T72 | CSRF protection (SecurityPolicy) | `SecurityPolicy` 的 `csrf`：改写类请求（POST 等）的 `Origin` 既不是本站也不在白名单里 → 403；GET 一律放行 |
+| T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
 
 ---
 
@@ -318,7 +319,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 
 | Kind | 干什么 | 用例 | 清单 | 默认是否生效 |
 |------|--------|------|------|--------------|
-| `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移 | T36、T37、T41、T42 | 36、37、41、42 | 否，要开 `enableBackend` |
+| `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护 | T36、T37、T41、T42、T82 | 36、37、41、42 | 否，要开 `enableBackend` |
 | `BackendTrafficPolicy` | 后端侧策略：超时、重试、一致性哈希、健康检查、限流、熔断、故障注入、压缩、限带宽、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59 | 32、33、34、37、38、39、47、48、49、53、58、59 | 是 |
 | `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化 | T51、T52 | 51 | 是 |
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
@@ -685,6 +686,11 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    **第一条命中的说了算**，后面的不再看 —— 写在 Allow 后面的 Deny 规则是条死
    规则。想"除了 X 都放行"，Deny 必须写在 Allow **前面**；顺序反了，放行范围
    会悄悄变大。T71 里专门留了一条被遮住的 Deny 规则来证明这件事。
+9. **DynamicResolver 的回环防护只挡回环地址**。Envoy Gateway 给用了
+   DynamicResolver 的路由装了一个 `envoy.filters.http.rbac.dfp_loopback_deny`
+   过滤器：`:authority` 命中 `127.0.0.1`、`localhost`（**含子域**）、`::1`、
+   `ip6-loopback` 就 403（T82）。但 `169.254.169.254`（云元数据地址）不在匹配
+   列表里 —— 别把它当成"SSRF 全解决了"。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。

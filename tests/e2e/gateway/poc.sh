@@ -1791,6 +1791,47 @@ case_dynamic_resolver() {
     echo "the Host header picked the upstream each time"
 }
 
+# The DynamicResolver route must not be usable to reach the loopback
+# interface: a Host header pointing at 127.0.0.1 would make the gateway
+# proxy the request to itself (SSRF).
+#
+# Envoy Gateway installs an RBAC filter for exactly this:
+# "envoy.filters.http.rbac.dfp_loopback_deny". It sits in the listener's
+# filter chain with an empty policy (so every other route is
+# unaffected) and the /dynamic route carries the actual matcher — the
+# `:authority` header, matched against the loopback addresses.
+case_dynamic_resolver_loopback_deny() {
+    local url host
+
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    for host in "localhost" "127.0.0.1" "127.0.0.1:8080" "foo.localhost" "[::1]"; do
+        gw_request "${url}/dynamic" -H "Host: ${host}" || true
+        if [ "$REQ_CODE" != "403" ]; then
+            echo "expected 403 for Host: ${host}, got ${REQ_CODE}"
+            return 1
+        fi
+    done
+
+    # The same route still works with a legitimate Host header.
+    gw_request "${url}/dynamic" \
+        -H "Host: echo-failover-primary.eg-poc.svc.cluster.local:8080" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a legitimate Host header, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # The guard belongs to the DynamicResolver route: an ordinary route
+    # does not care what the Host header says.
+    gw_request "${url}/v1" -H "Host: localhost" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for Host: localhost on /v1, got ${REQ_CODE}"
+        return 1
+    fi
+
+    echo "the loopback Host headers were denied, the rest still works"
+}
+
 
 # mTLS from the gateway to the backend.
 #
@@ -3563,6 +3604,7 @@ validate() {
     run_case "T70 JWT enforced (SecurityPolicy)" case_jwt_auth
     run_case "T71 authorization rules (SecurityPolicy)" case_authorization
     run_case "T72 CSRF protection (SecurityPolicy)" case_csrf
+    run_case "T82 loopback Host denied (DynamicResolver)" case_dynamic_resolver_loopback_deny
 
     echo
     echo "=========================================="
