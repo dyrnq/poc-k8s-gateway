@@ -83,6 +83,13 @@ POC_HEADERS_GATEWAY="${POC_HEADERS_GATEWAY:-eg-poc-headers}"
 POC_HEADERS_PORT="${POC_HEADERS_PORT:-8084}"
 POC_HEADERS_ROUTE="${POC_HEADERS_ROUTE:-eg-poc-hdrs}"
 POC_HEADERS_HOST_ROUTE="${POC_HEADERS_HOST_ROUTE:-eg-poc-hdrs-host}"
+# The passive health check case: the outlier detection counts the
+# failures per Envoy instance, so it needs a proxy fleet of its own
+# with a single replica.
+POC_PASSIVE_GATEWAY="${POC_PASSIVE_GATEWAY:-eg-poc-passive}"
+POC_PASSIVE_PORT="${POC_PASSIVE_PORT:-8085}"
+POC_BREAKER_GATEWAY="${POC_BREAKER_GATEWAY:-eg-poc-breaker}"
+POC_BREAKER_PORT="${POC_BREAKER_PORT:-8086}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -660,7 +667,9 @@ wait_for_workloads() {
         deployment/echo-failover-primary deployment/echo-failover-fallback \
         deployment/auth-service deployment/echo-mtls \
         deployment/lookup-service deployment/grpc-ext-proc \
-        deployment/echo-proxy --timeout=180s || rc=1
+        deployment/echo-proxy deployment/echo-5xx \
+        deployment/echo-conflict deployment/echo-conflict-once \
+        --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
     # The backends of the cross-namespace case live in their own
@@ -807,6 +816,20 @@ setup() {
     wait_for_envoy_proxy_ready "${POC_HEADERS_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_HEADERS_ROUTE}" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_HEADERS_HOST_ROUTE}" 180 || return 1
+
+    # The passive health check case has a Gateway of its own: the
+    # outlier detection counts the failures per Envoy instance, so it
+    # needs a proxy fleet with a single replica.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_PASSIVE_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_PASSIVE_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_PASSIVE_GATEWAY}" 180 || return 1
+
+    # The circuit breaker case has a Gateway of its own too: it runs
+    # Envoy with a single worker thread, so that the thresholds of the
+    # connection pool mean the same thing on every machine.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_BREAKER_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_BREAKER_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-breaker-threshold" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -2628,6 +2651,208 @@ case_circuit_breaker() {
     echo "the breaker rejected the excess requests instead of queueing them"
 }
 
+# The ejection counter of the passive health check, if a host of the
+# passive Gateway is ejected.
+#
+# The name of the cluster is not written down on purpose: that Gateway
+# has one route only, so an ejected host can only be the one of this
+# case.
+_passive_ejections() {
+    local stats
+    stats="$(envoy_admin_all_pods "/stats" \
+        "eg-poc-passive.*outlier_detection\.ejections_active: [1-9]" "${POC_PASSIVE_GATEWAY}")"
+    if [ -z "${stats}" ]; then
+        stats="$(envoy_admin_all_pods "/stats" \
+            "outlier_detection\.ejections_active: [1-9]" "${POC_PASSIVE_GATEWAY}")"
+    fi
+    printf '%s' "${stats}"
+}
+
+# Passive health check — Envoy's outlier detection.
+#
+# The backend answers 503 every time. After two such answers in a row
+# the host is taken out of the pool and the gateway answers the
+# requests itself: the status code stays 503, but the body is no
+# longer the backend's. That difference is the only way to tell the
+# two apart.
+case_passive_health_check() {
+    local url i refused stats
+
+    url="$(gateway_service_url_for "${POC_PASSIVE_GATEWAY}" "${POC_PASSIVE_PORT}")" || {
+        echo "gateway service not found"; return 1; }
+
+    # The first request reaches the backend.
+    gw_request "${url}/passive" >/dev/null 2>&1 || true
+    if [ "${REQ_CODE}" != "503" ]; then
+        echo "expected 503 from the backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "backend-5xx" <<<"${REQ_BODY}"; then
+        echo "the backend did not answer the request: ${REQ_BODY}"
+        return 1
+    fi
+
+    # The second request is the second failure in a row. Envoy ejects
+    # the host right away or at the next sweep of the outlier
+    # detection — the sleep covers the sweep either way.
+    gw_request "${url}/passive" >/dev/null 2>&1 || true
+    sleep 3
+
+    # From now on the gateway answers on its own: the body of the
+    # backend is not there any more.
+    refused=0
+    for i in $(seq 1 4); do
+        gw_request "${url}/passive" >/dev/null 2>&1 || true
+        if [ "${REQ_CODE}" = "503" ] && ! grep -q "backend-5xx" <<<"${REQ_BODY}"; then
+            refused=$((refused + 1))
+        fi
+    done
+    if [ "${refused}" -lt 1 ]; then
+        echo "the gateway kept sending the requests to the backend — the host was never ejected"
+        return 1
+    fi
+
+    # Envoy's own counters say the same thing.
+    stats="$(_passive_ejections)"
+    if [ -z "${stats}" ]; then
+        echo "the stats of Envoy do not show an ejected host"
+        return 1
+    fi
+    echo "ejected: ${stats}"
+
+    # The host is put back after the base ejection time (10s).
+    sleep 15
+    stats="$(_passive_ejections)"
+    if [ -n "${stats}" ]; then
+        echo "the host is still ejected: ${stats}"
+        return 1
+    fi
+
+    # And it serves again.
+    gw_request "${url}/passive" >/dev/null 2>&1 || true
+    if ! grep -q "backend-5xx" <<<"${REQ_BODY}"; then
+        echo "the backend did not get the request again: ${REQ_BODY}"
+        return 1
+    fi
+
+    echo "the host was ejected after two failures and put back after ten seconds"
+}
+
+# The other two circuit breaker thresholds: how many connections the
+# proxy opens to the backend, and how many requests may wait for one.
+#
+# The difference to the case above is the queued request: with
+# maxParallelRequests alone the excess is shed right away, here one of
+# them waits for the connection to become free and is served later.
+case_circuit_breaker_thresholds() {
+    local url out served shed queued
+    url="$(gateway_service_url_for "${POC_BREAKER_GATEWAY}" "${POC_BREAKER_PORT}")" || {
+        echo "gateway service not found"; return 1; }
+
+    # Eight requests at the same time against the slow backend (5s per
+    # request).
+    #
+    # The Gateway of this case runs Envoy with a single worker thread,
+    # so the connection pool is a single one and the thresholds below
+    # mean the same thing on every machine:
+    #
+    #   2 requests   dispatched right away   -> 200 after 5s
+    #   1 request    waits for a connection  -> 200 after ~10s
+    #   5 requests   rejected right away     -> 503 in no time
+    #
+    # The requests are started inside the client pod: one `kubectl exec`
+    # per request would spread them over a second or two, and by then
+    # the first connection is free again -- no request would ever wait
+    # for it, and the case would fail for the wrong reason.
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- sh -c "
+        for _ in 1 2 3 4 5 6 7 8; do
+            curl -sS --max-time 30 -o /dev/null -w '%{http_code} %{time_total}\n' '${url}/breaker-threshold' &
+        done
+        wait
+    " 2>&1)" || {
+        echo "the client pod could not run the requests"
+        return 1
+    }
+
+    echo "concurrent requests:"
+    printf '%s\n' "${out}" | sed 's/^/  /'
+    served="$(printf '%s\n' "${out}" | awk '$1 == "200"' | wc -l)"
+    shed="$(printf '%s\n' "${out}" | awk '$1 == "503" && $2 < 1' | wc -l)"
+    queued="$(printf '%s\n' "${out}" | awk '$1 == "200" && $2 >= 8' | wc -l)"
+
+    if [ "${served}" -lt 1 ]; then
+        echo "no request reached the backend"
+        return 1
+    fi
+    if [ "${shed}" -lt 1 ]; then
+        echo "no request was rejected right away by the circuit breaker"
+        return 1
+    fi
+    # The request that waited for the connection: it was served, but
+    # only after the one in front of it had finished.
+    if [ "${queued}" -lt 1 ]; then
+        echo "no request waited for the connection to become free"
+        return 1
+    fi
+    echo "the excess was shed right away, one request waited for the connection"
+}
+
+# The retry policy in detail: the timeout of a single attempt and the
+# conditions that trigger a retry.
+case_retry_per_try() {
+    local url out code elapsed
+
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The timeout of a single attempt: the backend needs five seconds,
+    # the attempt gets one.
+    #
+    # The time is curl's own: the wall clock around `kubectl exec`
+    # would also count the time it takes to talk to the pod.
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code} %{time_total}' \
+        "${url}/retry-timeout" 2>/dev/null)"
+    code="${out%% *}"
+    elapsed="${out##* }"
+    echo "status=${code} time=${elapsed}s"
+
+    if [ "${code}" != "504" ]; then
+        echo "expected 504 for a request that runs into the per-retry timeout, got ${code}"
+        return 1
+    fi
+    # The backend needs 5s; the attempt gets 1s. The bound is generous
+    # because it also covers the time to talk to the pod.
+    if [ "${elapsed%%.*}" -ge 4 ]; then
+        echo "the request took ${elapsed}s — the per-retry timeout did not kick in"
+        return 1
+    fi
+
+    # A 409 is a retriable status code: the retry turns it into a 200.
+    gw_request "${url}/retry-conflict" >/dev/null 2>&1 || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 after the retry of a 409, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "ok" <<<"${REQ_BODY}"; then
+        echo "unexpected body: $(printf '%s' "${REQ_BODY}" | head -1)"
+        return 1
+    fi
+
+    # The same request, but the trigger does not match a 409: the
+    # client sees the 409 of the backend.
+    gw_request "${url}/retry-conflict-off" >/dev/null 2>&1 || true
+    if [ "${REQ_CODE}" != "409" ]; then
+        echo "expected 409 when the trigger does not match it, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "conflict" <<<"${REQ_BODY}"; then
+        echo "unexpected body: $(printf '%s' "${REQ_BODY}" | head -1)"
+        return 1
+    fi
+
+    echo "the per-retry timeout cut the attempt short, and the 409 was retried"
+}
+
 # Fault injection — practising for failures without causing them.
 #
 # One route is delayed by two seconds, the other is aborted with 503
@@ -3927,6 +4152,9 @@ validate() {
     run_case "T82 loopback Host denied (DynamicResolver)" case_dynamic_resolver_loopback_deny
     run_case "T73 downstream PROXY protocol (ClientTrafficPolicy)" case_proxy_protocol_downstream
     run_case "T74 request header handling (ClientTrafficPolicy)" case_client_traffic_policy_headers
+    run_case "T75 passive health check (BackendTrafficPolicy)" case_passive_health_check
+    run_case "T76 circuit breaker thresholds (BackendTrafficPolicy)" case_circuit_breaker_thresholds
+    run_case "T77 retry timeout and trigger (BackendTrafficPolicy)" case_retry_per_try
 
     echo
     echo "=========================================="

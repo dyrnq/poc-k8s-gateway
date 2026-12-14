@@ -1,0 +1,169 @@
+# Passive health check — Envoy's outlier detection.
+#
+# T37 tests the *active* health check: the gateway probes the backend
+# on its own and takes it out of the pool when the probe fails. The
+# passive one watches the traffic that is already there: a backend
+# that answers 5xx a few times in a row is taken out of the pool, and
+# put back after a while.
+#
+# The backend here answers 503 every time, so the host is ejected
+# after the second request and the gateway answers the requests
+# itself from then on. The two answers differ:
+#
+#   the backend's answer   503 with the body "backend-5xx"
+#   the gateway's answer   503 without it ("no healthy upstream")
+#
+# That difference is the whole point of this case: a 503 on its own
+# says nothing about who answered it.
+#
+# The Gateway brings its own proxy fleet with a single replica: the
+# outlier detection counts the failures *per Envoy instance*, and with
+# two replicas the requests are spread over both of them — whether a
+# host is ejected would be a coin toss. One replica, one Envoy, one
+# counter.
+#
+# The defaults are a trap here: `consecutive5XxErrors` is 5 and
+# `maxEjectionPercent` is 10, so a cluster with a single backend would
+# never eject anything (10% of one host is no host at all).
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-5xx
+  namespace: eg-poc
+  labels:
+    app: echo-5xx
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-5xx
+  template:
+    metadata:
+      labels:
+        app: echo-5xx
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            # A backend that fails every single time. The body marks
+            # the answer as the backend's own — a gateway that answers
+            # on its own does not send this body.
+            - 'SYSTEM:"printf ''HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\n\r\nbackend-5xx''"'
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-5xx
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-5xx
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-passive-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-passive
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-passive-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8085
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-passive
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-passive
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /passive
+      backendRefs:
+        - name: echo-5xx
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-passive
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-passive
+  healthCheck:
+    # The panic mode has to be off. It is Envoy's safety net: when too
+    # few hosts are healthy, it hands the traffic to the unhealthy ones
+    # anyway instead of failing the requests. With one backend the
+    # share of healthy hosts is 0% as soon as that one is ejected — the
+    # panic threshold is 50% — so the gateway would keep sending the
+    # requests to the ejected backend and the case would show nothing
+    # at all. 0 switches the panic mode off.
+    panicThreshold: 0
+    passive:
+      # Two failures in a row are enough — the default is five, which
+      # would mean five requests before anything happens.
+      consecutive5XxErrors: 2
+      # The host comes back after ten seconds. Envoy multiplies this
+      # by the number of consecutive ejections, so the first ejection
+      # lasts exactly this long.
+      baseEjectionTime: 10s
+      # How often Envoy looks at the ejected hosts. The default is 3s.
+      interval: 1s
+      # The default is 10% — with a single backend that is no host at
+      # all, and nothing would ever be ejected.
+      maxEjectionPercent: 100

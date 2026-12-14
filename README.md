@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 75 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 78 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 75 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 78 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -208,6 +208,9 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T72 | CSRF protection (SecurityPolicy) | `SecurityPolicy` 的 `csrf`：改写类请求（POST 等）的 `Origin` 既不是本站也不在白名单里 → 403；GET 一律放行 |
 | T73 | downstream PROXY protocol (ClientTrafficPolicy) | 下游方向的 PROXY 协议：四层负载均衡器把真实客户端地址写进 PROXY 头，网关从里面取出来放进 `X-Forwarded-For`；不带 PROXY 头的请求在"必须要"的 listener 上被掐掉，在"可带可不带"的 listener 上照常放行 |
 | T74 | request header handling (ClientTrafficPolicy) | `ClientTrafficPolicy.spec.headers`：头名带下划线的放行还是拒绝、客户端的 `X-Request-ID` 留不留、Envoy 自己的 `x-envoy-*` 头发不发、Host 末尾的点去不去、请求头超限回 431 |
+| T75 | passive health check (BackendTrafficPolicy) | 被动健康检查（异常点检测）：后端连续返 5xx 就把它从负载均衡里摘出去，过一会儿再放回来 |
+| T76 | circuit breaker thresholds (BackendTrafficPolicy) | 熔断阈值：`maxConnections`（对后端开几条连接）和 `maxPendingRequests`（几个请求可以排队等连接），队列满了就立刻被拒 |
+| T77 | retry timeout and trigger (BackendTrafficPolicy) | 重试的两个边角：每次尝试自己的时限（超时回 504）和到底什么算"值得重试"（409 只有 `retriable-4xx` 认） |
 | T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
 
 ---
@@ -349,6 +352,95 @@ ClusterIP Service），跟别的用例完全隔开。
 - **nginx 自己也会丢下划线头**。`underscores_in_headers` 默认是 off，头就算
   过了 Envoy 也到不了后端 —— 回显后端里得先把它打开（`10-backends.yaml`）。
 
+### 被动健康检查、熔断阈值与重试的细节
+
+`BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
+
+**T75 被动健康检查**。`healthCheck.passive` 是 Envoy 的异常点检测
+（outlier detection）：不看后端自己说什么，只看**已经在跑的流量**。后端
+连续返 5xx 达到阈值，Envoy 就把它从负载均衡的池子里摘出去，过一会儿再放
+回来。
+
+断言靠两个 503 的**区别**：
+
+| 谁答的 | 状态码 | 响应体 |
+|---|---|---|
+| 后端自己 | 503 | `backend-5xx` |
+| 网关自己（后端已被摘掉） | 503 | 没有 `backend-5xx`（是 `no healthy upstream`） |
+
+只看状态码的话，"后端挂了"和"后端被摘掉了"长得一模一样 —— 这正是这个用例
+要证明的差别。
+
+三个默认值都会让这个用例**什么都不发生**，必须显式改掉：
+
+| 设置 | 默认 | 这里改成 | 不改会怎样 |
+|---|---|---|---|
+| `consecutive5XxErrors` | 5 | 2 | 要五个连续失败才摘，断言里的第二个请求不算数 |
+| `maxEjectionPercent` | 10 | 100 | 10% 乘以一个后端是 0 个 —— **一个后端永远不会被摘掉** |
+| `baseEjectionTime` | 30s | 10s | 摘掉之后要等半分钟才回来，断言里等不起 |
+
+还有一个默认值更要命：**panic 模式**。它是 Envoy 的保险丝 —— 健康的主机
+太少的时候，它干脆不看健康状态，照旧把流量发给不健康的主机（默认阈值
+50%）。一个后端被摘掉之后健康占比就是 0%，保险丝立刻接通：网关继续把
+请求发给那个**已经被摘掉**的后端，用例看上去什么都没发生。
+`healthCheck` 里的 `panicThreshold: 0` 把保险丝关掉（Envoy 的 API 注释里
+写着 "To disable panic mode, set value to 0"）。
+
+这个用例的 Gateway 带自己的 EnvoyProxy（**一个副本**）：异常点检测的计数器
+是每个 Envoy 实例一份的，两个副本会把请求分摊到两个计数器上，"后端被摘掉
+了没有"就成了掷硬币。（工作线程倒是没影响 —— 实测 8 个线程的 Envoy 一样是
+数满 5 次连续失败就摘掉：连接池虽然每个线程一份，计数器却是整个集群一份。）
+
+**T76 熔断阈值**。T48 测的是 `maxParallelRequests`（同时处理几个请求），
+这一条测的是连接池的两个阈值：`maxConnections`（对后端开几条连接）和
+`maxPendingRequests`（几个请求可以排队等连接）。
+
+八个并发请求打到一个 5 秒才回的后端，配置是"一条连接、一个排队位"：
+
+| 请求 | 结局 | 耗时 |
+|---|---|---|
+| 第 1、2 个 | 派发出去 | ~5s |
+| 第 3 个 | 排队等连接 | ~10s |
+| 第 4–8 个 | 立刻被拒（503） | ~0s |
+
+排队的那一个是重点：跟 T48 相反，多出来的请求**不是**全被立刻拒掉 ——
+有一个先等连接，等到了再走。
+
+为什么是两条连接而不是一条？Envoy 的文档里写着，连接数的上限是"上限 +
+端点数 × 连接池数"（`max_connections + endpoints × pools`）—— 即便熔断器
+已经溢出，Envoy 也要保证给负载均衡选中的那个主机留一条连接。这里是一个
+端点、一个连接池（一个工作线程），所以是 1 + 1×1 = 2 条。
+
+这个用例的 Gateway 同样带自己的 EnvoyProxy，也是**一个工作线程**：Envoy
+的连接池是每个工作线程一份的，默认线程数是 CPU 核数 —— 线程越多，连接池
+越多，上面那两个阈值就越被摊薄，"几个请求排队、几个被拒"就跟机器的核数
+有关了。`concurrency: 1` 之后，八个请求的结果在任何机器上都一样。
+
+坑：**`maxPendingRequests: 0` 会把第一个请求也拒掉**（它限的是"等连接的
+请求数"，而第一个请求同样要等连接建好 —— 见上面"流控"一节）。所以这里给
+的是 1，不是 0。
+
+**T77 重试的时限和触发条件**。T33 测的是"后端失败一次、重试把它救回来"，
+这一条测的是重试策略的两个边角：
+
+- **每次尝试的时限**（`perRetry.timeout` → Envoy 的 `per_try_timeout`）。
+  后端要 5 秒，每次尝试只给 1 秒 → 网关先放弃，客户端拿到 **504**（不是
+  500，也不是 502）。触发条件特意写成 `connect-failure`：超时不算连接
+  失败，不在触发条件里，所以客户端只看到一次尝试 —— 用默认触发条件的话
+  （里面含着 `retriable-status-codes`），这个超时会**被重试**，答案就变成
+  两三次尝试之后才回来。
+- **什么算"值得重试"**（`retryOn.triggers`）。`retriable-4xx` 这一类里
+  **只有 409** 一个状态码，`5xx` 则不认 409。两条路由、同样的请求：
+
+  | 路由 | 触发条件 | 结果 |
+  |---|---|---|
+  | `/retry-conflict` | `retriable-4xx` | 后端第一次返 409，重试一次拿到 200 |
+  | `/retry-conflict-off` | `5xx` | 409 原样返回给客户端 |
+
+  后端是"第一次 409、之后 200"（容器里的标记文件）：一个永远返 409 的后端
+  只会把每次请求的重试都转满（`numRetries` 次），最后还是失败 —— 用一次
+  性的后端才看得出"重试把它救回来了"。
+
 ### 后端为什么用三种镜像
 
 | 镜像 | 作用 |
@@ -366,11 +458,11 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | Kind | 干什么 | 用例 | 清单 | 默认是否生效 |
 |------|--------|------|------|--------------|
 | `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护 | T36、T37、T41、T42、T82 | 36、37、41、42 | 否，要开 `enableBackend` |
-| `BackendTrafficPolicy` | 后端侧策略：超时、重试、一致性哈希、健康检查、限流、熔断、故障注入、压缩、限带宽、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59 | 32、33、34、37、38、39、47、48、49、53、58、59 | 是 |
+| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流、熔断阈值、故障注入、压缩、限带宽、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77 | 是 |
 | `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化、下游 PROXY 协议、请求头处理 | T51、T52、T73、T74 | 51、73、74 | 是 |
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
-| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、访问日志格式、Prometheus 指标 | T03、T04、T05、T16、T17、T18、T26 | 20、21 | 是 |
+| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标 | T03、T04、T05、T16、T17、T18、T26、T76 | 20、21、76 | 是 |
 | `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径 | T30、T54、T55、T61、T62、T63、T65 | 30、54、55、61、62、63、65 | 是 |
 | `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证、API key、JWT、授权规则、CSRF 防护 | T28、T29、T40、T69、T70、T71、T72 | 28、29、40、69、70、71、72 | 是 |
 
@@ -591,8 +683,11 @@ ClusterIP Service）：SDS 服务器必须和要用它的 Envoy 在同一个 Pod
 | 用例 | 策略 | nginx 对应 |
 |---|---|---|
 | T47 | `rateLimit.type: Local` | `limit_req_zone`（但按请求属性选桶，且每个副本各算各的） |
-| T48 | `circuitBreaker.maxParallelRequests` | `limit_conn`（nginx 只数连接，不拒请求） |
+| T48 | `circuitBreaker.maxParallelRequests` | `limit_conn`（nginx 数的是并发连接，不是并发请求） |
 | T49 | `faultInjection` | 没有 —— nginx 得真的把后端弄坏才能演练 |
+| T75 | `healthCheck.passive` | 没有 —— nginx 的 `max_fails` 只数连接错误，不数 5xx 响应 |
+| T76 | `circuitBreaker.maxConnections` / `maxPendingRequests` | `limit_conn`（nginx 只会拒绝，没有"排一个队"这一档） |
+| T77 | `retry.perRetry.timeout` / `retryOn.triggers` | 部分对标 `proxy_next_upstream`（但 nginx 的重试条件只有连接错误和超时，没有"409 也重试"） |
 
 Envoy 的熔断器语义比名字细，两个坑值得写下来：
 
@@ -742,6 +837,21 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     莫名其妙的错误。这类 listener 必须单开一个 Gateway；同一个 Gateway 也只能
     挂一份 `ClientTrafficPolicy`，所以"PROXY 头必须要"和"可带可不带"只能分成
     两个 Gateway 两条策略（T73）。
+11. **被动健康检查的默认值让"一个后端"永远不会被摘掉**。`maxEjectionPercent`
+    默认是 10 —— 10% 乘以一个后端是 0 个主机，Envoy 一个都不会摘；再说
+    `consecutive5XxErrors` 默认 5，要五个连续失败才动手。只写了
+    `healthCheck.passive` 而没改这两个值，断言就变成"什么都没发生"（T75）。
+12. **panic 模式会把被摘掉的后端继续用起来**。它是 Envoy 的保险丝：健康的主机
+    太少时（默认低于 50%）它不看健康状态，照旧把流量发给不健康的主机。只有
+    一个后端时，它一被摘掉健康占比就是 0%，保险丝立刻接通 —— 被动健康检查
+    看上去"什么都没发生"。`healthCheck.panicThreshold: 0` 才关得掉（T75）。
+13. **连接池是每个工作线程一份的**。Envoy 的工作线程数默认是 CPU 核数，
+    每个线程维护自己的连接池：连接数上限和"排队等连接的请求数"这两个阈值
+    都被摊到了各个线程上，几个请求排队、几个被拒就跟着机器的核数变了。
+    `EnvoyProxy.spec.concurrency: 1` 把它固定下来（T76）。
+14. **`retriable-4xx` 这一类里只有 409**。Envoy 的可重试 4xx 列表就这一个状态码；
+    `5xx` 的触发条件不认 409，409 原样返回给客户端。想让 409 走重试，触发条件
+    得写 `retriable-4xx`（T77）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。

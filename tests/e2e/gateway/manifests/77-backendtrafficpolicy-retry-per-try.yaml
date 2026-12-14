@@ -1,0 +1,262 @@
+# The retry policy in detail — the timeout of a single attempt and the
+# conditions that trigger a retry.
+#
+# T33 tests the retry itself: the backend fails once with a 503 and the
+# retry succeeds. This case looks at the two knobs around it.
+#
+# **The timeout of a single attempt** (`perRetry.timeout`). The backend
+# is the slow one (5 seconds per request); with a per-retry timeout of
+# one second the gateway gives up long before the backend answers, and
+# the client sees a 504 after about a second instead of a 200 after
+# five.
+#
+# The trigger of the retry is set to `connect-failure` on purpose: a
+# timeout that is not a connect failure is not retried, so the client
+# sees exactly one attempt. (The default trigger list contains
+# `retriable-status-codes(503)`, `unavailable` and friends — with
+# those, the timeout would be retried and the answer would come after
+# two or three attempts.)
+#
+# **The condition that triggers a retry** (`retryOn.triggers`). A 409
+# is a retriable 4xx status code, and nothing else: the "5xx" trigger
+# does not match it. Two backends, two routes, same request:
+#
+#   /retry-conflict      trigger `retriable-4xx`  → the 409 is retried,
+#                                                      the second attempt
+#                                                      answers 200
+#   /retry-conflict-off  trigger `5xx`           → the 409 is not
+#                                                      retried, the client
+#                                                      sees the 409
+#
+# The first backend fails only once (the marker file in the
+# container), the second one fails every time — a backend that always
+# answers 409 would keep the retry busy for ever.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-conflict
+  namespace: eg-poc
+  labels:
+    app: echo-conflict
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-conflict
+  template:
+    metadata:
+      labels:
+        app: echo-conflict
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            # A backend that always answers 409.
+            - 'SYSTEM:"printf ''HTTP/1.1 409 Conflict\r\nContent-Length: 8\r\nConnection: close\r\n\r\nconflict''"'
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-conflict
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-conflict
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-conflict-once
+  namespace: eg-poc
+  labels:
+    app: echo-conflict-once
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-conflict-once
+  template:
+    metadata:
+      labels:
+        app: echo-conflict-once
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            # The first request fails with a 409, every later one
+            # answers 200 — the same trick the flaky backend of T33
+            # uses.
+            - 'SYSTEM:"test -f /tmp/failed && printf ''HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'' || (touch /tmp/failed; printf ''HTTP/1.1 409 Conflict\r\nContent-Length: 8\r\nConnection: close\r\n\r\nconflict'')"'
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-conflict-once
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-conflict-once
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# The slow backend, a timeout of one second per attempt.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-retry-timeout
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /retry-timeout
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-retry-timeout
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-retry-timeout
+  retry:
+    numRetries: 2
+    retryOn:
+      triggers:
+        # Only a connection that could not be opened is worth another
+        # try — a timeout is not, so the client sees one attempt.
+        - connect-failure
+    perRetry:
+      # Every attempt gets one second. The backend needs five.
+      timeout: 1s
+---
+# The 409 is a retriable status code: the retry turns it into a 200.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-retry-conflict
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /retry-conflict
+      backendRefs:
+        - name: echo-conflict-once
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-retry-conflict
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-retry-conflict
+  retry:
+    numRetries: 2
+    retryOn:
+      triggers:
+        # A 409 is the one 4xx status code that is worth a retry.
+        - retriable-4xx
+---
+# The same request, but the trigger does not match a 409: the client
+# sees the 409 of the backend.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-retry-conflict-off
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /retry-conflict-off
+      backendRefs:
+        - name: echo-conflict
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-retry-conflict-off
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-retry-conflict-off
+  retry:
+    numRetries: 2
+    retryOn:
+      triggers:
+        # A 409 is not a 5xx, so this trigger leaves it alone.
+        - 5xx

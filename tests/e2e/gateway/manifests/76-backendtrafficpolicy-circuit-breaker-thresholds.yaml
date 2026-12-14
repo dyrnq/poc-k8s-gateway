@@ -1,0 +1,110 @@
+# The other two circuit breaker thresholds — `maxConnections` and
+# `maxPendingRequests`.
+#
+# T48 tests `maxParallelRequests`: how many requests the proxy handles
+# at the same time. This case is about the connection pool instead:
+# how many connections Envoy opens to the backend, and how many
+# requests may wait for one.
+#
+# The backend is the slow one (5 seconds per request), so the
+# difference between "rejected" and "waiting" shows up in the answer.
+#
+# The Gateway of this case brings an EnvoyProxy with **one worker
+# thread** (`concurrency: 1`). Envoy keeps a connection pool per worker
+# thread, so with the default (one thread per CPU) the pool would open
+# one connection per thread and the thresholds below would be spread
+# over all of them — how many requests wait and how many are rejected
+# would then depend on the number of CPUs of the machine. With a single
+# thread the numbers are the same everywhere:
+#
+#   maxConnections: 1       the effective limit is "limit + endpoints x
+#                           pools" (Envoy's documentation), so here
+#                           1 + 1 x 1 = 2 connections to the backend
+#   maxPendingRequests: 1   one request may wait for a connection
+#
+# Eight requests at the same time therefore end up like this:
+#
+#   2 requests   dispatched right away   → 200 after 5s
+#   1 request    waits for a connection  → 200 after ~10s
+#   5 requests   rejected right away     → 503 in no time
+#
+# The queued request is the point of this case: with
+# `maxParallelRequests` alone (T48) the excess is shed without waiting
+# and the client learns right away. Here one of them waits for the
+# connection to become free and is served later.
+#
+# (Do not set `maxPendingRequests: 0` here: that counts the requests
+# waiting for a connection, and the very first request waits for the
+# connection to be established — so it rejects that one too.)
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-breaker-proxy
+  namespace: eg-poc
+spec:
+  # One worker thread — see the comment above.
+  concurrency: 1
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-breaker
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-breaker-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8086
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-breaker-threshold
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-breaker
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /breaker-threshold
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-breaker-threshold
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-breaker-threshold
+  circuitBreaker:
+    # One connection to the backend at a time.
+    maxConnections: 1
+    # One request may wait for that connection. The request above that
+    # is shed right away.
+    maxPendingRequests: 1
