@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 73 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 75 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 73 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 75 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -206,6 +206,8 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T70 | JWT enforced (SecurityPolicy) | JWT 认证：签名对着 ConfigMap 里的 JWKS 验（`localJWKS`，不联网取）；没带 token、拿别的 key 签的 token 都拒，对了才放行，`sub` 声明转发到 `x-jwt-sub` |
 | T71 | authorization rules (SecurityPolicy) | `SecurityPolicy` 的 `authorization`：读一律放行，写只放行一个团队（按请求头匹配），其余 403；规则按顺序比对，**第一条命中的说了算** |
 | T72 | CSRF protection (SecurityPolicy) | `SecurityPolicy` 的 `csrf`：改写类请求（POST 等）的 `Origin` 既不是本站也不在白名单里 → 403；GET 一律放行 |
+| T73 | downstream PROXY protocol (ClientTrafficPolicy) | 下游方向的 PROXY 协议：四层负载均衡器把真实客户端地址写进 PROXY 头，网关从里面取出来放进 `X-Forwarded-For`；不带 PROXY 头的请求在"必须要"的 listener 上被掐掉，在"可带可不带"的 listener 上照常放行 |
+| T74 | request header handling (ClientTrafficPolicy) | `ClientTrafficPolicy.spec.headers`：头名带下划线的放行还是拒绝、客户端的 `X-Request-ID` 留不留、Envoy 自己的 `x-envoy-*` 头发不发、Host 末尾的点去不去、请求头超限回 431 |
 | T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
 
 ---
@@ -303,6 +305,47 @@ Pod 名，再把收到的字节原样吐回来。于是：
 TCP listener 选 8443 而不是 9000，是因为 k3s ServiceLB 默认的端口范围是
 `80-443`：落在范围内才能像 HTTP 那样从集群外访问。
 
+### 下游 PROXY 协议与请求头处理
+
+`ClientTrafficPolicy` 管的是"连接进来之后、路由之前"这一段。POC 里补了两个方向。
+
+**T73 下游 PROXY 协议**。T53 测的是**上游**方向（网关 → 后端，网关*写* PROXY
+头）；这次是**下游**（客户端 → 网关，网关*读*）。四层负载均衡器把真实客户端
+地址写进 PROXY 头，Envoy 从里面取出客户端地址放进 `X-Forwarded-For`：
+
+```
+Gateway eg-poc-proxydown     :8080  →  ClientTrafficPolicy.proxyProtocol.optional: false
+Gateway eg-poc-proxydown-opt :8083  →  ClientTrafficPolicy.proxyProtocol.optional: true
+```
+
+断言：带 PROXY 头的请求照常 200，而且后端看到的 `xff=` 是 PROXY 头里那个地址
+（192.0.2.10），不是发请求那个 Pod 的地址；不带 PROXY 头的请求在 `optional:
+false` 那个 listener 上被掐掉（连接直接被关掉，客户端拿到的是空回复），在
+`optional: true` 那个上照常 200。
+
+这类 listener 必须单开一个 Gateway —— 一旦 listener 认 PROXY 头，普通 HTTP
+请求就不再是 HTTP 请求了。三个新 Gateway 都带自己的 EnvoyProxy（1 副本、
+ClusterIP Service），跟别的用例完全隔开。
+
+**T74 请求头处理**。`ClientTrafficPolicy.spec.headers` 整组配置，每一项都跟
+"没配的 listener"对照：
+
+| 设置 | 默认 | 配了之后 |
+|---|---|---|
+| `withUnderscoresAction` | 拒绝（400） | `Allow`：头名带下划线的请求放行，头照常到后端 |
+| `requestID` | `Generate`：客户端的 `X-Request-ID` 被换成新 UUID | `Preserve`：客户端自己带的 id 留着 |
+| `enableEnvoyHeaders` | 关：Envoy 自己的 `x-envoy-*` 头一律不发 | 开：响应里带上 `x-envoy-upstream-service-time` |
+| `host.stripTrailingHostDot` | 关：`example.com.` 匹配不到 `example.com` 那条路由（404） | 开：末尾的点是 DNS 根的残留，去掉 |
+| `maxRequestHeaderLimit` | 60 KiB | 1 KiB：超了回 **431**（不是 400，也不是 413） |
+
+两个坑：
+
+- **默认值得自己确认**。"下划线头默认拒绝"是 Envoy 的默认值
+  （`with_underscores_action`），EG 只是没改它 —— 所以断言里专门跟没配的
+  listener 对照了一次，不然"放行了"可能只是因为默认值本来就是放行。
+- **nginx 自己也会丢下划线头**。`underscores_in_headers` 默认是 off，头就算
+  过了 Envoy 也到不了后端 —— 回显后端里得先把它打开（`10-backends.yaml`）。
+
 ### 后端为什么用三种镜像
 
 | 镜像 | 作用 |
@@ -321,7 +364,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 |------|--------|------|------|--------------|
 | `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护 | T36、T37、T41、T42、T82 | 36、37、41、42 | 否，要开 `enableBackend` |
 | `BackendTrafficPolicy` | 后端侧策略：超时、重试、一致性哈希、健康检查、限流、熔断、故障注入、压缩、限带宽、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59 | 32、33、34、37、38、39、47、48、49、53、58、59 | 是 |
-| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化 | T51、T52 | 51 | 是 |
+| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化、下游 PROXY 协议、请求头处理 | T51、T52、T73、T74 | 51、73、74 | 是 |
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
 | `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、访问日志格式、Prometheus 指标 | T03、T04、T05、T16、T17、T18、T26 | 20、21 | 是 |
@@ -691,6 +734,11 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    过滤器：`:authority` 命中 `127.0.0.1`、`localhost`（**含子域**）、`::1`、
    `ip6-loopback` 就 403（T82）。但 `169.254.169.254`（云元数据地址）不在匹配
    列表里 —— 别把它当成"SSRF 全解决了"。
+10. **PROXY 协议的 listener 吃不下普通 HTTP**。listener 一旦认 PROXY 头，
+    没带头的连接就不是 HTTP 请求了 —— 轻则被关掉，重则被当成 HTTP 解析出一堆
+    莫名其妙的错误。这类 listener 必须单开一个 Gateway；同一个 Gateway 也只能
+    挂一份 `ClientTrafficPolicy`，所以"PROXY 头必须要"和"可带可不带"只能分成
+    两个 Gateway 两条策略（T73）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。

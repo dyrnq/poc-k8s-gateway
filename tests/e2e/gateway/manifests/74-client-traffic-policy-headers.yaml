@@ -1,0 +1,138 @@
+# Request header handling — `ClientTrafficPolicy.spec.headers`.
+#
+# The header settings are a property of the *listener*, not of a route,
+# so they live in a ClientTrafficPolicy that targets a Gateway. The
+# main Gateway has a policy of its own already (the client IP
+# detection), and a Gateway takes exactly one policy of each kind —
+# which is why this case brings a Gateway of its own. A dedicated
+# listener also keeps the settings from leaking into the other 70
+# cases: a 1 KiB header limit on the shared Gateway would break every
+# request that carries a token.
+#
+# What the settings do:
+#
+#   withUnderscoresAction   what happens to a header whose name
+#                           contains an underscore ("x_poc_under").
+#                           The default is to reject the request.
+#   requestID               whether the client's X-Request-ID survives.
+#                           The default is to replace it with a fresh
+#                           UUID, so a request can no longer be traced
+#                           by the id the client chose.
+#   enableEnvoyHeaders      Envoy's own x-envoy-* headers are suppressed
+#                           by default; this turns them back on.
+#   host.stripTrailingHostDot  "example.com." and "example.com" are
+#                           the same host — but only if the gateway is
+#                           told to say so.
+#   maxRequestHeaderLimit   how much request header the listener
+#                           accepts. Beyond it: 431.
+#
+# The Gateway brings its own proxy fleet (one replica, a ClusterIP
+# Service), like the other special cases.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-headers-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-headers
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-headers-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8084
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-headers
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-headers
+  headers:
+    # A header name with an underscore is rejected by default (400).
+    # The client of this POC sends "x_poc_under", so the listener has
+    # to be told to let it through.
+    withUnderscoresAction: Allow
+    # Keep the X-Request-ID the client sent instead of replacing it
+    # with a fresh UUID.
+    requestID: Preserve
+    # Envoy's x-envoy-* headers are suppressed by default; ask for
+    # them (the response carries x-envoy-upstream-service-time).
+    enableEnvoyHeaders: true
+    # "example.com." is the same host as "example.com" — the dot at
+    # the end of a host name is a leftover from the DNS root and
+    # nothing else.
+    host:
+      stripTrailingHostDot: true
+    # One KiB of request headers. The listener's default is 60 KiB.
+    maxRequestHeaderLimit: 1Ki
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-headers
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-headers
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hdrs
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+# A route that only answers to one host name. It is what makes the
+# trailing-dot setting observable: without it, "example.com." does not
+# match the hostname of this route and the request is answered with
+# 404.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-headers-host
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-headers
+      namespace: eg-poc
+      sectionName: http
+  hostnames:
+    - example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hdrs
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

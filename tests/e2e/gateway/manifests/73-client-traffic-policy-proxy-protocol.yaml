@@ -1,0 +1,180 @@
+# Downstream PROXY protocol — the direction "client → gateway".
+#
+# T53 covers the other direction ("gateway → backend", where Envoy
+# *writes* a PROXY header). Here Envoy *reads* one: a layer-4 load
+# balancer in front of the gateway speaks PROXY protocol, so the real
+# client address is not the TCP peer but the address the load balancer
+# wrote into the PROXY header. Envoy Gateway reads that header and
+# puts the client address into X-Forwarded-For.
+#
+# A listener that speaks PROXY protocol needs a Gateway of its own:
+# once the listener expects a PROXY header, a plain HTTP request on it
+# is not an HTTP request any more. The POC's main Gateway serves every
+# other case, so it must not be touched.
+#
+# Two Gateways, because "the PROXY header is mandatory" and "the PROXY
+# header is welcome but not required" are two different listeners:
+#
+#   eg-poc-proxydown      proxyProtocol.optional: false → a request
+#                         without a PROXY header is refused (the
+#                         connection is closed before it becomes an
+#                         HTTP request)
+#   eg-poc-proxydown-opt  proxyProtocol.optional: true  → both kinds
+#                         of connection are served
+#
+# Note that `ClientTrafficPolicy.spec.proxyProtocol` has no version
+# field: the downstream listener takes both the v1 (text) and the v2
+# (binary) form. The *upstream* direction is the one that has to say
+# which version it writes (BackendTrafficPolicy.spec.proxyProtocol,
+# see 53-proxy-protocol.yaml).
+#
+# Each Gateway brings its own proxy fleet (one replica, a ClusterIP
+# Service): the case talks to them from inside the cluster only, and a
+# listener that refuses connections must not take the other cases down.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-proxydown-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-proxydown
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  # The GatewayClass points at the proxy fleet of the other cases; this
+  # Gateway brings its own.
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-proxydown-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8080
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-proxydown
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-proxydown
+  proxyProtocol:
+    # A PROXY header is mandatory: a connection without one is closed
+    # by the listener before it becomes an HTTP request. This is the
+    # default, but it is written out because "reject" and "accept"
+    # are the two halves of what this case compares.
+    optional: false
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-proxydown
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-proxydown
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /proxydown
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+# The same listener, but the PROXY header is optional: a connection
+# without one is served as an ordinary HTTP request.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-proxydown-opt-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-proxydown-opt
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-proxydown-opt-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8083
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-proxydown-opt
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-proxydown-opt
+  proxyProtocol:
+    # A PROXY header is welcome, but not required.
+    #
+    # This weakens the guarantee the PROXY protocol gives: a client
+    # that reaches the listener directly is trusted to tell the truth
+    # about its own address. Only enable it when every connection to
+    # the listener comes from a trusted source.
+    optional: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-proxydown-opt
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-proxydown-opt
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /proxydown-opt
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

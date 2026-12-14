@@ -67,6 +67,22 @@ POC_SDS_SERVERNAME="${POC_SDS_SERVERNAME:-sds.example.com}"
 POC_SDS_PORT_LOCAL="${POC_SDS_PORT_LOCAL:-18446}"
 POC_SDS_PORT_LOCAL2="${POC_SDS_PORT_LOCAL2:-18447}"
 POC_SDS_PORT_LOCAL3="${POC_SDS_PORT_LOCAL3:-18448}"
+# The PROXY protocol case: a listener that speaks the PROXY protocol
+# needs a Gateway of its own, because a plain HTTP request on such a
+# listener is not an HTTP request any more. Two Gateways, one that
+# requires the PROXY header and one that does not.
+POC_PROXY_GATEWAY="${POC_PROXY_GATEWAY:-eg-poc-proxydown}"
+POC_PROXY_OPT_GATEWAY="${POC_PROXY_OPT_GATEWAY:-eg-poc-proxydown-opt}"
+POC_PROXY_PORT="${POC_PROXY_PORT:-8080}"
+POC_PROXY_OPT_PORT="${POC_PROXY_OPT_PORT:-8083}"
+POC_PROXY_ROUTE="${POC_PROXY_ROUTE:-eg-poc-proxydown}"
+POC_PROXY_OPT_ROUTE="${POC_PROXY_OPT_ROUTE:-eg-poc-proxydown-opt}"
+# The header case: the header settings belong to a listener, so they
+# need a Gateway of their own too.
+POC_HEADERS_GATEWAY="${POC_HEADERS_GATEWAY:-eg-poc-headers}"
+POC_HEADERS_PORT="${POC_HEADERS_PORT:-8084}"
+POC_HEADERS_ROUTE="${POC_HEADERS_ROUTE:-eg-poc-headers}"
+POC_HEADERS_HOST_ROUTE="${POC_HEADERS_HOST_ROUTE:-eg-poc-headers-host}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -707,6 +723,20 @@ sds_gateway_service_url() {
     echo "https://${ref#*/}.${ref%%/*}.svc.cluster.local:${POC_SDS_PORT}"
 }
 
+# The URL of any Gateway's Service. The cases that need a listener of
+# their own (the PROXY protocol ones, the header one) ask for it by
+# name; the port is optional because a Service exposes every listener
+# of its Gateway.
+gateway_service_url_for() {
+    local gw="$1" port="${2:-}" ref
+    ref="$(envoy_service_ref "$gw")" || return 1
+    if [ -n "${port}" ]; then
+        echo "http://${ref#*/}.${ref%%/*}.svc.cluster.local:${port}"
+    else
+        echo "http://${ref#*/}.${ref%%/*}.svc.cluster.local"
+    fi
+}
+
 setup() {
     echo "=========================================="
     echo " Envoy Gateway POC — setup"
@@ -759,6 +789,21 @@ setup() {
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_SDS_GATEWAY}" 300 || return 1
     wait_for_envoy_proxy_ready "${POC_SDS_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_SDS_ROUTE}" 180 || return 1
+
+    # The PROXY protocol and header cases have Gateways of their own:
+    # a listener that speaks the PROXY protocol cannot serve the
+    # ordinary HTTP requests of the other cases, and the header
+    # settings belong to a listener, not to a route.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_PROXY_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_PROXY_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_PROXY_ROUTE}" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_PROXY_OPT_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_PROXY_OPT_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_PROXY_OPT_ROUTE}" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_HEADERS_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_HEADERS_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_HEADERS_ROUTE}" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_HEADERS_HOST_ROUTE}" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -1351,6 +1396,173 @@ case_csrf() {
     fi
 
     echo "only mutating requests from a foreign origin are refused"
+}
+
+# Send a request to a listener that speaks the PROXY protocol.
+#
+# A layer-4 load balancer in front of Envoy writes a PROXY header
+# before the HTTP request; Envoy reads the client address from it and
+# puts that address into X-Forwarded-For. socat is the tool for it:
+# the payload is a PROXY header followed by an ordinary HTTP request.
+#
+# Usage: proxy_protocol_request <host> <port> <client-ip> <path> [no-proxy]
+proxy_protocol_request() {
+    local host="$1" port="$2" client_ip="$3" path="$4" mode="${5:-proxy}"
+    local payload=""
+    if [ "${mode}" != "no-proxy" ]; then
+        # PROXY TCP4 <client-ip> <proxy-ip> <client-port> <proxy-port>
+        payload="PROXY TCP4 ${client_ip} 10.96.0.1 12345 ${port}\r\n"
+    fi
+    payload="${payload}GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n"
+    kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
+        sh -c "printf '${payload}' | socat -T5 - TCP:${host}:${port}" 2>&1
+}
+
+# The downstream PROXY protocol: the gateway *reads* a PROXY header and
+# takes the client address from it.
+#
+# T53 covers the other direction (the gateway writes a PROXY header
+# towards the backend). Here the load balancer in front of Envoy writes
+# one, so the address the backend sees is the one in that header — not
+# the address of the pod the request came from.
+case_proxy_protocol_downstream() {
+    local url opt_url out
+
+    url="$(gateway_service_url_for "${POC_PROXY_GATEWAY}" "${POC_PROXY_PORT}")" || { echo "gateway service not found"; return 1; }
+    opt_url="$(gateway_service_url_for "${POC_PROXY_OPT_GATEWAY}" "${POC_PROXY_OPT_PORT}")" || { echo "gateway service not found"; return 1; }
+
+    # A request with a PROXY header is served, and the address in that
+    # header is the one the backend sees.
+    out="$(proxy_protocol_request "${url#http://}" "${POC_PROXY_PORT}" 192.0.2.10 /proxydown)"
+    echo "response: $(printf '%s' "${out}" | tr '\r\n' '  ')"
+    if ! grep -q "HTTP/1.1 200" <<<"${out}"; then
+        echo "expected 200 for a request with a PROXY header"
+        return 1
+    fi
+    if ! grep -q "xff=192.0.2.10" <<<"${out}"; then
+        echo "the client address from the PROXY header did not reach the backend"
+        return 1
+    fi
+
+    # The same listener refuses a request without a PROXY header: the
+    # connection is closed before it becomes an HTTP request, so the
+    # client sees an empty reply instead of a response.
+    gw_request "${url}/proxydown" || true
+    echo "without a PROXY header: code=${REQ_CODE} error=${REQ_ERROR}"
+    if [ "${REQ_CODE}" = "200" ]; then
+        echo "expected the listener to refuse a request without a PROXY header"
+        return 1
+    fi
+
+    # The listener that takes the PROXY header as optional serves both
+    # kinds of connection.
+    gw_request "${opt_url}/proxydown-opt" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for a request without a PROXY header on the optional listener, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    out="$(proxy_protocol_request "${opt_url#http://}" "${POC_PROXY_OPT_PORT}" 192.0.2.11 /proxydown-opt)"
+    if ! grep -q "HTTP/1.1 200" <<<"${out}"; then
+        echo "expected 200 for a request with a PROXY header on the optional listener"
+        return 1
+    fi
+    if ! grep -q "xff=192.0.2.11" <<<"${out}"; then
+        echo "the client address from the PROXY header did not reach the backend"
+        return 1
+    fi
+
+    echo "the PROXY header decides the client address, and it is required on one listener"
+}
+
+# The request header settings of a ClientTrafficPolicy.
+#
+# Every setting is compared against the listener that does *not* have
+# it: the main Gateway keeps the defaults (underscores rejected, the
+# client's X-Request-ID replaced, no x-envoy-* headers, 60 KiB of
+# request headers), so each assertion says what the default is and
+# what the policy changes.
+case_client_traffic_policy_headers() {
+    local url main_url headers big
+
+    url="$(gateway_service_url_for "${POC_HEADERS_GATEWAY}" "${POC_HEADERS_PORT}")" || { echo "gateway service not found"; return 1; }
+    main_url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # A header whose name contains an underscore: refused by default
+    # (400), passed on when the listener is told to allow it.
+    gw_request "${url}/hdrs" -H "x_poc_under: hello" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for a request with an underscored header, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "under=hello" <<<"${REQ_BODY}"; then
+        echo "the underscored header did not reach the backend: ${REQ_BODY}"
+        return 1
+    fi
+
+    gw_request "${main_url}/rewrite" -H "x_poc_under: hello" || true
+    if [ "${REQ_CODE}" != "400" ]; then
+        echo "expected 400 for an underscored header on the default listener, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # X-Request-ID: kept when the policy says so, replaced by a fresh
+    # UUID otherwise.
+    gw_request "${url}/hdrs" -H "X-Request-ID: poc-req-42" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for a request with an X-Request-ID, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "reqid=poc-req-42" <<<"${REQ_BODY}"; then
+        echo "the X-Request-ID was not kept: ${REQ_BODY}"
+        return 1
+    fi
+
+    gw_request "${main_url}/rewrite" -H "X-Request-ID: poc-req-42" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for a request with an X-Request-ID, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if grep -q "reqid=poc-req-42" <<<"${REQ_BODY}"; then
+        echo "the default listener kept the client's X-Request-ID, expected a generated one"
+        return 1
+    fi
+
+    # Envoy's own x-envoy-* headers are suppressed by default.
+    headers="$(gw_response_headers "${url}/hdrs")"
+    if ! grep -qiE "^x-envoy-upstream-service-time:[[:space:]]*[0-9]" <<<"${headers}"; then
+        echo "expected an x-envoy-upstream-service-time response header"
+        return 1
+    fi
+    headers="$(gw_response_headers "${main_url}/rewrite")"
+    if grep -qiE "^x-envoy-upstream-service-time:[[:space:]]*[0-9]" <<<"${headers}"; then
+        echo "the default listener added x-envoy-upstream-service-time, expected it to be suppressed"
+        return 1
+    fi
+
+    # "example.com." is "example.com" — the route only answers to that
+    # host name, so a 404 would mean the dot was not stripped.
+    gw_request "${url}/hdrs" -H "Host: example.com." || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for a host with a trailing dot, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # Too much request header: 431 (not 400, not 413).
+    big="$(printf '%4096s' '' | tr ' ' 'x')"
+    gw_request "${url}/hdrs" -H "x-poc-big: ${big}" || true
+    if [ "${REQ_CODE}" != "431" ]; then
+        echo "expected 431 for 4 KiB of request headers, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    gw_request "${main_url}/rewrite" -H "x-poc-big: ${big}" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for 4 KiB of request headers on the default listener, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    echo "underscores, request ids, envoy headers, host dots and header limits all behave"
 }
 
 # CORS, enforced by an Envoy Gateway SecurityPolicy.
@@ -3605,6 +3817,8 @@ validate() {
     run_case "T71 authorization rules (SecurityPolicy)" case_authorization
     run_case "T72 CSRF protection (SecurityPolicy)" case_csrf
     run_case "T82 loopback Host denied (DynamicResolver)" case_dynamic_resolver_loopback_deny
+    run_case "T73 downstream PROXY protocol (ClientTrafficPolicy)" case_proxy_protocol_downstream
+    run_case "T74 request header handling (ClientTrafficPolicy)" case_client_traffic_policy_headers
 
     echo
     echo "=========================================="

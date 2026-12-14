@@ -127,6 +127,13 @@ data:
         listen 8080;
         server_name _;
 
+        # nginx drops request headers whose names contain an underscore
+        # ("underscores_in_headers off" is the default), so the header
+        # the underscore case of T74 sends would never reach the
+        # backend. Turn it on: whether the gateway passes such a header
+        # on is exactly what that case is about.
+        underscores_in_headers on;
+
         location / {
             default_type text/plain;
             # x-backend-secret exists so the response-header-modifier
@@ -147,7 +154,11 @@ data:
             # the API key client id (x-api-client) and the JWT sub
             # claim (x-jwt-sub). Each policy gets a header of its own:
             # see 69-api-key-auth.yaml and 70-jwt-auth.yaml.
-            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for injected=$http_x_poc_injected client=$http_x_api_client jwt=$http_x_jwt_sub\n";
+            # under= is a header whose name contains an underscore
+            # (x-poc-under) and reqid= is the X-Request-ID the gateway
+            # handed to the backend — both belong to the header case
+            # (74-client-traffic-policy-headers.yaml).
+            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for injected=$http_x_poc_injected client=$http_x_api_client jwt=$http_x_jwt_sub under=$http_x_poc_under reqid=$http_x_request_id\n";
         }
     }
 ---
