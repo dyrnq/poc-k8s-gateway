@@ -102,67 +102,89 @@ gateway_dump_failure() {
     # The proxy fleet lives in the namespace where Envoy Gateway put its
     # infrastructure (the controller namespace by default), which is not
     # necessarily the namespace of the Gateway — look in both.
-    local envoy_ns="" envoy_pods="" pod ns
-    for ns in "$ns" "$eg_ns"; do
-        envoy_pods="$(kubectl -n "$ns" get pods \
-            -l gateway.envoyproxy.io/owning-gateway-name="$gw" \
-            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
-        if [ -n "$envoy_pods" ]; then
-            envoy_ns="$ns"
-            break
-        fi
-    done
+    #
+    # Every Gateway gets a fleet of its own, and the case that failed
+    # may well be about a Gateway other than the main one (the PROXY
+    # protocol listener, the SDS listener), so all the fleets are
+    # dumped, not only the one of the Gateway under test.
+    #
     # Envoy's access log is written through a buffered file sink, so the
     # last requests can still be sitting in the buffer when the dump
     # runs. Give it a moment and then take everything the pod has.
     sleep 5
-    for pod in $envoy_pods; do
-        _dump "envoy-${pod}.log" kubectl -n "$envoy_ns" logs "$pod" -c envoy --tail=-1
+    local fleet_rows="" row_ns row_gw row_pod
+    for row_ns in "$ns" "$eg_ns"; do
+        fleet_rows="${fleet_rows}$(kubectl -n "$row_ns" get pods \
+            -l gateway.envoyproxy.io/owning-gateway-name \
+            -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.labels.gateway\.envoyproxy\.io/owning-gateway-name}{" "}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+"
     done
+    while read -r row_ns row_gw row_pod; do
+        [ -n "${row_pod:-}" ] || continue
+        _dump "envoy-${row_pod}.log" kubectl -n "$row_ns" logs "$row_pod" -c envoy --tail=-1
+    done <<< "$fleet_rows"
 
     # The SDS case has a proxy fleet of its own, with the SDS server
     # running next to Envoy. Its log says whether the server came up
     # and whether it rotated the certificate; Envoy's log says whether
     # it could fetch the certificate at all.
-    local sds_gw="${POC_SDS_GATEWAY:-eg-poc-sds}" sds_ns="" sds_pods=""
-    for ns in "$ns" "$eg_ns"; do
-        sds_pods="$(kubectl -n "$ns" get pods \
-            -l gateway.envoyproxy.io/owning-gateway-name="$sds_gw" \
-            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
-        if [ -n "$sds_pods" ]; then
-            sds_ns="$ns"
-            break
-        fi
-    done
-    for pod in $sds_pods; do
-        _dump "envoy-${pod}.log" kubectl -n "$sds_ns" logs "$pod" -c envoy --tail=-1
-        _dump "sds-server-${pod}.log" kubectl -n "$sds_ns" logs "$pod" -c sds-server --tail=-1
-    done
+    local sds_gw="${POC_SDS_GATEWAY:-eg-poc-sds}"
+    while read -r row_ns row_gw row_pod; do
+        [ "${row_gw:-}" = "$sds_gw" ] || continue
+        _dump "sds-server-${row_pod}.log" kubectl -n "$row_ns" logs "$row_pod" -c sds-server --tail=-1
+    done <<< "$fleet_rows"
 
     # Envoy's own view of the configuration it was given (routes,
-    # clusters, listeners). Fetched through the admin endpoint via a
-    # port-forward so no in-container tooling is required.
-    local envoy_pod
-    envoy_pod="$(echo "$envoy_pods" | awk '{print $1}')"
-    if [ -n "$envoy_pod" ]; then
-        echo
-        echo "=== envoy-config-dump.json ==="
-        kubectl -n "$envoy_ns" port-forward "pod/${envoy_pod}" 19000:19000 >/dev/null 2>&1 &
-        local pf_pid=$!
-        sleep 3
-        # include_eds adds the resolved endpoints of every cluster —
-        # without them a post-mortem cannot tell which pod a route
-        # actually pointed at.
-        curl -fsS --max-time 20 "http://127.0.0.1:19000/config_dump?include_eds" \
-            > "${out_dir}/envoy-config-dump.json" 2>&1 || true
-        head -c 20000 "${out_dir}/envoy-config-dump.json" 2>/dev/null
-        kill "$pf_pid" >/dev/null 2>&1 || true
-        wait "$pf_pid" >/dev/null 2>&1 || true
-    fi
+    # clusters, listeners). One file per Gateway: every Gateway has a
+    # fleet of its own, with a configuration of its own.
+    local seen_gws="" port=19000
+    while read -r row_ns row_gw row_pod; do
+        [ -n "${row_pod:-}" ] || continue
+        case " ${seen_gws} " in *" ${row_gw} "*) continue ;; esac
+        seen_gws="${seen_gws} ${row_gw}"
+        _envoy_config_dump "$row_ns" "$row_pod" "$row_gw" "$gw" "$out_dir" "$port"
+        port=$((port + 1))
+    done <<< "$fleet_rows"
 
     echo
     echo "=== dump written to ${out_dir} ==="
     ls -la "$out_dir"
+}
+
+# Envoy's own view of the configuration it was given (routes, clusters,
+# listeners). Fetched through the admin endpoint via a port-forward so
+# no in-container tooling is required.
+#
+# Usage: _envoy_config_dump <namespace> <pod> <gateway> <main-gateway> <out_dir> <local-port>
+_envoy_config_dump() {
+    local pod_ns="$1" pod="$2" gw="$3" main_gw="$4" out_dir="$5" port="$6"
+    local file="envoy-config-dump-${gw}.json"
+    # The Gateway under test keeps the historic file name.
+    if [ "${gw}" = "${main_gw}" ]; then
+        file="envoy-config-dump.json"
+    fi
+    echo
+    echo "=== ${file} ==="
+    kubectl -n "$pod_ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
+    local pf_pid=$!
+    local i
+    for i in $(seq 1 20); do
+        # The probe runs in a subshell: bash reports a refused
+        # connection itself, and that message would show up in the log
+        # every time — the port-forward is simply not up yet.
+        if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+            break
+        fi
+        sleep 1
+    done
+    # include_eds adds the resolved endpoints of every cluster —
+    # without them a post-mortem cannot tell which pod a route
+    # actually pointed at.
+    curl -fsS --max-time 20 "http://127.0.0.1:${port}/config_dump?include_eds" \
+        > "${out_dir}/${file}" 2>&1 || true
+    head -c 20000 "${out_dir}/${file}" 2>/dev/null
+    kill "$pf_pid" >/dev/null 2>&1 || true
+    wait "$pf_pid" >/dev/null 2>&1 || true
 }
 
 # Direct invocation dispatch (when not sourced).

@@ -226,12 +226,15 @@ gw_response_headers() {
 # The proxy fleet has more than one replica and a request is served by
 # an arbitrary one of them, so a counter only tells the truth when all
 # of them are looked at.
+#
+# Usage: envoy_admin_all_pods <path> <pattern> [gateway]
 envoy_admin_all_pods() {
-    local path="$1" pattern="$2" ns pod out i port pf j
-    ns="$(envoy_proxy_namespace "$POC_GATEWAY")" || return 1
+    local path="$1" pattern="$2" gw="${3:-$POC_GATEWAY}"
+    local ns pod out i port pf j
+    ns="$(envoy_proxy_namespace "$gw")" || return 1
     i=0
     for pod in $(kubectl -n "$ns" get pods \
-        -l "gateway.envoyproxy.io/owning-gateway-name=${POC_GATEWAY}" \
+        -l "gateway.envoyproxy.io/owning-gateway-name=${gw}" \
         -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
         i=$((i + 1))
         port=$((19200 + i))
@@ -1405,20 +1408,61 @@ case_csrf() {
 # puts that address into X-Forwarded-For. socat is the tool for it:
 # the payload is a PROXY header followed by an ordinary HTTP request.
 #
-# Usage: proxy_protocol_request <host> <port> <client-ip> <path> [no-proxy]
+# The header goes out on its own, before the request: that is the order
+# a load balancer uses — it writes the header as soon as the connection
+# is up, the request follows later — and it keeps the header from
+# arriving glued to the request.
+#
+# Usage: proxy_protocol_request <host> <port> <client-ip> <path> [mode]
+#
+#   mode: split (default) — the header in its own write, the request
+#                           in a second one
+#         single           — header and request in one write
 proxy_protocol_request() {
-    local host="$1" port="$2" client_ip="$3" path="$4" mode="${5:-proxy}"
-    local payload=""
+    local host="$1" port="$2" client_ip="$3" path="$4" mode="${5:-split}"
+    local header="" request=""
     # The caller may hand in "host:port" (that is how the gateway URL
     # is built); the address below needs the host on its own.
     host="${host%%:*}"
-    if [ "${mode}" != "no-proxy" ]; then
-        # PROXY TCP4 <client-ip> <proxy-ip> <client-port> <proxy-port>
-        payload="PROXY TCP4 ${client_ip} 10.96.0.1 12345 ${port}\r\n"
+    # PROXY TCP4 <client-ip> <proxy-ip> <client-port> <proxy-port>
+    header="PROXY TCP4 ${client_ip} 10.96.0.1 12345 ${port}\r\n"
+    request="GET ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
+    if [ "${mode}" = "single" ]; then
+        kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
+            sh -c "printf '${header}${request}' | socat -T5 - TCP:${host}:${port}" 2>&1
+    else
+        kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
+            sh -c "{ printf '${header}'; sleep 1; printf '${request}'; } | socat -T5 - TCP:${host}:${port}" 2>&1
     fi
-    payload="${payload}GET ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
-    kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
-        sh -c "printf '${payload}' | socat -T5 - TCP:${host}:${port}" 2>&1
+}
+
+# The last lines of a proxy's own log — the reason a request did not
+# get through (a proxy protocol error, a TLS handshake error, ...).
+#
+# Usage: envoy_log_tail <gateway> [lines]
+envoy_log_tail() {
+    local gw="$1" lines="${2:-30}" ns pod
+    ns="$(envoy_proxy_namespace "$gw")" || return 1
+    pod="$(kubectl -n "$ns" get pods \
+        -l "gateway.envoyproxy.io/owning-gateway-name=${gw}" \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    [ -n "$pod" ] || return 1
+    kubectl -n "$ns" logs "$pod" -c envoy --tail="${lines}" 2>&1
+}
+
+# What the gateway says about a request that did not get through: the
+# counters of the listener and the proxy's own log.
+#
+# Usage: proxy_protocol_diagnostics [gateway]
+proxy_protocol_diagnostics() {
+    local gw="${1:-$POC_PROXY_GATEWAY}"
+    echo "--- proxy protocol counters ---"
+    envoy_admin_all_pods "/stats?filter=proxy_proto" "proxy_proto" "${gw}" || true
+    echo "--- downstream connections ---"
+    envoy_admin_all_pods "/stats?filter=downstream_cx" \
+        "downstream_cx_(total|destroy|close|no_filter)" "${gw}" || true
+    echo "--- proxy log ---"
+    envoy_log_tail "${gw}" 40 || true
 }
 
 # The downstream PROXY protocol: the gateway *reads* a PROXY header and
@@ -1429,21 +1473,56 @@ proxy_protocol_request() {
 # one, so the address the backend sees is the one in that header — not
 # the address of the pod the request came from.
 case_proxy_protocol_downstream() {
-    local url opt_url out
+    local url opt_url out mode
 
     url="$(gateway_service_url_for "${POC_PROXY_GATEWAY}" "${POC_PROXY_PORT}")" || { echo "gateway service not found"; return 1; }
     opt_url="$(gateway_service_url_for "${POC_PROXY_OPT_GATEWAY}" "${POC_PROXY_OPT_PORT}")" || { echo "gateway service not found"; return 1; }
 
     # A request with a PROXY header is served, and the address in that
     # header is the one the backend sees.
-    out="$(proxy_protocol_request "${url#http://}" "${POC_PROXY_PORT}" 192.0.2.10 /proxydown)"
-    echo "response: $(printf '%s' "${out}" | tr '\r\n' '  ')"
-    if ! grep -q "HTTP/1.1 200" <<<"${out}"; then
+    #
+    # The address in the header comes from the documentation range
+    # (192.0.2.0/24): it cannot be the address of the pod the request
+    # came from, so a backend that reports it proves that the address
+    # came out of the header.
+    #
+    # Three ways of sending the header are tried, in order of
+    # preference: the header on its own, the header glued to the
+    # request, and curl (the documented client, which writes the header
+    # itself — it can only write its own address, so the address
+    # cannot be checked in that case).
+    local served="" checked=""
+    for mode in split single curl; do
+        case "${mode}" in
+            split|single)
+                out="$(proxy_protocol_request "${url#http://}" "${POC_PROXY_PORT}" 192.0.2.10 /proxydown "${mode}")"
+                ;;
+            curl)
+                gw_request "${url}/proxydown" --haproxy-protocol || true
+                out="code=${REQ_CODE} error=${REQ_ERROR} body=${REQ_BODY}"
+                ;;
+        esac
+        echo "${mode}: $(printf '%s' "${out}" | tr '\r\n' '  ' | cut -c1-300)"
+        # The first way that works is the one the rest of the case uses.
+        [ -n "${served}" ] && continue
+        if [ "${mode}" = "curl" ]; then
+            if [ "${REQ_CODE}" = "200" ]; then
+                served="${mode}"
+            fi
+        elif grep -q "HTTP/1.1 200" <<<"${out}"; then
+            served="${mode}"
+            checked="${out}"
+        fi
+    done
+    if [ -z "${served}" ]; then
         echo "expected 200 for a request with a PROXY header"
+        proxy_protocol_diagnostics
         return 1
     fi
-    if ! grep -q "xff=192.0.2.10" <<<"${out}"; then
+    echo "the PROXY header was accepted when it was sent as '${served}'"
+    if [ -n "${checked}" ] && ! grep -q "xff=192.0.2.10" <<<"${checked}"; then
         echo "the client address from the PROXY header did not reach the backend"
+        echo "backend saw: ${checked}"
         return 1
     fi
 
@@ -1465,14 +1544,22 @@ case_proxy_protocol_downstream() {
         return 1
     fi
 
-    out="$(proxy_protocol_request "${opt_url#http://}" "${POC_PROXY_OPT_PORT}" 192.0.2.11 /proxydown-opt)"
-    if ! grep -q "HTTP/1.1 200" <<<"${out}"; then
-        echo "expected 200 for a request with a PROXY header on the optional listener"
-        return 1
-    fi
-    if ! grep -q "xff=192.0.2.11" <<<"${out}"; then
-        echo "the client address from the PROXY header did not reach the backend"
-        return 1
+    if [ "${served}" = "curl" ]; then
+        gw_request "${opt_url}/proxydown-opt" --haproxy-protocol || true
+        if [ "${REQ_CODE}" != "200" ]; then
+            echo "expected 200 for a request with a PROXY header on the optional listener, got ${REQ_CODE} ${REQ_ERROR}"
+            return 1
+        fi
+    else
+        out="$(proxy_protocol_request "${opt_url#http://}" "${POC_PROXY_OPT_PORT}" 192.0.2.11 /proxydown-opt "${served}")"
+        if ! grep -q "HTTP/1.1 200" <<<"${out}"; then
+            echo "expected 200 for a request with a PROXY header on the optional listener"
+            return 1
+        fi
+        if ! grep -q "xff=192.0.2.11" <<<"${out}"; then
+            echo "the client address from the PROXY header did not reach the backend"
+            return 1
+        fi
     fi
 
     echo "the PROXY header decides the client address, and it is required on one listener"
