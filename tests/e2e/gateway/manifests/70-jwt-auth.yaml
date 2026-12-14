@@ -1,0 +1,59 @@
+# JWT authentication via an Envoy Gateway SecurityPolicy.
+#
+# The signature is verified against a JWKS held in a ConfigMap
+# (localJWKS) — there is no JWKS server to fetch and nothing to reach
+# over the network.
+#
+# The ConfigMap holds a public key, but it is generated at test time
+# together with the key that signed the token, so the repository keeps
+# no key material at all.
+#
+# The claim "sub" is forwarded to the backend as "x-probe" — the
+# header the echo-hdr backend already reflects — so the test can
+# assert that the claim really was extracted and not just that the
+# token was accepted.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-jwt
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /jwt
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-jwt
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-jwt
+  jwt:
+    providers:
+      - name: poc
+        issuer: https://poc.issuer.local
+        audiences:
+          - poc-audience
+        localJWKS:
+          type: ValueRef
+          valueRef:
+            group: ""
+            kind: ConfigMap
+            name: eg-poc-jwks
+        claimToHeaders:
+          - header: x-probe
+            claim: sub

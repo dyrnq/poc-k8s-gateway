@@ -139,9 +139,11 @@ data:
             # lookup= does the same for the answer the Lua filter got
             # from the lookup service (see 45-lua-backend.yaml),
             # extproc= for the header the external processor added,
-            # xff= for the forwarded-for header as it arrived, and
-            # injected= for the credential the gateway added.
-            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for injected=$http_x_poc_injected\n";
+            # xff= for the forwarded-for header as it arrived,
+            # injected= for the credential the gateway added, and
+            # apikey= for the API key the client sent — empty when the
+            # gateway stripped it before forwarding the request.
+            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for injected=$http_x_poc_injected\n";
         }
     }
 ---

@@ -1,0 +1,139 @@
+# External processing (extProc) when the processor is not there.
+#
+# Two routes, one policy each, both pointing at the same processor as
+# the extProc case (46-extproc.yaml):
+#
+#   /extproc-failopen   — failOpen: true    → the request goes through
+#   /extproc-failclosed — statusOnError: 503 → the request is blocked
+#
+# The processor is scaled away while the case runs, so the difference
+# between the two policies is what the case measures: one route keeps
+# serving, the other one does not.
+#
+# The processor speaks TLS, so the BackendTLSPolicy of the extProc
+# case covers these clusters too — it targets the Service, not the
+# route.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-extproc-failopen
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /extproc-failopen
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-extproc-failopen
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-extproc-failopen
+  extProc:
+    - backendRefs:
+        - name: grpc-ext-proc
+          port: 9002
+      # The processor cannot be reached → the request goes through
+      # without it. The counterpart of this policy is the one below.
+      failOpen: true
+      backendSettings:
+        healthCheck:
+          active:
+            type: GRPC
+            grpc:
+              service: envoy.service.ext_proc.v3.ExternalProcessor
+            interval: 5s
+            timeout: 1s
+            unhealthyThreshold: 3
+            healthyThreshold: 1
+      processingMode:
+        request:
+          attributes:
+            - xds.route_name
+        response:
+          attributes:
+            - xds.route_name
+            - request.path
+      # The example emits dynamic metadata; without these namespaces
+      # Envoy would reject what it sends back.
+      metadata:
+        accessibleNamespaces:
+          - io.envoyproxy.gateway.e2e
+        writableNamespaces:
+          - io.envoyproxy.gateway.e2e
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-extproc-failclosed
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /extproc-failclosed
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-extproc-failclosed
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-extproc-failclosed
+  extProc:
+    - backendRefs:
+        - name: grpc-ext-proc
+          port: 9002
+      # The processor cannot be reached → the request is answered with
+      # this status instead of being forwarded to the backend.
+      statusOnError: 503
+      backendSettings:
+        healthCheck:
+          active:
+            type: GRPC
+            grpc:
+              service: envoy.service.ext_proc.v3.ExternalProcessor
+            interval: 5s
+            timeout: 1s
+            unhealthyThreshold: 3
+            healthyThreshold: 1
+      processingMode:
+        request:
+          attributes:
+            - xds.route_name
+        response:
+          attributes:
+            - xds.route_name
+            - request.path
+      # The example emits dynamic metadata; without these namespaces
+      # Envoy would reject what it sends back.
+      metadata:
+        accessibleNamespaces:
+          - io.envoyproxy.gateway.e2e
+        writableNamespaces:
+          - io.envoyproxy.gateway.e2e

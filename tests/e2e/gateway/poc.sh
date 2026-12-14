@@ -78,7 +78,25 @@ POC_BASIC_AUTH_SECRET="${POC_BASIC_AUTH_SECRET:-eg-poc-htpasswd}"
 # directly — that separates "the backend rejects the handshake" from
 # "the gateway does not present the client certificate".
 POC_MTLS_CERT_DIR="${POC_MTLS_CERT_DIR:-/tmp/eg-poc-mtls-certs}"
+# The API key client of the apiKeyAuth case. The Secret holds one
+# entry per client: the key is the client id, the value is the API
+# key.
+POC_API_KEY_CLIENT="${POC_API_KEY_CLIENT:-poc-client}"
+# Where the JWT material of the jwt case is kept on the runner: the
+# signing keys, the JWKS and the tokens. The keys are credentials, so
+# they are generated at test time and never committed.
+POC_JWT_DIR="${POC_JWT_DIR:-/tmp/eg-poc-jwt}"
+POC_JWT_KEY_ID="${POC_JWT_KEY_ID:-poc-jwt-key}"
+POC_JWT_ISSUER="${POC_JWT_ISSUER:-https://poc.issuer.local}"
+POC_JWT_AUDIENCE="${POC_JWT_AUDIENCE:-poc-audience}"
+POC_JWT_SUBJECT="${POC_JWT_SUBJECT:-poc-subject}"
 EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
+
+# Filled in by the setup phase: the API key and the two JWT tokens of
+# the authentication cases.
+POC_API_KEY=""
+POC_JWT_TOKEN=""
+POC_JWT_BAD_TOKEN=""
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFESTS_DIR="${SCRIPT_DIR}/manifests"
@@ -512,6 +530,107 @@ setup_injected_credential() {
     echo "secret eg-poc-injected-credential created"
 }
 
+# The API key of the apiKeyAuth case.
+#
+# Envoy Gateway expects an Opaque Secret whose keys are the client
+# ids and whose values are the API keys — one entry per client. The
+# key is generated here so that no credential material lives in the
+# repository.
+setup_api_key_secret() {
+    local value
+    value="$(openssl rand -hex 16)"
+    kubectl -n "$POC_NAMESPACE" create secret generic eg-poc-apikey \
+        --from-literal="${POC_API_KEY_CLIENT}=${value}" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
+        echo "::error::failed to create the API key secret"
+        return 1
+    }
+    POC_API_KEY="${value}"
+    echo "secret eg-poc-apikey created"
+}
+
+# base64url, without the padding.
+#
+# "base64 -w0" keeps the output on one line: a wrapped signature would
+# be a broken JWT.
+b64url() {
+    base64 -w0 | tr '+/' '-_' | tr -d '='
+}
+
+# Sign a JWT with an RSA key.
+#
+# The header carries the key id, so the gateway picks the matching key
+# out of the JWKS.
+sign_jwt() {
+    local key="$1" header payload now sig
+    now="$(date +%s)"
+    header="$(printf '{"alg":"RS256","typ":"JWT","kid":"%s"}' "${POC_JWT_KEY_ID}" | b64url)"
+    payload="$(printf '{"iss":"%s","sub":"%s","aud":"%s","iat":%s,"exp":%s}' \
+        "${POC_JWT_ISSUER}" "${POC_JWT_SUBJECT}" "${POC_JWT_AUDIENCE}" \
+        "${now}" "$((now + 3600))" | b64url)"
+    sig="$(printf '%s' "${header}.${payload}" |
+        openssl dgst -sha256 -sign "${key}" -binary | b64url)"
+    printf '%s.%s.%s' "${header}" "${payload}" "${sig}"
+}
+
+# The JWT material of the jwt case: a key pair, the JWKS that goes
+# with it (a ConfigMap the SecurityPolicy points at) and a token
+# signed with the key.
+#
+# The second key signs the "wrong signature" token. It carries the
+# same key id, so the gateway finds the key in the JWKS and it is the
+# signature check itself that fails.
+setup_jwt_material() {
+    local dir="${POC_JWT_DIR}" modulus n jwks
+    rm -rf "${dir}"
+    mkdir -p "${dir}" || return 1
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "::error::python3 is needed to build the JWKS"
+        return 1
+    fi
+
+    if ! openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+        -out "${dir}/key.pem" >/dev/null 2>&1; then
+        echo "::error::openssl failed to create the JWT signing key"
+        return 1
+    fi
+    if ! openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+        -out "${dir}/other.pem" >/dev/null 2>&1; then
+        echo "::error::openssl failed to create the second JWT key"
+        return 1
+    fi
+
+    # The JWKS carries the modulus of the public key: openssl prints
+    # it as hex, the JWKS wants it base64url encoded.
+    modulus="$(openssl rsa -in "${dir}/key.pem" -noout -modulus 2>/dev/null)" || {
+        echo "::error::could not read the modulus of the JWT key"
+        return 1
+    }
+    modulus="${modulus#Modulus=}"
+    n="$(printf '%s' "${modulus}" | python3 -c '
+import base64, binascii, sys
+sys.stdout.write(base64.urlsafe_b64encode(binascii.unhexlify(sys.stdin.read())).decode().rstrip("="))
+')" || {
+        echo "::error::could not encode the modulus for the JWKS"
+        return 1
+    }
+
+    jwks="$(printf '{"keys":[{"alg":"RS256","e":"AQAB","key_ops":["verify"],"kty":"RSA","n":"%s","use":"sig","kid":"%s"}]}' \
+        "${n}" "${POC_JWT_KEY_ID}")"
+
+    kubectl -n "$POC_NAMESPACE" create configmap eg-poc-jwks \
+        --from-literal="jwks=${jwks}" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || {
+        echo "::error::failed to create the JWKS configmap"
+        return 1
+    }
+
+    POC_JWT_TOKEN="$(sign_jwt "${dir}/key.pem")"
+    POC_JWT_BAD_TOKEN="$(sign_jwt "${dir}/other.pem")"
+    echo "configmap eg-poc-jwks and the JWT tokens created"
+}
+
 # Wait until every workload of the POC is ready.
 wait_for_workloads() {
     local rc=0
@@ -612,6 +731,11 @@ setup() {
     setup_basic_auth_secret || return 1
     setup_injected_credential || return 1
     setup_mtls_certs || return 1
+    # The API key and the JWT material: both are credentials, both are
+    # needed before the manifests go in — the policies reference the
+    # Secret and the ConfigMap they end up in.
+    setup_api_key_secret || return 1
+    setup_jwt_material || return 1
 
     echo "=== applying manifests ==="
     apply_manifests || return 1
@@ -1013,6 +1137,88 @@ case_basic_auth() {
         return 1
     fi
     echo "basic auth enforced, ${POC_BASIC_AUTH_USER} forwarded to the backend"
+}
+
+# API key authentication, enforced by an Envoy Gateway SecurityPolicy.
+#
+# The credentials live in an Opaque Secret: one entry per client, the
+# key is the client id and the value is the API key.
+#
+# Three checks: no key and a wrong key are rejected, the right key is
+# let through — and the client id reaches the backend while the key
+# itself does not.
+case_api_key_auth() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/apikey" || true
+    if [ "$REQ_CODE" != "401" ]; then
+        echo "expected 401 without an API key, got ${REQ_CODE}"
+        return 1
+    fi
+
+    gw_request "${url}/apikey" -H "x-api-key: wrong-key" || true
+    if [ "$REQ_CODE" != "401" ]; then
+        echo "expected 401 with a wrong API key, got ${REQ_CODE}"
+        return 1
+    fi
+
+    gw_request "${url}/apikey" -H "x-api-key: ${POC_API_KEY}" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 with a valid API key, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    # The client id must reach the backend, not just pass the check.
+    if ! grep -q "probe=${POC_API_KEY_CLIENT}" <<<"$REQ_BODY"; then
+        echo "the client id was not forwarded to the backend: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    # The key must not: the backend reflects the header it received,
+    # so a key that travelled on would show up in the answer.
+    if grep -q "${POC_API_KEY}" <<<"$REQ_BODY"; then
+        echo "the API key reached the backend: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "API key enforced, ${POC_API_KEY_CLIENT} forwarded to the backend without the key"
+}
+
+# JWT authentication, enforced by an Envoy Gateway SecurityPolicy.
+#
+# The signature is verified against a JWKS in a ConfigMap (localJWKS):
+# no JWKS server, nothing to fetch over the network.
+#
+# Three checks: no token and a token signed by another key are
+# rejected, the right token is let through — and its claim reaches the
+# backend as a header.
+case_jwt_auth() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/jwt" || true
+    if [ "$REQ_CODE" != "401" ]; then
+        echo "expected 401 without a token, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # The token carries the key id of the key in the JWKS, but it was
+    # signed with another one: the signature does not match.
+    gw_request "${url}/jwt" -H "Authorization: Bearer ${POC_JWT_BAD_TOKEN}" || true
+    if [ "$REQ_CODE" != "401" ]; then
+        echo "expected 401 with a token signed by another key, got ${REQ_CODE}"
+        return 1
+    fi
+
+    gw_request "${url}/jwt" -H "Authorization: Bearer ${POC_JWT_TOKEN}" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 with a valid token, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    # The claim must reach the backend, not just pass the check.
+    if ! grep -q "probe=${POC_JWT_SUBJECT}" <<<"$REQ_BODY"; then
+        echo "the claim was not forwarded to the backend: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "JWT enforced, the sub claim reached the backend"
 }
 
 # CORS, enforced by an Envoy Gateway SecurityPolicy.
@@ -1709,6 +1915,110 @@ case_ext_proc() {
         return 1
     fi
     echo "the external processor saw the request and the response, and its changes took effect"
+}
+
+# External processing (extProc) when the processor is not there.
+#
+# Two routes, one policy each, both pointing at the same processor:
+# the fail-open policy lets the request through when the processor
+# cannot be reached, the fail-closed one answers with an error status
+# instead.
+#
+# The processor is scaled away in the middle of the case — that is the
+# only way to make "the external processor is down" happen on purpose.
+case_ext_proc_fail_open() {
+    local url i open_code open_body closed_code closed_body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # While the processor runs, both routes are served by it.
+    gw_request "${url}/extproc-failopen" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /extproc-failopen while the processor runs, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "extproc=true" <<<"$REQ_BODY"; then
+        echo "the processor did not touch the request: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    gw_request "${url}/extproc-failclosed" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /extproc-failclosed while the processor runs, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # Take the processor away.
+    if ! kubectl -n "$POC_NAMESPACE" scale deployment/grpc-ext-proc --replicas=0 >/dev/null; then
+        echo "could not scale the external processor down"
+        return 1
+    fi
+
+    # The fail-open route is answered either way, but the marker the
+    # processor sets is gone once the processor really is gone — that
+    # is how the case knows the outage reached the proxy.
+    open_code="000"
+    open_body=""
+    for i in $(seq 1 30); do
+        gw_request "${url}/extproc-failopen" || true
+        open_code="$REQ_CODE"
+        open_body="$REQ_BODY"
+        if [ "$open_code" = "200" ] && ! grep -q "extproc=true" <<<"$open_body"; then
+            break
+        fi
+        sleep 2
+    done
+
+    gw_request "${url}/extproc-failclosed" || true
+    closed_code="$REQ_CODE"
+    closed_body="$REQ_BODY"
+
+    # Put the processor back before looking at the results: a failed
+    # assertion here must not leave the cluster without it.
+    scale_ext_proc_back || true
+
+    if [ "$open_code" != "200" ]; then
+        echo "expected 200 on the fail-open route without the processor, got ${open_code}"
+        return 1
+    fi
+    # The processor really has to be gone — otherwise the case would
+    # pass on a route that was never affected by the outage.
+    if grep -q "extproc=true" <<<"$open_body"; then
+        echo "the processor was still running: the outage never reached the proxy"
+        return 1
+    fi
+    # The request really reached the backend — it was not some error
+    # page that happened to carry a 200.
+    if ! grep -q "backend=echo-hdr" <<<"$open_body"; then
+        echo "the fail-open route did not reach the backend: $(printf '%s' "$open_body" | head -1)"
+        return 1
+    fi
+
+    # The fail-closed route must be blocked.
+    case "$closed_code" in
+        5*) ;;
+        *)
+            echo "expected a 5xx on the fail-closed route without the processor, got ${closed_code}"
+            return 1
+            ;;
+    esac
+    if grep -q "backend=echo-hdr" <<<"$closed_body"; then
+        echo "the fail-closed route still reached the backend: $(printf '%s' "$closed_body" | head -1)"
+        return 1
+    fi
+    echo "without the processor the fail-open route served the request (${open_code}), the fail-closed route blocked it (${closed_code})"
+}
+
+# Put the external processor back after the fail-open case took it
+# away.
+scale_ext_proc_back() {
+    kubectl -n "$POC_NAMESPACE" scale deployment/grpc-ext-proc --replicas=1 >/dev/null || {
+        echo "::error::could not scale the external processor back up"
+        return 1
+    }
+    kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
+        deployment/grpc-ext-proc --timeout=120s >/dev/null || {
+        echo "::warning::the external processor did not come back up"
+        return 1
+    }
 }
 
 # Rate limiting — the nginx `limit_req` counterpart.
@@ -3116,6 +3426,9 @@ validate() {
     run_case "T65 StripContextPath (path regex)"      case_strip_context_path
     run_case "T66 EnvoyPatchPolicy (xDS JSON patch)"  case_envoy_patch_policy
     run_case "T67 SDS certificate from an external server" case_sds_certificate
+    run_case "T68 extProc without the processor (failOpen)" case_ext_proc_fail_open
+    run_case "T69 API key enforced (SecurityPolicy)" case_api_key_auth
+    run_case "T70 JWT enforced (SecurityPolicy)" case_jwt_auth
 
     echo
     echo "=========================================="

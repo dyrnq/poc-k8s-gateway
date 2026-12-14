@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 67 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 70 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 67 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 70 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -201,6 +201,9 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T65 | StripContextPath (path regex) | 按位置砍掉第一段，路由并不知道那一段叫什么（SCG `StripContextPath` 对标） |
 | T66 | EnvoyPatchPolicy (xDS JSON patch) | 直接改 Envoy Gateway 生成出来的 xDS：给一个专属 listener 的响应加上补丁加进去的头 |
 | T67 | SDS certificate from an external server | 证书不从 Kubernetes 来：Envoy 自己去外部 SDS 服务器取；取到的就是那台服务器手上那张，换证书不用重启代理 |
+| T68 | extProc without the processor (failOpen) | 外部处理器被下线：一条路由放行（`failOpen`），一条路由拦下（`statusOnError`） |
+| T69 | API key enforced (SecurityPolicy) | API key 认证：没带、带错都拒；带对了放行，而且只有客户端 id 到达后端，key 本身被剥掉 |
+| T70 | JWT enforced (SecurityPolicy) | JWT 认证：签名对着 ConfigMap 里的 JWKS 验（`localJWKS`，不联网取）；没带 token、拿别的 key 签的 token 都拒，对了才放行 |
 
 ---
 
@@ -316,11 +319,11 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移 | T36、T37、T41、T42 | 36、37、41、42 | 否，要开 `enableBackend` |
 | `BackendTrafficPolicy` | 后端侧策略：超时、重试、一致性哈希、健康检查、限流、熔断、故障注入、压缩、限带宽、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59 | 32、33、34、37、38、39、47、48、49、53、58、59 | 是 |
 | `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化 | T51、T52 | 51 | 是 |
-| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60 | 44、45、46、60 | 是（Lua 另需 `enableLua`） |
+| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
 | `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、访问日志格式、Prometheus 指标 | T03、T04、T05、T16、T17、T18、T26 | 20、21 | 是 |
 | `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径 | T30、T54、T55、T61、T62、T63、T65 | 30、54、55、61、62、63、65 | 是 |
-| `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证 | T28、T29、T40 | 28、29、40 | 是 |
+| `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证、API key、JWT | T28、T29、T40、T69、T70 | 28、29、40、69、70 | 是 |
 
 "清单"列是 `tests/e2e/gateway/manifests/` 下的文件名前缀。
 
@@ -526,6 +529,24 @@ EnvoyProxy 把网关 Service 设成 `type: LoadBalancer`；k3s 内置的 Service
 `/old` 之外的自签证书在 `poc.sh setup` 阶段用 `openssl` 现生成
 （CN=eg-poc.local，SAN 含 `localhost` / `v2.example.com`），**不入库**，
 避免仓库里出现私钥和将来过期的证书。
+
+### 凭据也是运行时生成
+
+basic auth 的 `.htpasswd`、注入后端的凭据、API key、JWT 的密钥对，都在
+`poc.sh setup` 阶段现生成——仓库里只有配置，没有凭据：
+
+| 凭据 | 放在哪 | 谁用 |
+|------|--------|------|
+| basic auth 的 htpasswd | Secret `eg-poc-htpasswd` | T28 |
+| 注入后端的凭据 | Secret `eg-poc-injected-credential` | T55 |
+| API key（key 是客户端 id，value 是 key 本身） | Secret `eg-poc-apikey` | T69 |
+| JWT 密钥对 | `/tmp/eg-poc-jwt`（只在 runner 上） | T70 |
+| JWKS（只有公钥） | ConfigMap `eg-poc-jwks` | T70 |
+
+T70 的 JWKS 里虽然只有公钥，但它跟私钥一起在运行时生成：只要公钥进了
+仓库，就等于把签发 token 的那把钥匙也交出去了。签名用 `openssl`，
+JWKS 里的模数用 `python3` 转成 base64url——这两步的一致性由离线单元测试
+（`tests/unit/test_jwt_helpers.sh`）守着，不用等集群。
 
 ### 访问日志与指标
 
