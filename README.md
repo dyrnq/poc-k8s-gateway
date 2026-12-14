@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 60 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 65 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -71,7 +71,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 60 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 65 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -193,6 +193,11 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T58 | bandwidth limit (BackendTrafficPolicy) | 限后端传输的带宽（nginx 的 `limit_rate` 对标） |
 | T59 | response compression (BackendTrafficPolicy) | 按客户端的 Accept-Encoding 压缩响应（nginx 的 `gzip` 对标） |
 | T60 | Wasm extension (EnvoyExtensionPolicy) | 装一个 Wasm 插件进数据面（扩展 API 里唯一有沙箱的那种） |
+| T61 | RewritePath (path regex rewrite) | 用正则改写路径：`/api/users/42` → `/v2/users/42`（SCG `RewritePath` 对标） |
+| T62 | StripPrefix (URLRewrite / regex) | 剥掉开头的一段（标准 API）或两段（正则）路径段（SCG `StripPrefix` 对标） |
+| T63 | PrefixPath (URLRewrite / regex) | 给路径换上/加上前缀（SCG `PrefixPath` 对标） |
+| T64 | SetPath (ReplaceFullPath) | 整条路径换成一个固定值，原路径一点不留（SCG `SetPath` 对标） |
+| T65 | StripContextPath (path regex) | 按位置砍掉第一段，路由并不知道那一段叫什么（SCG `StripContextPath` 对标） |
 
 ---
 
@@ -228,6 +233,45 @@ Gateway 上挂了六个 listener，每条路由用 `sectionName` **显式**指�
 ```
 
 **刻意没有兜底 `/` 规则**，这样"无匹配 → 404"才能成为一条真实断言。
+
+### 路径改写：Spring Cloud Gateway 的五个路径过滤器
+
+Spring Cloud Gateway 内置了五个路径过滤器，用来应付不同复杂度的路径处理
+需求：**RewritePath**、**StripPrefix**、**PrefixPath**、**SetPath**、
+**StripContextPath**。Envoy Gateway 这边有两套机制覆盖同一片需求。
+
+| SCG 过滤器 | SCG 写法 | Envoy Gateway 对应物 | 用例 |
+|---|---|---|---|
+| RewritePath | `RewritePath=/api/(?<rest>.*), /v2/${rest}` | `HTTPRouteFilter` 的 `urlRewrite.path`（`ReplaceRegexMatch`） | T61 |
+| StripPrefix | `StripPrefix=1` | 标准 `URLRewrite` 的 `ReplacePrefixMatch` | T62 |
+| PrefixPath | `PrefixPath=/api` | `ReplacePrefixMatch` 换前缀 / 正则改写在整条路径前面加 | T63 |
+| SetPath | `SetPath=/fixed/path` | 标准 `URLRewrite` 的 `ReplaceFullPath` | T64 |
+| StripContextPath | `StripContextPath` | `HTTPRouteFilter` 的 `ReplaceRegexMatch`（按位置砍掉第一段） | T65 |
+
+分界线在**标准 API 够不够用**：
+
+- 标准 Gateway API 的 `URLRewrite` 只有两种改写：整条路径换掉
+  （`ReplaceFullPath`）、把匹配到的前缀换成另一个（`ReplacePrefixMatch`）。
+  前缀是固定的活儿它都能干。
+- 凡是"得先看看路径长什么样才能决定"的活儿——正则替换、砍掉不知道名字的
+  第几段、在整条路径前面加东西——标准 API 表达不了，要用 Envoy Gateway 自
+  己的 `HTTPRouteFilter`（`urlRewrite.path.type: ReplaceRegexMatch`，RE2 正
+  则 + 捕获组替换）。SCG 的 `RewritePath` 正好对得上这个。
+
+T62/T63 里两种机制都露了面：剥一段前缀标准 API 就够，剥两段得上正则。
+
+两个坑：
+
+- `ReplacePrefixMatch` 换成 `/` 时，Envoy 那边是**字符串替换**匹配到的前缀，
+  网关得为"带斜杠的前缀"和"不带的"各生成一条路由。官方 conformance 用例
+  （`/strip-prefix/three` → `/three`）钉的就是这个行为，Envoy Gateway 必
+  须过它。
+- `StripContextPath` 砍掉的是**第一段**，路由并不知道它叫什么名字。T65 的
+  路由因此是条兜底路由，但**只挂在 `ctx.example.com` 这一个 hostname 上**
+  —— 否则它会把主路由"无匹配 → 404"那条断言一起吞掉。
+
+五条用例都打到 `echo-hdr`：它把收到的 path 原样反射出来，断言读到的就是
+**改写之后**的路径。T61 顺带证明查询串不受改写影响（`?page=2` 原样到后端）。
 
 ### L4：TCPRoute
 

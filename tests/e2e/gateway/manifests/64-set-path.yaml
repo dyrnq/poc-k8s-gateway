@@ -1,0 +1,34 @@
+# SetPath — the Spring Cloud Gateway filter.
+#
+# SCG's SetPath replaces the whole path with a fixed one:
+#
+#     SetPath=/fixed/path
+#
+# The standard Gateway API calls that ReplaceFullPath: the path the
+# client sent is thrown away completely, whatever came after the
+# matched prefix does not survive.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-set-path
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /set
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /fixed/path
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

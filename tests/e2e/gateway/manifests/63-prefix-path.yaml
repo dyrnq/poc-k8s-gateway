@@ -1,0 +1,67 @@
+# PrefixPath — the Spring Cloud Gateway filter.
+#
+# SCG's PrefixPath puts a prefix in front of the path before it goes
+# to the backend:
+#
+#     PrefixPath=/api
+#
+#   /pre   the SCG semantics: the whole path is kept and /api is put
+#          in front of it. The standard filter cannot express that —
+#          it only swaps the prefix it matched — so this one is
+#          Envoy Gateway's regex rewrite.
+#
+#   /pfx   the portable variant: the matched prefix is swapped for the
+#          backend's own prefix and the rest of the path is untouched.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-prefix-path
+  namespace: eg-poc
+spec:
+  urlRewrite:
+    path:
+      type: ReplaceRegexMatch
+      replaceRegexMatch:
+        pattern: '^(.*)$'
+        substitution: '/api\1'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-prefix-path
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # The whole path is kept, the prefix is put in front of it.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /pre
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: eg-poc-prefix-path
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+    # The matched prefix is swapped for the backend's own one.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /pfx
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /api
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

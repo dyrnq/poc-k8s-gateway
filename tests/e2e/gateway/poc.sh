@@ -2372,6 +2372,190 @@ case_tls_passthrough() {
 }
 
 # ---------------------------------------------------------------------------
+# Path rewriting cases
+# ---------------------------------------------------------------------------
+
+# The path filter family of Spring Cloud Gateway: RewritePath,
+# StripPrefix, PrefixPath, SetPath and StripContextPath.
+#
+# Gateway API covers the same ground with two different mechanisms:
+#
+#   * the standard URLRewrite filter (ReplaceFullPath / ReplacePrefixMatch)
+#   * Envoy Gateway's own HTTPRouteFilter (ReplaceRegexMatch)
+#
+# Which one fits depends on what the rewrite has to do — a fixed
+# prefix is standard API, anything that depends on the shape of the
+# path needs the regex.
+#
+# All five cases talk to echo-hdr, which reflects the path it was
+# called with, so the assertion reads the path *after* the rewrite.
+
+# RewritePath: rewrite the path with a regex and a capture group.
+#
+#     RewritePath=/api/(?<rest>.*), /v2/${rest}
+#
+# The standard API has no regex rewrite, so this one goes through
+# Envoy Gateway's HTTPRouteFilter (see 61-rewrite-path.yaml).
+case_rewrite_path() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/api/users/42" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /api/users/42, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/v2/users/42" <<<"$REQ_BODY"; then
+        echo "expected the backend to see path=/v2/users/42, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+
+    # The rewrite touches the path only — the query string survives.
+    gw_request "${url}/api/users?page=2" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /api/users?page=2, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/v2/users?page=2" <<<"$REQ_BODY"; then
+        echo "expected the query string to survive the rewrite, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "the path was rewritten by the regex, the query string was not"
+}
+
+# StripPrefix: drop the leading path segments.
+#
+#     StripPrefix=1
+#
+# One segment is what the standard filter manages — it replaces the
+# prefix it matched. Two segments are not possible that way, because
+# the second segment is unknown to the route.
+case_strip_prefix() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # One segment, the standard URLRewrite filter.
+    gw_request "${url}/strip1/api/users" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /strip1/api/users, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/api/users" <<<"$REQ_BODY"; then
+        echo "expected the backend to see path=/api/users, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+
+    # Two segments, the regex rewrite.
+    gw_request "${url}/strip2/tenant/api/users" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /strip2/tenant/api/users, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/api/users" <<<"$REQ_BODY"; then
+        echo "expected the backend to see path=/api/users, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "one and two leading segments were stripped"
+}
+
+# PrefixPath: put a prefix in front of the path.
+#
+#     PrefixPath=/api
+case_prefix_path() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The SCG semantics: the path is kept, /api goes in front of it.
+    gw_request "${url}/pre/users" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /pre/users, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/api/pre/users" <<<"$REQ_BODY"; then
+        echo "expected the backend to see path=/api/pre/users, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+
+    # The portable variant: the matched prefix is swapped for the
+    # backend's own one, the rest of the path is untouched.
+    gw_request "${url}/pfx/users" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /pfx/users, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/api/users" <<<"$REQ_BODY"; then
+        echo "expected the backend to see path=/api/users, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "the path got the backend's prefix in front of it"
+}
+
+# SetPath: replace the whole path with a fixed one.
+#
+#     SetPath=/fixed/path
+case_set_path() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # Nothing of the original path survives — not even the part behind
+    # the matched prefix.
+    gw_request "${url}/set/anything/deep" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /set/anything/deep, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/fixed/path" <<<"$REQ_BODY"; then
+        echo "expected the backend to see path=/fixed/path, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "the path was replaced as a whole"
+}
+
+# StripContextPath: drop the first segment of the path — the context
+# path the application is deployed under.
+#
+#     StripContextPath
+#
+# The segment goes by position, so the gateway never had to learn its
+# name: the route is a catch-all, scoped to one hostname.
+case_strip_context_path() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The context path the application is deployed under.
+    gw_request "${url}/app/users" -H "Host: ctx.example.com" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /app/users, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/users" <<<"$REQ_BODY"; then
+        echo "expected the backend to see path=/users, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+
+    # Another context path — the route does not know its name either.
+    gw_request "${url}/tenant/v1/users" -H "Host: ctx.example.com" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /tenant/v1/users, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "backend saw: $(printf '%s' "$REQ_BODY" | head -1)"
+    if ! grep -q "path=/v1/users" <<<"$REQ_BODY"; then
+        echo "expected the backend to see path=/v1/users, got: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+    echo "the first segment was stripped without the route knowing its name"
+}
+
+# ---------------------------------------------------------------------------
 # Resilience cases
 # ---------------------------------------------------------------------------
 
@@ -2623,6 +2807,11 @@ validate() {
     run_case "T58 bandwidth limit (BackendTrafficPolicy)" case_bandwidth_limit
     run_case "T59 response compression (BackendTrafficPolicy)" case_response_compression
     run_case "T60 Wasm extension (EnvoyExtensionPolicy)" case_wasm_extension
+    run_case "T61 RewritePath (path regex rewrite)"  case_rewrite_path
+    run_case "T62 StripPrefix (URLRewrite / regex)"   case_strip_prefix
+    run_case "T63 PrefixPath (URLRewrite / regex)"    case_prefix_path
+    run_case "T64 SetPath (ReplaceFullPath)"          case_set_path
+    run_case "T65 StripContextPath (path regex)"      case_strip_context_path
 
     echo
     echo "=========================================="

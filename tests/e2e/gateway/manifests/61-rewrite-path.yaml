@@ -1,0 +1,52 @@
+# RewritePath — the Spring Cloud Gateway filter.
+#
+# SCG's RewritePath rewrites the path with a regular expression:
+#
+#     RewritePath=/api/(?<rest>.*), /v2/${rest}
+#
+# The standard Gateway API has no regex rewrite: its URLRewrite filter
+# only knows ReplaceFullPath and ReplacePrefixMatch. Envoy Gateway
+# supplies the missing piece with its own HTTPRouteFilter — urlRewrite
+# with path.type ReplaceRegexMatch, an RE2 pattern plus a substitution
+# that may use the capture groups (\1 …).
+#
+# The backend is echo-hdr, which reflects the path it was called with,
+# so the assertion sees the path *after* the rewrite.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-rewrite-path
+  namespace: eg-poc
+spec:
+  urlRewrite:
+    path:
+      type: ReplaceRegexMatch
+      replaceRegexMatch:
+        pattern: '^/api/(.*)$'
+        substitution: '/v2/\1'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-rewrite-path
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: eg-poc-rewrite-path
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

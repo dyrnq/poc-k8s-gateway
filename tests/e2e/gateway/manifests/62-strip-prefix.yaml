@@ -1,0 +1,70 @@
+# StripPrefix — the Spring Cloud Gateway filter.
+#
+# SCG's StripPrefix removes N leading path segments:
+#
+#     StripPrefix=1
+#
+# Two ways to do that here, one per mechanism:
+#
+#   /strip1   the standard URLRewrite filter replaces the matched prefix
+#              with "/". This is the Gateway API way, and the official
+#              conformance suite pins it down: a request to
+#              /strip-prefix/three has to arrive at the backend as
+#              /three.
+#
+#   /strip2   two segments at once. The standard filter can only swap
+#              the prefix it matched — the second segment is unknown
+#              to it — so this one drops both with a regex.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-strip-prefix
+  namespace: eg-poc
+spec:
+  urlRewrite:
+    path:
+      type: ReplaceRegexMatch
+      replaceRegexMatch:
+        pattern: '^/strip2/[^/]+(/.*)$'
+        substitution: '\1'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-strip-prefix
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # One segment, the standard way.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /strip1
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+    # Two segments, the regex way.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /strip2
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: eg-poc-strip-prefix
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

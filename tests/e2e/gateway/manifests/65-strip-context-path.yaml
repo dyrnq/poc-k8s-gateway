@@ -1,0 +1,55 @@
+# StripContextPath — the Spring Cloud Gateway filter.
+#
+# SCG's StripContextPath drops the first segment of the path: the
+# context path an application is deployed under (the /app of
+# server.servlet.context-path, say).
+#
+#     StripContextPath
+#
+# The segment is removed by position, so the gateway does not have to
+# know its name in advance — that is what makes it different from
+# StripPrefix, where the prefix is part of the route.
+#
+# The route is a catch-all, but only for one hostname: that keeps it
+# from swallowing the paths of the other cases, and it leaves the
+# "no rule matches → 404" assertion of the main route alone.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-strip-context-path
+  namespace: eg-poc
+spec:
+  urlRewrite:
+    path:
+      type: ReplaceRegexMatch
+      replaceRegexMatch:
+        pattern: '^/[^/]+(/.*)$'
+        substitution: '\1'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-strip-context-path
+  namespace: eg-poc
+spec:
+  hostnames:
+    - ctx.example.com
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: eg-poc-strip-context-path
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
