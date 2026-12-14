@@ -3233,7 +3233,7 @@ case_lua_validation() {
     fi
     headers="$(gw_response_headers "${url_strict}/lua-strict")"
     echo "strict gateway: $(head -1 <<<"${headers}")"
-    if grep -qi "^x-poc-lua-token:" <<<"${headers}"; then
+    if grep -qi "^x-poc-lua-probe:" <<<"${headers}"; then
         echo "the script ran even though the strict validation should have refused it"
         echo "${headers}" | head -5
         return 1
@@ -3248,7 +3248,7 @@ case_lua_validation() {
     fi
     headers="$(gw_response_headers "${url_insecure}/lua-insecure")"
     echo "insecure gateway: $(head -1 <<<"${headers}")"
-    if ! grep -qi "^x-poc-lua-token:" <<<"${headers}"; then
+    if ! grep -qi "^x-poc-lua-probe:" <<<"${headers}"; then
         echo "the script did not run in the proxy"
         echo "${headers}" | head -5
         return 1
