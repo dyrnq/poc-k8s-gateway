@@ -200,7 +200,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T64 | SetPath (ReplaceFullPath) | 整条路径换成一个固定值，原路径一点不留（SCG `SetPath` 对标） |
 | T65 | StripContextPath (path regex) | 按位置砍掉第一段，路由并不知道那一段叫什么（SCG `StripContextPath` 对标） |
 | T66 | EnvoyPatchPolicy (xDS JSON patch) | 直接改 Envoy Gateway 生成出来的 xDS：给一个专属 listener 的响应加上补丁加进去的头 |
-| T67 | SDS certificate from an external server | 证书不从 Kubernetes 来：Envoy 自己去外部 SDS 服务器取；取到的就是那台服务器握的那张，换证书不用重启代理 |
+| T67 | SDS certificate from an external server | 证书不从 Kubernetes 来：Envoy 自己去外部 SDS 服务器取；取到的就是那台服务器手上那张，换证书不用重启代理 |
 
 ---
 
