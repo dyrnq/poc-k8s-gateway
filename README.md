@@ -322,11 +322,24 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 
 "清单"列是 `tests/e2e/gateway/manifests/` 下的文件名前缀。
 
-两个默认关掉的开关在装控制面时打开（`tests/e2e/common/install-envoy-gateway.sh`）：
+`config.envoyGateway.extensionApis` 下一共六个开关（v1.10.1）：
+
+| 开关 | 默认 | 管什么 | 这个 POC |
+|------|------|--------|-----------|
+| `enableBackend` | 关 | reconcile `Backend` 资源 | 开（T36、T37、T41、T42） |
+| `enableEnvoyPatchPolicy` | 关 | reconcile `EnvoyPatchPolicy` 资源 | 开（T66） |
+| `enableExtensionBackends` | 关 | `EnvoyExtensionPolicy.spec.backends` 里的 HTTP callout 依赖 | 开（T45 的 Lua 回调后端） |
+| `enableLua` | 关 | Lua 类型的 `EnvoyExtensionPolicy` | 开（T44、T45） |
+| `disableLua` | 关 | 已废弃，跟 `enableLua` 互斥 | 不用 |
+| `enableSDSSecretRef` | 关 | 从 `type: gateway.envoyproxy.io/sds` 的 Secret 里读 SDS 设置 | 不用 |
+
+这个 POC 用到的四个在装控制面时打开（`tests/e2e/common/install-envoy-gateway.sh`）：
 
 ```bash
 --set config.envoyGateway.extensionApis.enableBackend=true
 --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true
+--set config.envoyGateway.extensionApis.enableLua=true
+--set config.envoyGateway.extensionApis.enableExtensionBackends=true
 ```
 
 没开的话资源不会被 reconcile —— 现象是"资源被 API server 接受了，但一点效果
