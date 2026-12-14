@@ -51,6 +51,23 @@ install_k3s() {
     if command -v k3s >/dev/null 2>&1 && k3s --version 2>/dev/null | grep -q "${version#v}"; then
         echo "k3s ${version} already installed — skipping installer"
     else
+        # Traefik is k3s' built-in ingress controller and the POC does
+        # not need it — Envoy Gateway is the ingress under test. It has
+        # to go for a second reason: k3s installs Traefik's "traefik-crd"
+        # chart, and the only CRD in the Traefik chart is the Gateway API
+        # *standard* channel (crds/gateway-standard-install.yaml). k3s
+        # applies that chart in the background as soon as the cluster is
+        # up, and Helm skips CRDs that already exist — so whichever
+        # install lands first owns the httproutes CRD. The Envoy Gateway
+        # chart ships the *experimental* channel, and the POC uses an
+        # experimental-only field (HTTPRoute.spec.rules[]
+        # .sessionPersistence), so losing that race makes the API server
+        # reject the T57 manifest with "strict decoding error: unknown
+        # field".
+        #
+        # get.k3s.io reads INSTALL_K3S_EXEC from the environment and puts
+        # it into the systemd unit.
+        export INSTALL_K3S_EXEC="server --disable=traefik"
         # get.k3s.io reads INSTALL_K3S_VERSION from the environment and
         # installs exactly that version rather than whatever `stable`
         # currently points at.

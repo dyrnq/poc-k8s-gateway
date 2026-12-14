@@ -326,7 +326,25 @@ setup_tls_secret() {
 }
 
 apply_manifests() {
-    kubectl apply -f "${MANIFESTS_DIR}/"
+    # A manifest that carries a field the served schema does not know is
+    # rejected outright ("strict decoding error: unknown field"). The
+    # Gateway API CRDs are installed right before this runs, so the
+    # schema can still be catching up — retry instead of failing the
+    # whole POC on the first attempt.
+    local attempt out rc
+    for attempt in 1 2 3; do
+        out="$(kubectl apply -f "${MANIFESTS_DIR}/" 2>&1)"; rc=$?
+        printf '%s\n' "${out}"
+        if [ "${rc}" -eq 0 ]; then
+            return 0
+        fi
+        if [ "${attempt}" -lt 3 ] && grep -q "unknown field" <<<"${out}"; then
+            echo "::warning::the API server does not know a field in the manifests yet — retrying in 15s"
+            sleep 15
+            continue
+        fi
+        return "${rc}"
+    done
 }
 
 # htpasswd credentials for the SecurityPolicy BasicAuth case.
