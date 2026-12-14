@@ -15,6 +15,7 @@
 #   wait_for_envoy_proxy_ready     <namespace> <gateway-name> [timeout]
 #   wait_for_envoypatchpolicy_programmed <namespace> <name> [timeout]
 #   wait_for_loadbalancer_address  <namespace> <service-name> [timeout]
+#   wait_for_ratelimit_service     [timeout]
 #   envoy_service_name             <namespace> <gateway-name>
 #   gateway_address                <namespace> <gateway-name>
 
@@ -257,6 +258,32 @@ wait_for_envoypatchpolicy_programmed() {
 wait_for_loadbalancer_address() {
     local ns="$1" svc="$2" timeout="${3:-180}"
     wait_until "$timeout" "Service/${svc} load balancer address" _loadbalancer_address "$ns" "$svc"
+}
+
+# The rate limit service of Envoy Gateway — the counterpart of the
+# local rate limit filter: the proxies ask *it*, and it keeps the
+# counters of the global rate limit in Redis.
+#
+# The service is deployed with the control plane, but it is not ready
+# before the Redis it talks to exists — and the Redis of the POC is
+# applied with the manifests, after the control plane.
+_ratelimit_service_ready() {
+    local deployment="$1"
+    kubectl -n "$EG_NAMESPACE" get deployment "${deployment}" \
+        -o jsonpath='{.status.availableReplicas}' 2>/dev/null | grep -q '[1-9]'
+}
+
+wait_for_ratelimit_service() {
+    local timeout="${1:-300}" deployment
+    deployment="$(kubectl -n "$EG_NAMESPACE" get deployments \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null |
+        tr ' ' '\n' | grep -i ratelimit | head -1)"
+    if [ -z "${deployment}" ]; then
+        echo "::error::no rate limit deployment in ${EG_NAMESPACE} — the global rate limit cannot work"
+        return 1
+    fi
+    wait_until "$timeout" "the rate limit service (deployment/${deployment}) ready" \
+        _ratelimit_service_ready "${deployment}"
 }
 
 # Namespace in which Envoy Gateway created the proxy infrastructure of a

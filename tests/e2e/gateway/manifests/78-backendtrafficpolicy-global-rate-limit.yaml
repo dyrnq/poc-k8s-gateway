@@ -1,0 +1,159 @@
+# The global rate limit — the counterpart of the local one (T47).
+#
+# T47 puts a token bucket *inside* every Envoy proxy: each replica
+# counts on its own, so two replicas behind one Service allow twice
+# the rate. The global variant puts the counters into Redis and shares
+# them between all replicas — the budget is one budget, no matter which
+# proxy serves the request.
+#
+# The store is Redis, and it has to be provided: Envoy Gateway deploys
+# the rate limit *service* itself, but the counters behind it live in
+# Redis. The service is started with the control plane, before this
+# manifest is applied — it waits for Redis to show up.
+#
+# The Gateway of this case brings an EnvoyProxy with **two replicas** —
+# with one there is nothing to share. The rate limit is "two requests
+# per minute", and the case spends the budget on one replica and then
+# asks the *other* one: it has to be refused, because the budget is
+# shared.
+#
+# The rule only counts the requests that carry the tenant header, so
+# the case can also show that a request which does not match the
+# selector is not limited at all.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: eg-poc
+  labels:
+    app: redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          # The official documentation uses redis:8.6.7; the alpine
+          # variant is the same server in a smaller image.
+          image: redis:7-alpine
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            tcpSocket:
+              port: 6379
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: eg-poc
+  labels:
+    app: redis
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-global-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        # Two replicas: the budget of the global rate limit is shared
+        # between them — that is the whole point of the case.
+        replicas: 2
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-global
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-global-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8087
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-global-ratelimit
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-global
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /global-ratelimit
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-global-ratelimit
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-global-ratelimit
+  rateLimit:
+    # The `type` field is deprecated — the `global` field on its own
+    # says it is a global rate limit (this is how the official example
+    # writes it).
+    global:
+      rules:
+        - clientSelectors:
+            - headers:
+                - name: x-poc-tenant
+                  value: poc
+          limit:
+            # Two requests per minute. The unit is a whole minute, so
+            # the bucket cannot refill while the case is running.
+            requests: 2
+            unit: Minute
+          # Emit X-RateLimit-* headers, so the response says how much
+          # of the budget is left.
+          xRateLimitHeaders: DraftVersion03

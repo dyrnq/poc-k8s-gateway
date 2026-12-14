@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 78 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 80 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 78 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 80 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -211,6 +211,8 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T75 | passive health check (BackendTrafficPolicy) | 被动健康检查（异常点检测）：后端连续返 5xx 就把它从负载均衡里摘出去，过一会儿再放回来 |
 | T76 | circuit breaker thresholds (BackendTrafficPolicy) | 熔断阈值：`maxConnections`（对后端开几条连接）和 `maxPendingRequests`（几个请求可以排队等连接），队列满了就立刻被拒 |
 | T77 | retry timeout and trigger (BackendTrafficPolicy) | 重试的两个边角：每次尝试自己的时限（超时回 504）和到底什么算"值得重试"（409 只有 `retriable-4xx` 认） |
+| T78 | global rate limit (BackendTrafficPolicy) | 全局限流：计数器放在 Redis 里，**所有副本共用一份预算**（本地限流是每个副本各算各的）；超预算的请求回 429，响应头带 `x-envoy-ratelimited: true` |
+| T79 | request buffer limit (BackendTrafficPolicy) | 请求缓冲上限：`BufferAndLimit` 先把整个 body 收下来再转发，超限回 413；`LimitOnly` 只抬高缓冲上限、自己不缓存 body，body 直接流给后端 |
 | T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
 
 ---
@@ -453,8 +455,9 @@ ClusterIP Service），跟别的用例完全隔开。
 | 镜像 | 作用 |
 |------|------|
 | `hashicorp/http-echo:1.0` | 响应体固定（`backend-v1` / `backend-v2`），用来断言"请求打到了哪个后端" |
-| `nginx:alpine` | 把 method/path/host/自定义头原样反射出来，用来断言"路径改写和请求头确实穿过了 Envoy" |
+| `nginx:alpine` | 把 method/path/host/自定义头原样反射出来，用来断言"路径改写和请求头确实穿过了 Envoy"；也用作"答完不关连接"的慢后端（反代 socat） |
 | `alpine/socat:1.7.4.3-r0` | TCP 回显，兼作 TCP 客户端（集群内外都用它，runner 上不需要额外工具） |
+| `redis:7-alpine` | 全局限流的计数器存放处（T78） |
 
 ### 扩展 API 覆盖情况（gateway.envoyproxy.io/v1alpha1）
 
@@ -465,7 +468,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | Kind | 干什么 | 用例 | 清单 | 默认是否生效 |
 |------|--------|------|------|--------------|
 | `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护 | T36、T37、T41、T42、T82 | 36、37、41、42 | 否，要开 `enableBackend` |
-| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流、熔断阈值、故障注入、压缩、限带宽、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77 | 是 |
+| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77、78、79 | 是 |
 | `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化、下游 PROXY 协议、请求头处理 | T51、T52、T73、T74 | 51、73、74 | 是 |
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
@@ -695,6 +698,8 @@ ClusterIP Service）：SDS 服务器必须和要用它的 Envoy 在同一个 Pod
 | T75 | `healthCheck.passive` | 没有 —— nginx 的 `max_fails` 只数连接错误，不数 5xx 响应 |
 | T76 | `circuitBreaker.maxConnections` / `maxPendingRequests` | `limit_conn`（nginx 只会拒绝，没有"排一个队"这一档） |
 | T77 | `retry.perRetry.timeout` / `retryOn.triggers` | 部分对标 `proxy_next_upstream`（但 nginx 的重试条件只有连接错误和超时，没有"409 也重试"） |
+| T78 | `rateLimit.type: Global` | 没有 —— nginx 的 `limit_req` 是每个 worker 各算各的，跨实例共享得自己接 njs/lua 共享字典 |
+| T79 | `requestBuffer.limit` / `mode` | 部分对标 `client_max_body_size`（但 nginx 是直接拒；EG 的 `LimitOnly` 只是把缓冲上限抬高，body 照样流过去） |
 
 Envoy 的熔断器语义比名字细，两个坑值得写下来：
 
@@ -707,6 +712,50 @@ Envoy 的熔断器语义比名字细，两个坑值得写下来：
   → Envoy 的 `max_requests`），同时把连接池放开。
 
 断言也印证了这一点：被拒的请求耗时不到 1 秒，被服务的要 5 秒。
+
+### 全局限流：预算得放在 Redis 里
+
+T47 的本地限流是**每个 Envoy 副本各算各的**：两个副本的 Service，速率就是
+配置的两倍。全局限流把计数器放进 Redis，所有副本共用一份预算 —— 但它不是
+一个"装在 Envoy 里的过滤器"：Envoy Gateway 会另外部署一个**限流服务**，
+代理把请求问它，答案它从 Redis 里取。
+
+这个服务是控制面带起来的，但计数器背后的 **Redis 得自己提供**。Helm 安装
+时这样配：
+
+```yaml
+config:
+  envoyGateway:
+    rateLimit:
+      backend:
+        type: Redis
+        redis:
+          url: redis.eg-poc.svc.cluster.local:6379
+```
+
+（`--set config.envoyGateway.rateLimit.backend.type=Redis` 加
+`--set config.envoyGateway.rateLimit.backend.redis.url=...`；用 release
+manifest 装的话得改 ConfigMap `envoy-gateway-config` 再重启控制面。）
+
+用例的办法很直接：把预算在**一个**副本上花光，再去问**另一个**副本 ——
+后者的本地计数器还是空的，但预算已经没了，所以它也得拒：**429**，响应头带
+`x-envoy-ratelimited: true`。本地限流的话，第二个副本会照常放行。
+
+（这个 Gateway 带自己的 EnvoyProxy，**两个副本** —— 一个副本没有"共享"可
+说。Service 会把请求随机摊到两个副本上，所以用例是直接 port-forward 到
+某一个副本上去问的。规则的预算按"分钟"算，桶不会在用例跑到一半时补满。）
+
+### 请求缓冲：两种模式差在"缓不缓存 body"
+
+`requestBuffer.limit` 是请求体在网关这里的缓冲上限（`10Mi`、`500Ki` 这种
+写法）。两种模式：
+
+- `BufferAndLimit`（默认）：网关把**整个请求体**收下来再转发 —— 于是这个
+  上限就是"请求体最大多大"，超了回 **413**。
+- `LimitOnly`：只把缓冲池的上限抬高，网关自己**不缓存** body —— body 直接
+  流给后端，所以"超限"的请求照样通（**200**）。
+
+两条路由指向同一个后端，唯一的区别就是模式，所以差别只能来自模式本身。
 
 ### 集群外访问依赖 k3s ServiceLB
 
@@ -863,6 +912,9 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     连接关了，熔断阈值那一节（T76）里排队等连接的那个请求会被放回那条正要
     关掉的连接上，最后拿到 503 —— 看着像网关拒的，其实是后端关的连接。换个
     "答完不关连接"的后端（nginx 反代），排队的请求才真的能被服务到。
+16. **全局限流要自己备 Redis**。Envoy Gateway 会把**限流服务**跟控制面一起
+    部署起来，但计数器背后的 Redis 得自己提供 —— 限流服务比 Redis 先起来，
+    所以 setup 阶段要等 Redis 出现之后再等它 ready（T78）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。

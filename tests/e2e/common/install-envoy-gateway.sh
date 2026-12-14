@@ -26,6 +26,10 @@
 #   EG_INSTALL_METHOD    helm (default) | yaml
 #                       yaml applies the release manifest instead of the
 #                       Helm chart — same content, no OCI registry.
+#   EG_RATELIMIT_REDIS_URL
+#                       where the rate limit service finds the counters
+#                       of the global rate limit (T78). The Redis of the
+#                       POC lives in the POC namespace.
 
 # Guard against double-include.
 if [[ -n "${__INSTALL_ENVOY_GATEWAY_LOADED:-}" ]]; then
@@ -36,6 +40,11 @@ __INSTALL_ENVOY_GATEWAY_LOADED=1
 EG_VERSION="${EG_VERSION:-v1.10.1}"
 EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
 EG_CHART="oci://docker.io/envoyproxy/gateway-helm"
+
+# Where the rate limit service finds the counters of the *global* rate
+# limit (T78). The Redis of the POC lives in the POC namespace; the
+# service runs in the Envoy Gateway namespace and reaches it by name.
+EG_RATELIMIT_REDIS_URL="${EG_RATELIMIT_REDIS_URL:-redis.eg-poc.svc.cluster.local:6379}"
 
 # ---------------------------------------------------------------------------
 # Gateway API schema
@@ -102,6 +111,63 @@ ensure_gatewayapi_schema() {
     kubectl get crd httproutes.gateway.networking.k8s.io -o json \
         | jq -r '.metadata.annotations // {} | to_entries[] | "\(.key)=\(.value)"' 2>/dev/null || true
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# Rate limit backend
+# ---------------------------------------------------------------------------
+#
+# The *global* rate limit (T78) is not a filter inside Envoy: the
+# proxies ask a rate limit service, which keeps the counters in Redis.
+# Envoy Gateway deploys that service itself, but the store behind it
+# has to be provided — without it the service cannot answer and the
+# rate limit does not work.
+#
+# The helm install passes this as a value
+# (`--set config.envoyGateway.rateLimit.backend....`); the release
+# manifest carries the config in a ConfigMap, which has to be patched
+# and the control plane restarted.
+
+# Point the rate limit service at Redis.
+#
+# Only used by the release-manifest install path — the helm install
+# passes the flags as values.
+#
+# Usage: configure_ratelimit_backend <namespace> <redis-url>
+configure_ratelimit_backend() {
+    local namespace="$1" url="$2" current block
+    current="$(kubectl -n "$namespace" get configmap envoy-gateway-config \
+        -o jsonpath='{.data.envoy-gateway\.yaml}' 2>/dev/null)" || {
+        echo "::error::cannot read configmap/envoy-gateway-config in ${namespace}"
+        return 1
+    }
+    [ -n "$current" ] || {
+        echo "::error::configmap/envoy-gateway-config in ${namespace} carries no config"
+        return 1
+    }
+
+    block="rateLimit:
+  backend:
+    type: Redis
+    redis:
+      url: ${url}"
+
+    if grep -q '^rateLimit:' <<<"${current}"; then
+        # Replace the existing section (top-level key up to the next one).
+        current="$(awk -v block="${block}" '
+            /^rateLimit:/ { print block; skip = 1; next }
+            skip && /^[a-zA-Z]/ { skip = 0 }
+            skip { next }
+            { print }' <<<"${current}")"
+    else
+        current="${current}"$'\n'"${block}"
+    fi
+
+    kubectl -n "$namespace" patch configmap envoy-gateway-config --type=merge \
+        -p "$(jq -n --arg v "${current}" '{"data":{"envoy-gateway.yaml":$v}}')" >/dev/null
+
+    kubectl -n "$namespace" rollout restart deployment/envoy-gateway
+    kubectl -n "$namespace" rollout status deployment/envoy-gateway --timeout=5m
 }
 
 # ---------------------------------------------------------------------------
@@ -203,7 +269,9 @@ install_envoy_gateway() {
                 --set config.envoyGateway.extensionApis.enableLua=true \
                 --set config.envoyGateway.extensionApis.enableExtensionBackends=true \
                 --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true \
-                --set config.envoyGateway.extensionApis.enableSDSSecretRef=true; then
+                --set config.envoyGateway.extensionApis.enableSDSSecretRef=true \
+                --set config.envoyGateway.rateLimit.backend.type=Redis \
+                --set config.envoyGateway.rateLimit.backend.redis.url="${EG_RATELIMIT_REDIS_URL}"; then
                 break
             fi
             if [ "$i" -eq "$retries" ]; then
@@ -229,6 +297,8 @@ install_envoy_gateway() {
         enable_extension_apis "$namespace" \
             enableEnvoyPatchPolicy \
             enableSDSSecretRef || return 1
+        # The global rate limit needs a store for its counters (T78).
+        configure_ratelimit_backend "$namespace" "$EG_RATELIMIT_REDIS_URL" || return 1
     fi
 
     # The controller deployment must be Available before any Gateway API

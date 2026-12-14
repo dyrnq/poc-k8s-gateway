@@ -90,6 +90,10 @@ POC_PASSIVE_GATEWAY="${POC_PASSIVE_GATEWAY:-eg-poc-passive}"
 POC_PASSIVE_PORT="${POC_PASSIVE_PORT:-8085}"
 POC_BREAKER_GATEWAY="${POC_BREAKER_GATEWAY:-eg-poc-breaker}"
 POC_BREAKER_PORT="${POC_BREAKER_PORT:-8086}"
+# The global rate limit case: the counters are shared between all
+# replicas, so it needs a proxy fleet with more than one replica.
+POC_GLOBAL_GATEWAY="${POC_GLOBAL_GATEWAY:-eg-poc-global}"
+POC_GLOBAL_PORT="${POC_GLOBAL_PORT:-8087}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -261,6 +265,80 @@ envoy_admin_all_pods() {
         wait "$pf" >/dev/null 2>&1 || true
         printf '%s\n' "${out}" | grep -E "${pattern}" || true
     done
+}
+
+# The port-forwards to the Envoy replicas, started by
+# replica_forward_start.
+REPLICA_PIDS=()
+
+# Start a port-forward to one Envoy replica of a Gateway and print the
+# local port it listens on.
+#
+# The Service spreads the requests over the replicas, so a case that
+# wants to talk to *one* replica at a time cannot use it: the global
+# rate limit shares its budget between the replicas, and the second
+# replica has to be asked *after* the first one spent it.
+#
+# Usage: replica_forward_start <gateway> <pod> <listener-port>
+replica_forward_start() {
+    local gw="$1" pod="$2" listener_port="$3" ns svc port lport i
+    ns="$(envoy_proxy_namespace "$gw")" || return 1
+    svc="$(envoy_service_ref "$gw")" || return 1
+
+    # The container port of a listener is the listener port plus 10000
+    # (80 → 10080). The Service of the Gateway maps the listener port
+    # to it.
+    port="$(kubectl -n "$ns" get svc "${svc#*/}" \
+        -o jsonpath="{.spec.ports[?(@.port==${listener_port})].targetPort}" 2>/dev/null)"
+    case "${port}" in
+        ''|*[!0-9]*) port=$((listener_port + 10000)) ;;
+    esac
+
+    lport="$(( 19300 + (RANDOM % 400) ))"
+    kubectl -n "$ns" port-forward "pod/${pod}" "${lport}:${port}" >/dev/null 2>&1 &
+    REPLICA_PIDS+=("$!")
+    for i in $(seq 1 20); do
+        # The probe runs in a subshell: bash reports a refused
+        # connection itself, and that message would show up in the log
+        # every time — the port-forward is simply not up yet.
+        if (exec 3<>"/dev/tcp/127.0.0.1/${lport}") 2>/dev/null; then
+            echo "${lport}"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "the port-forward to ${pod} did not come up" >&2
+    return 1
+}
+
+# Stop the port-forwards started by replica_forward_start.
+replica_forward_stop() {
+    local pid
+    if [ "${#REPLICA_PIDS[@]}" -gt 0 ]; then
+        for pid in "${REPLICA_PIDS[@]}"; do
+            kill "$pid" >/dev/null 2>&1 || true
+            wait "$pid" >/dev/null 2>&1 || true
+        done
+    fi
+    REPLICA_PIDS=()
+}
+
+# A request to one Envoy replica, through the port-forward of
+# replica_forward_start.
+#
+# The response headers come first, the status code is the last line.
+#
+# Usage: replica_request <local-port> <path> [header]
+replica_request() {
+    local lport="$1" path="$2" hdr="${3:-}" out
+    if [ -n "${hdr}" ]; then
+        out="$(curl -sS --max-time 10 -D - -o /dev/null -w '\n%{http_code}' \
+            -H "${hdr}" "http://127.0.0.1:${lport}${path}" 2>/dev/null)"
+    else
+        out="$(curl -sS --max-time 10 -D - -o /dev/null -w '\n%{http_code}' \
+            "http://127.0.0.1:${lport}${path}" 2>/dev/null)"
+    fi
+    printf '%s\n' "${out}"
 }
 
 # Fetch a path from the Envoy admin endpoint.
@@ -670,6 +748,7 @@ wait_for_workloads() {
         deployment/lookup-service deployment/grpc-ext-proc \
         deployment/echo-proxy deployment/echo-5xx \
         deployment/echo-conflict deployment/echo-conflict-once \
+        deployment/redis \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -831,6 +910,15 @@ setup() {
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_BREAKER_GATEWAY}" 300 || return 1
     wait_for_envoy_proxy_ready "${POC_BREAKER_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-breaker-threshold" 180 || return 1
+
+    # The global rate limit case: two replicas, one shared budget.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_GLOBAL_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_GLOBAL_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-global-ratelimit" 180 || return 1
+
+    # The rate limit service of Envoy Gateway started with the control
+    # plane, before the Redis of this POC existed — it is ready now.
+    wait_for_ratelimit_service 300 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -2868,6 +2956,139 @@ case_retry_per_try() {
     echo "the per-retry timeout cut the attempt short, and the 409 was retried"
 }
 
+# The global rate limit: one budget for all replicas.
+#
+# The local rate limit (T47) puts a token bucket into every Envoy
+# proxy — with two replicas behind one Service, the rate is twice the
+# configured one. The global variant keeps the counters in Redis: the
+# proxies ask the rate limit service of Envoy Gateway, and the budget
+# is one budget.
+#
+# The case spends the whole budget on one replica and then asks the
+# *other* one, whose own counter is still empty: it has to be refused
+# anyway. A local rate limit would let it through.
+case_global_rate_limit() {
+    local ns pods pod_a pod_b port_a port_b headers code i
+    local -a pod_list
+
+    ns="$(envoy_proxy_namespace "${POC_GLOBAL_GATEWAY}")" || {
+        echo "no envoy pods found"; return 1; }
+    pods="$(kubectl -n "$ns" get pods \
+        -l "gateway.envoyproxy.io/owning-gateway-name=${POC_GLOBAL_GATEWAY}" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)"
+    read -r -a pod_list <<<"${pods}"
+    if [ "${#pod_list[@]}" -lt 2 ]; then
+        echo "the global rate limit needs two replicas, got ${#pod_list[@]}"
+        return 1
+    fi
+    pod_a="${pod_list[0]}"
+    pod_b="${pod_list[1]}"
+
+    # Both port-forwards are open at the same time: the requests have
+    # to follow each other closely, or the budget could refill in
+    # between.
+    port_a="$(replica_forward_start "${POC_GLOBAL_GATEWAY}" "${pod_a}" "${POC_GLOBAL_PORT}")" || {
+        replica_forward_stop; return 1; }
+    port_b="$(replica_forward_start "${POC_GLOBAL_GATEWAY}" "${pod_b}" "${POC_GLOBAL_PORT}")" || {
+        replica_forward_stop; return 1; }
+
+    # The budget is two requests: both of them go to the first replica.
+    for i in 1 2; do
+        headers="$(replica_request "${port_a}" "/global-ratelimit" "x-poc-tenant: poc")"
+        code="${headers##*$'\n'}"
+        echo "replica ${pod_a}, request ${i}: ${code}"
+        if [ "${code}" != "200" ]; then
+            echo "expected 200, got ${code}"
+            echo "${headers}"
+            replica_forward_stop
+            return 1
+        fi
+    done
+
+    # The second replica has an empty counter of its own — but the
+    # budget is spent, so the request has to be refused.
+    headers="$(replica_request "${port_b}" "/global-ratelimit" "x-poc-tenant: poc")"
+    code="${headers##*$'\n'}"
+    echo "replica ${pod_b} after the budget was spent: ${code}"
+    if [ "${code}" != "429" ]; then
+        echo "expected 429 — either the budget is not shared between the replicas or the rate limit service is not working"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+    # Envoy marks a request that the rate limit service refused.
+    if ! grep -qi "^x-envoy-ratelimited" <<<"${headers}"; then
+        echo "the refusal carries no x-envoy-ratelimited header"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+
+    # A request without the tenant header does not match the rule: it
+    # is neither counted nor limited.
+    headers="$(replica_request "${port_b}" "/global-ratelimit")"
+    code="${headers##*$'\n'}"
+    echo "replica ${pod_b} without the tenant header: ${code}"
+    if [ "${code}" != "200" ]; then
+        echo "expected 200 for a request that does not match the rule, got ${code}"
+        replica_forward_stop
+        return 1
+    fi
+
+    replica_forward_stop
+    echo "the budget was spent on one replica and refused on the other one"
+}
+
+# How much of a request body the gateway may buffer.
+#
+# The limit is 1 KiB, the body of the case is 2 KiB. On the route with
+# the default mode (BufferAndLimit) the gateway buffers the whole body
+# itself, so the limit is a maximum body size and a body that is too
+# large is refused with 413. On the route with LimitOnly the limit is
+# only the cap of the buffer: nothing in the filter chain buffers the
+# body, so it is streamed upstream and gets through.
+case_request_buffer() {
+    local url big code
+
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # A body that is larger than the limit: 2 KiB against 1 KiB.
+    big="$(printf 'a%.0s' {1..2048})"
+
+    # The default mode: the gateway buffers the body itself.
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code}' \
+        --data-binary "${big}" "${url}/buffer-and-limit" 2>/dev/null)"
+    echo "2 KiB body on the buffering route: ${code}"
+    if [ "${code}" != "413" ]; then
+        echo "expected 413 for a body that is larger than the buffer limit, got ${code}"
+        return 1
+    fi
+
+    # A small body goes through — the limit is not a "no body" rule.
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code}' \
+        --data-binary "small" "${url}/buffer-and-limit" 2>/dev/null)"
+    echo "small body on the buffering route: ${code}"
+    if [ "${code}" != "200" ]; then
+        echo "expected 200 for a small body, got ${code}"
+        return 1
+    fi
+
+    # The same body on the route that only raises the limit: the body
+    # is streamed upstream, so it gets through.
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 15 -o /dev/null -w '%{http_code}' \
+        --data-binary "${big}" "${url}/buffer-limit-only" 2>/dev/null)"
+    echo "2 KiB body on the LimitOnly route: ${code}"
+    if [ "${code}" != "200" ]; then
+        echo "expected 200 on the LimitOnly route — nothing buffers the body there, got ${code}"
+        return 1
+    fi
+
+    echo "the buffering route refused the big body, the LimitOnly route let it through"
+}
+
 # Fault injection — practising for failures without causing them.
 #
 # One route is delayed by two seconds, the other is aborted with 503
@@ -4170,6 +4391,8 @@ validate() {
     run_case "T75 passive health check (BackendTrafficPolicy)" case_passive_health_check
     run_case "T76 circuit breaker thresholds (BackendTrafficPolicy)" case_circuit_breaker_thresholds
     run_case "T77 retry timeout and trigger (BackendTrafficPolicy)" case_retry_per_try
+    run_case "T78 global rate limit (BackendTrafficPolicy)" case_global_rate_limit
+    run_case "T79 request buffer limit (BackendTrafficPolicy)" case_request_buffer
 
     echo
     echo "=========================================="

@@ -1,0 +1,85 @@
+# How much of a request body the gateway may buffer.
+#
+# Two modes, two routes, one body size:
+#
+#   BufferAndLimit (the default) — the gateway receives the whole body
+#     before it forwards the request, and a body larger than the limit
+#     is refused with 413.
+#
+#   LimitOnly — the limit is only the *cap* of the buffer; the gateway
+#     does not buffer the body itself, so a body that nothing in the
+#     filter chain buffers is streamed upstream and gets through.
+#
+# The limit is 1 KiB, the body of the case is 2 KiB. Both routes lead
+# to the same backend, so the only difference between them is the mode.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-buffer-and-limit
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /buffer-and-limit
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-buffer-and-limit
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-buffer-and-limit
+  requestBuffer:
+    # 1 KiB. The quantity accepts SI units ("10Mi", "500Ki").
+    limit: 1Ki
+    # The default, spelled out: the gateway buffers the whole body
+    # itself, so the limit is a maximum body size.
+    mode: BufferAndLimit
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-buffer-limit-only
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /buffer-limit-only
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-buffer-limit-only
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-buffer-limit-only
+  requestBuffer:
+    limit: 1Ki
+    # Only the cap of the buffer, no buffering of the whole body: a
+    # body that nothing buffers is streamed upstream and gets through.
+    mode: LimitOnly
