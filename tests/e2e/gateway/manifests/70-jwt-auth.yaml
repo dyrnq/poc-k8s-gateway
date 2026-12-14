@@ -8,10 +8,18 @@
 # together with the key that signed the token, so the repository keeps
 # no key material at all.
 #
-# The claim "sub" is forwarded to the backend as "x-probe" — the
-# header the echo-hdr backend already reflects — so the test can
-# assert that the claim really was extracted and not just that the
-# token was accepted.
+# The claim "sub" is forwarded to the backend as "x-jwt-sub", which
+# the echo-hdr backend reflects as "jwt=" — so the test can assert
+# that the claim really was extracted and not just that the token
+# was accepted.
+#
+# The header is one of its own, and it has to be: as soon as a JWT
+# policy exists, Envoy Gateway installs the jwt_authn filter on the
+# whole listener, and the filter writes the claim into this header on
+# every request that goes through it — empty when the request carries
+# no valid token. A header shared with another policy (the API key
+# client id of 69-api-key-auth.yaml, or the "x-probe" header the
+# other cases use) would be overwritten by that.
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -55,5 +63,5 @@ spec:
             kind: ConfigMap
             name: eg-poc-jwks
         claimToHeaders:
-          - header: x-probe
+          - header: x-jwt-sub
             claim: sub

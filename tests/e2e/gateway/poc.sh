@@ -1147,6 +1147,12 @@ case_basic_auth() {
 # Three checks: no key and a wrong key are rejected, the right key is
 # let through — and the client id reaches the backend while the key
 # itself does not.
+#
+# The client id travels in "x-api-client" (the echo backend reflects
+# it as "client="). The header is not "x-probe": as soon as a JWT
+# policy exists, the jwt_authn filter is installed on the whole
+# listener and it writes the claim into its own header on every
+# request — a shared header name would be overwritten.
 case_api_key_auth() {
     local url
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
@@ -1169,7 +1175,7 @@ case_api_key_auth() {
         return 1
     fi
     # The client id must reach the backend, not just pass the check.
-    if ! grep -q "probe=${POC_API_KEY_CLIENT}" <<<"$REQ_BODY"; then
+    if ! grep -q "client=${POC_API_KEY_CLIENT}" <<<"$REQ_BODY"; then
         echo "the client id was not forwarded to the backend: $(printf '%s' "$REQ_BODY" | head -1)"
         return 1
     fi
@@ -1190,6 +1196,12 @@ case_api_key_auth() {
 # Three checks: no token and a token signed by another key are
 # rejected, the right token is let through — and its claim reaches the
 # backend as a header.
+#
+# The claim travels in "x-jwt-sub" (the echo backend reflects it as
+# "jwt="). The header is not "x-probe": the jwt_authn filter runs on
+# the whole listener, so it writes this header on every request that
+# goes through it — empty when the request carries no valid token —
+# and a header shared with another policy would lose its value.
 case_jwt_auth() {
     local url
     url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
@@ -1214,7 +1226,7 @@ case_jwt_auth() {
         return 1
     fi
     # The claim must reach the backend, not just pass the check.
-    if ! grep -q "probe=${POC_JWT_SUBJECT}" <<<"$REQ_BODY"; then
+    if ! grep -q "jwt=${POC_JWT_SUBJECT}" <<<"$REQ_BODY"; then
         echo "the claim was not forwarded to the backend: $(printf '%s' "$REQ_BODY" | head -1)"
         return 1
     fi

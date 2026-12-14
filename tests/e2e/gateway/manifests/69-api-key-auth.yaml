@@ -6,9 +6,13 @@
 # the repository.
 #
 # forwardClientIDHeader makes Envoy pass the client id to the backend
-# in a header. It reuses "x-probe", the header the echo-hdr backend
-# already reflects, so the test can assert that the client id really
-# reached the backend and not just that the request was allowed.
+# in a header. The header is "x-api-client", one of its own: the
+# echo-hdr backend reflects it as "client=".
+#
+# A header name may only carry one thing. The JWT policy of
+# 70-jwt-auth.yaml writes its claim into the header it was given on
+# *every* request that goes through the listener, so a shared name
+# would be overwritten (and the other policy's value lost).
 #
 # sanitize removes the API key from the request on its way to the
 # backend: the credential gets the request through the gateway and
@@ -51,5 +55,5 @@ spec:
     extractFrom:
       - headers:
           - x-api-key
-    forwardClientIDHeader: x-probe
+    forwardClientIDHeader: x-api-client
     sanitize: true

@@ -143,7 +143,11 @@ data:
             # injected= for the credential the gateway added, and
             # apikey= for the API key the client sent — empty when the
             # gateway stripped it before forwarding the request.
-            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for injected=$http_x_poc_injected\n";
+            # client= and jwt= are the identity the gateway forwarded:
+            # the API key client id (x-api-client) and the JWT sub
+            # claim (x-jwt-sub). Each policy gets a header of its own:
+            # see 69-api-key-auth.yaml and 70-jwt-auth.yaml.
+            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for injected=$http_x_poc_injected client=$http_x_api_client jwt=$http_x_jwt_sub\n";
         }
     }
 ---

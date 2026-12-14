@@ -202,8 +202,8 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T66 | EnvoyPatchPolicy (xDS JSON patch) | 直接改 Envoy Gateway 生成出来的 xDS：给一个专属 listener 的响应加上补丁加进去的头 |
 | T67 | SDS certificate from an external server | 证书不从 Kubernetes 来：Envoy 自己去外部 SDS 服务器取；取到的就是那台服务器手上那张，换证书不用重启代理 |
 | T68 | extProc without the processor (failOpen) | 外部处理器被下线：一条路由放行（`failOpen`），一条路由拦下（`statusOnError`） |
-| T69 | API key enforced (SecurityPolicy) | API key 认证：没带、带错都拒；带对了放行，而且只有客户端 id 到达后端，key 本身被剥掉 |
-| T70 | JWT enforced (SecurityPolicy) | JWT 认证：签名对着 ConfigMap 里的 JWKS 验（`localJWKS`，不联网取）；没带 token、拿别的 key 签的 token 都拒，对了才放行 |
+| T69 | API key enforced (SecurityPolicy) | API key 认证：没带、带错都拒；带对了放行，而且只有客户端 id 到达后端（`x-api-client`），key 本身被剥掉 |
+| T70 | JWT enforced (SecurityPolicy) | JWT 认证：签名对着 ConfigMap 里的 JWKS 验（`localJWKS`，不联网取）；没带 token、拿别的 key 签的 token 都拒，对了才放行，`sub` 声明转发到 `x-jwt-sub` |
 
 ---
 
@@ -632,6 +632,14 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 6. **Envoy 的访问日志是带缓冲的**。它写的是 `/dev/stdout` 上的 file sink，
    最后几条请求还留在缓冲区里。dump 的时候只看到"最后一条日志"之前的内容，
    很容易误判成"请求根本没到 Envoy"。
+7. **一个头名只能装一件事**。JWT 策略一落地，Envoy Gateway 就把 jwt_authn
+   过滤器装到整个 listener 上，它在**每一个**经过的请求上都往
+   `claimToHeaders` 指定的头里写 claim——请求里没有合法 token 时写的是空值。
+   原来 basicAuth、API key、JWT 三条策略都把结果塞进 `x-probe`，JWT 策略
+   一上线就把另外两条的值抹成了空字符串：T12、T28、T69 一起挂，T58 也因为
+   那 4 KiB 的 `x-probe` 头没到后端、响应小到限速看不出差别而挂。现在每个
+   策略各有各的头：`x-probe`（客户端自带 / basicAuth）、`x-api-client`、
+   `x-jwt-sub`。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。
