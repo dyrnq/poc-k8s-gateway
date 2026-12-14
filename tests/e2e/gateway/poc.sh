@@ -320,6 +320,20 @@ filter_position() {
         <<<"${chain}"
 }
 
+# A field of the Accepted condition of an EnvoyExtensionPolicy: the
+# status, the reason or the message.
+#
+# The conditions of a policy live under its ancestors — one entry per
+# Gateway the policy hangs on.
+#
+# Usage: envoy_extension_policy_accepted <policy> [status|reason|message]
+envoy_extension_policy_accepted() {
+    local name="$1" field="${2:-status}"
+    kubectl -n "$POC_NAMESPACE" get envoyextensionpolicy "${name}" \
+        -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].${field}}" \
+        2>/dev/null
+}
+
 # Read a path from the admin endpoint of *every* proxy pod.
 #
 # The proxy fleet has more than one replica and a request is served by
@@ -3301,19 +3315,30 @@ case_filter_order() {
 # proxy has no Lua filter at all. InsecureSyntax only looks at the
 # syntax: the same script goes straight to the proxy and runs there.
 case_lua_validation() {
-    local url_strict url_insecure headers chains status
+    local url_strict url_insecure headers chains accepted reason message
 
     url_strict="$(gateway_service_url_for "${POC_LUA_STRICT_GATEWAY}" "${POC_LUA_STRICT_PORT}")" || {
         echo "gateway service not found"; return 1; }
     url_insecure="$(gateway_service_url_for "${POC_LUA_INSECURE_GATEWAY}" "${POC_LUA_INSECURE_PORT}")" || {
         echo "gateway service not found"; return 1; }
 
-    # The status of the two policies is where the control plane says
-    # what it made of the script.
-    status="$(kubectl -n "$POC_NAMESPACE" get envoyextensionpolicy \
-        eg-poc-lua-strict eg-poc-lua-insecure \
-        -o jsonpath='{range .items[*]}{.metadata.name}{" "}{range .status.conditions[*]}{.type}={.status} {end}{"\n"}{end}' 2>/dev/null)"
-    echo "policy status: ${status}"
+    # The status of the policy is where the control plane says what it
+    # made of the script.
+    accepted="$(envoy_extension_policy_accepted eg-poc-lua-strict status)"
+    reason="$(envoy_extension_policy_accepted eg-poc-lua-strict reason)"
+    message="$(envoy_extension_policy_accepted eg-poc-lua-strict message)"
+    echo "strict policy: Accepted=${accepted} reason=${reason}"
+    echo "  ${message}"
+    if [ "${accepted}" != "False" ] || [ "${reason}" != "Invalid" ]; then
+        echo "the strict policy was accepted — the script was not refused"
+        return 1
+    fi
+    accepted="$(envoy_extension_policy_accepted eg-poc-lua-insecure status)"
+    echo "insecure policy: Accepted=${accepted}"
+    if [ "${accepted}" != "True" ]; then
+        echo "the insecure policy was not accepted"
+        return 1
+    fi
 
     # Strict: the script was refused by the control plane, so the
     # proxy has no Lua filter at all.
@@ -3331,10 +3356,13 @@ case_lua_validation() {
         echo "${chains}" | head -3
         return 1
     fi
+    # The route the refused policy hangs on answers 500: Envoy Gateway
+    # does not serve a route whose policy is invalid, it answers the
+    # request itself (the config dump shows a direct_response).
     headers="$(gw_response_headers "${url_strict}/lua-strict")"
     echo "strict gateway: $(head -1 <<<"${headers}")"
-    if ! grep -qi '^HTTP/.* 200' <<<"${headers}"; then
-        echo "expected 200 on the strict route — the refusal took the route with it"
+    if ! grep -qi '^HTTP/.* 500' <<<"${headers}"; then
+        echo "expected 500 — the route with the refused policy is not served"
         echo "${headers}" | head -5
         return 1
     fi

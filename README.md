@@ -214,7 +214,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T78 | global rate limit (BackendTrafficPolicy) | 全局限流：计数器放在 Redis 里，**所有副本共用一份预算**（本地限流是每个副本各算各的）；超预算的请求回 429，响应头带 `x-ratelimit-remaining: 0`（注意**没有** `x-envoy-ratelimited`） |
 | T79 | request buffer limit (BackendTrafficPolicy) | 请求缓冲上限：`BufferAndLimit` 先把整个 body 收下来再转发，超限回 413；`LimitOnly` 只抬高缓冲上限、自己不缓存 body，body 直接流给后端 |
 | T80 | filter order (EnvoyProxy) | 过滤器顺序（`EnvoyProxy.spec.filterOrder`）：默认顺序里**故障注入在 CORS 之前**，所以预检请求被注入的 503 掐掉；把 CORS 挪到故障注入前面，预检就有人答了（200），普通请求照样撞上注入的故障（503） |
-| T81 | Lua validation level (EnvoyProxy) | Lua 校验级别（`EnvoyProxy.spec.lua.validationType`）：`Strict`（默认）下控制面**把脚本在沙箱里跑一遍**，用了沙箱抹掉的函数的脚本在那里就被拒了，根本进不了数据面；`InsecureSyntax` 只查语法，同一个脚本直接下发到代理里跑 |
+| T81 | Lua validation level (EnvoyProxy) | Lua 校验级别（`EnvoyProxy.spec.lua.validationType`）：`Strict`（默认）下控制面**把脚本在沙箱里跑一遍**，用了沙箱抹掉的函数的脚本在那里就被拒了（策略 `Accepted=False` / `reason=Invalid`），根本进不了数据面，挂在它上面的路由直接 500；`InsecureSyntax` 只查语法，同一个脚本直接下发到代理里跑 |
 | T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
 
 ---
@@ -827,8 +827,12 @@ dump 里把两条链的过滤器顺序读出来对了一遍 —— 读的是连�
 
 | Gateway | 校验级别 | 结果 |
 |---|---|---|
-| `eg-poc-lua-strict` | `Strict` | 脚本在控制面被拒 → 代理的过滤器链里**没有** Lua 过滤器，请求照常 200，响应里没有脚本加的头 |
-| `eg-poc-lua-insecure` | `InsecureSyntax` | 脚本直接下发 → 链里有 Lua 过滤器，脚本在代理里跑起来，响应里带着它加的头 |
+| `eg-poc-lua-strict` | `Strict` | 脚本在控制面被拒 → 策略的状态是 `Accepted=False`（`reason=Invalid`，消息里带着沙箱的报错），代理的过滤器链里**没有** Lua 过滤器；策略无效，Envoy Gateway 干脆不服务这条路由，请求由网关自己答 **500** |
+| `eg-poc-lua-insecure` | `InsecureSyntax` | 只查语法 → 策略 `Accepted=True`，脚本直接下发 → 链里有 Lua 过滤器，脚本在代理里跑起来，路由照常 200，响应里带着它加的头 |
+
+那个 **500** 是值得记住的：被拒的不是脚本，是**策略** —— 策略无效，挂在它上面的
+路由就不被服务了（config dump 里那条路由变成一个 `direct_response: 500`）。
+所以症状是"这条路由 500 了"，而不是"网关不报错、只是少了个过滤器"。
 
 ### 集群外访问依赖 k3s ServiceLB
 
@@ -996,10 +1000,11 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 18. **默认的 Lua 校验级别会让控制面替你跑脚本**。`Strict`（默认）不是"查一遍
     语法"，而是控制面**在沙箱里把脚本执行一遍**：脚本用上被抹掉的函数（或者
     读了不在名单里的环境变量、碰了不在名单里的文件），就通不过，**进不了数据
-    面**。所以一个在代理里跑得好好的脚本，换到默认配置下可能压根不生效 ——
-    而症状是"网关像没装这个过滤器一样"，不报错。`InsecureSyntax` 只查语法，
-    但那样控制面就成了跑别人代码的地方（策略是跨 namespace 被监听的）。沙箱的
-    白名单在 `strictValidation.allowedEnvVars` / `allowedPaths` 里（T81）。
+    面**。而且被拒的是**策略**：策略的状态变成 `Accepted=False`
+    （`reason=Invalid`，消息里带着沙箱的报错），挂在它上面的路由 Envoy Gateway
+    干脆不服务 —— 请求直接 **500**。`InsecureSyntax` 只查语法，但那样控制面就
+    成了跑别人代码的地方（策略是跨 namespace 被监听的）。沙箱的白名单在
+    `strictValidation.allowedEnvVars` / `allowedPaths` 里（T81）。
 19. **config dump 里提到过滤器名字的地方不止一处**。想看过滤器链的顺序，
     grep 一句 `"name": "envoy.filters.http.cors"` 是不够的：bootstrap 里列着这个
     Envoy 版本**认识的全部**过滤器（链上有没有它都列），路由的
