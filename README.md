@@ -211,7 +211,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T75 | passive health check (BackendTrafficPolicy) | 被动健康检查（异常点检测）：后端连续返 5xx 就把它从负载均衡里摘出去，过一会儿再放回来 |
 | T76 | circuit breaker thresholds (BackendTrafficPolicy) | 熔断阈值：`maxConnections`（对后端开几条连接）和 `maxPendingRequests`（几个请求可以排队等连接），队列满了就立刻被拒 |
 | T77 | retry timeout and trigger (BackendTrafficPolicy) | 重试的两个边角：每次尝试自己的时限（超时回 504）和到底什么算"值得重试"（409 只有 `retriable-4xx` 认） |
-| T78 | global rate limit (BackendTrafficPolicy) | 全局限流：计数器放在 Redis 里，**所有副本共用一份预算**（本地限流是每个副本各算各的）；超预算的请求回 429，响应头带 `x-envoy-ratelimited: true` |
+| T78 | global rate limit (BackendTrafficPolicy) | 全局限流：计数器放在 Redis 里，**所有副本共用一份预算**（本地限流是每个副本各算各的）；超预算的请求回 429，响应头带 `x-ratelimit-remaining: 0`（注意**没有** `x-envoy-ratelimited`） |
 | T79 | request buffer limit (BackendTrafficPolicy) | 请求缓冲上限：`BufferAndLimit` 先把整个 body 收下来再转发，超限回 413；`LimitOnly` 只抬高缓冲上限、自己不缓存 body，body 直接流给后端 |
 | T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
 
@@ -738,8 +738,14 @@ config:
 manifest 装的话得改 ConfigMap `envoy-gateway-config` 再重启控制面。）
 
 用例的办法很直接：把预算在**一个**副本上花光，再去问**另一个**副本 ——
-后者的本地计数器还是空的，但预算已经没了，所以它也得拒：**429**，响应头带
-`x-envoy-ratelimited: true`。本地限流的话，第二个副本会照常放行。
+后者的本地计数器还是空的，但预算已经没了，所以它也得拒：**429**。响应头带
+`x-ratelimit-limit: 2, 2;w=60` 和 `x-ratelimit-remaining: 0`（这就是清单里
+`xRateLimitHeaders: DraftVersion03` 要的那几个头），另外还有 `retry-after`。
+本地限流的话，第二个副本会照常放行。
+
+（**没有** `x-envoy-ratelimited` 这个头：Envoy 文档说限流过滤器会加它，除非
+`disable_x_envoy_ratelimited_header` 为真 —— 而 Envoy Gateway 生成的配置里
+恰恰把它设成了真。手册里那些 2023 年的示例输出已经过期。）
 
 （这个 Gateway 带自己的 EnvoyProxy，**两个副本** —— 一个副本没有"共享"可
 说。Service 会把请求随机摊到两个副本上，所以用例是直接 port-forward 到
@@ -915,6 +921,11 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 16. **全局限流要自己备 Redis**。Envoy Gateway 会把**限流服务**跟控制面一起
     部署起来，但计数器背后的 Redis 得自己提供 —— 限流服务比 Redis 先起来，
     所以 setup 阶段要等 Redis 出现之后再等它 ready（T78）。
+17. **全局限流的 429 上没有 `x-envoy-ratelimited`**。Envoy 文档说限流过滤器会加
+    这个头，除非 `disable_x_envoy_ratelimited_header` 为真 —— 而 Envoy Gateway
+    生成的过滤器配置里恰恰把它设成了真（config dump 里能直接看到）。手册里
+    那些 2023 年的示例输出已经过期。能看的是 `x-ratelimit-*` 那几个头
+    （`xRateLimitHeaders: DraftVersion03` 要的）和 `retry-after`（T78）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。

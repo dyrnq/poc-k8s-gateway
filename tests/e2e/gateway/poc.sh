@@ -3016,9 +3016,23 @@ case_global_rate_limit() {
         replica_forward_stop
         return 1
     fi
-    # Envoy marks a request that the rate limit service refused.
-    if ! grep -qi "^x-envoy-ratelimited" <<<"${headers}"; then
-        echo "the refusal carries no x-envoy-ratelimited header"
+    # The x-ratelimit-* headers are the ones the limit asked for
+    # (xRateLimitHeaders: DraftVersion03). The remaining budget is
+    # zero — and the counter that says so lives in Redis, shared by
+    # both replicas.
+    #
+    # There is deliberately *no* x-envoy-ratelimited header here: Envoy
+    # Gateway generates the filter with
+    # disable_x_envoy_ratelimited_header: true, so the header the Envoy
+    # documentation talks about is not emitted.
+    if ! grep -qiE "^x-ratelimit-remaining: 0([^0-9]|$)" <<<"${headers}"; then
+        echo "the refusal does not report an exhausted budget"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+    if ! grep -qiE "^x-ratelimit-limit: 2([^0-9]|$)" <<<"${headers}"; then
+        echo "the refusal does not report the configured limit"
         echo "${headers}"
         replica_forward_stop
         return 1
