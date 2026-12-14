@@ -42,6 +42,21 @@ gateway_dump_failure() {
 
     _dump "nodes.txt" kubectl get nodes -o wide
     _dump "eg-pods.txt" kubectl -n "$eg_ns" get pods -o wide
+    # The CRDs decide which fields a manifest may carry: a field the
+    # schema does not know is rejected outright ("unknown field"), and
+    # the schema that is actually installed is invisible in every
+    # object dumped below. Without this, a manifest the cluster
+    # rejected looks like a manifest that was simply never applied.
+    _dump "crd-versions.txt" kubectl get crd \
+        -o custom-columns=NAME:.metadata.name,VERSIONS:.spec.versions[*].name,STORED:.status.storedVersions
+    # The schema the API server validates against (OpenAPI v3 of the
+    # Gateway API group-version): "sessionPersistence" shows up here
+    # only when the installed schema knows the field.
+    _dump "crd-gatewayapi-schema.txt" bash -c '
+        kubectl get --raw /openapi/v3/apis/gateway.networking.k8s.io/v1 |
+            tr "," "\n" |
+            grep -o "\"sessionPersistence\"\|\"io.k8s.gateway.networking.v1.HTTPRouteRule\"" |
+            sort -u'
     _dump "eg-deployment.txt" kubectl -n "$eg_ns" get deploy,svc -o wide
     _dump "eg-controller.log" \
         kubectl -n "$eg_ns" logs deployment/envoy-gateway --tail=200
