@@ -7,9 +7,13 @@ name: Envoy Gateway POC
 # result only depends on the code in this repository, not on the state
 # of a long-lived cluster.
 #
-#   k3s ──► Envoy Gateway (Helm) ──► Gateway API objects ──► 20 assertions
+#   k3s ──► Envoy Gateway (Helm) ──► Gateway API objects ──► 66 assertions
 #
 # The k3s install step is shared with mntrs' setup-k3s-test-env action.
+#
+# README.md is deliberately NOT in the path filters: the pipeline
+# exercises the manifests and the scripts, so a documentation-only
+# commit has nothing to prove and would burn a k3s cluster for nothing.
 
 on:
   push:
@@ -18,14 +22,12 @@ on:
       - '.github/**'
       - 'tests/**'
       - 'scripts/**'
-      - 'README.md'
   pull_request:
     branches: [main, master]
     paths:
       - '.github/**'
       - 'tests/**'
       - 'scripts/**'
-      - 'README.md'
   workflow_dispatch:
     inputs:
       eg_version:

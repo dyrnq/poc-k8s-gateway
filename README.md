@@ -331,7 +331,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | `enableExtensionBackends` | 关 | `EnvoyExtensionPolicy.spec.backends` 里的 HTTP callout 依赖 | 开（T45 的 Lua 回调后端） |
 | `enableLua` | 关 | Lua 类型的 `EnvoyExtensionPolicy` | 开（T44、T45） |
 | `disableLua` | 关 | 已废弃，跟 `enableLua` 互斥 | 不用 |
-| `enableSDSSecretRef` | 关 | 从 `type: gateway.envoyproxy.io/sds` 的 Secret 里读 SDS 设置 | 不用 |
+| `enableSDSSecretRef` | 关 | listener 的 `tls.certificateRefs` 指向 `type: gateway.envoyproxy.io/sds` 的 Secret 时，让 Envoy 自己去外部 SDS 服务器取证书 | 不用 |
 
 这个 POC 用到的四个在装控制面时打开（`tests/e2e/common/install-envoy-gateway.sh`）：
 
