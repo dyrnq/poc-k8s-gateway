@@ -2891,7 +2891,7 @@ validate() {
     run_case "T50 cross-namespace reference (ReferenceGrant)" case_reference_grant
     run_case "T51 client IP detection (ClientTrafficPolicy)" case_client_ip_detection
     run_case "T52 path normalization (ClientTrafficPolicy)" case_path_normalization
-    run_case "T53 PROXY protocol (ClientTrafficPolicy)" case_proxy_protocol
+    run_case "T53 PROXY protocol (BackendTrafficPolicy)" case_proxy_protocol
     run_case "T54 gRPC JSON transcoder (HTTPRouteFilter)" case_grpc_json_transcoder
     run_case "T55 credential injection (HTTRouteFilter)" case_credential_injection
     run_case "T56 traffic mirroring (RequestMirror)" case_request_mirror

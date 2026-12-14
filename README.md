@@ -303,6 +303,47 @@ TCP listener 选 8443 而不是 9000，是因为 k3s ServiceLB 默认的端口�
 | `nginx:alpine` | 把 method/path/host/自定义头原样反射出来，用来断言"路径改写和请求头确实穿过了 Envoy" |
 | `alpine/socat:1.7.4.3-r0` | TCP 回显，兼作 TCP 客户端（集群内外都用它，runner 上不需要额外工具） |
 
+### 扩展 API 覆盖情况（gateway.envoyproxy.io/v1alpha1）
+
+Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD**
+（文档里还列了一个 `EnvoyGateway`，那是控制面自己的配置资源，不是 CRD）。
+这八个这里全都有用例，每个都跑在真的 Envoy 上：
+
+| Kind | 干什么 | 用例 | 清单 | 默认是否生效 |
+|------|--------|------|------|--------------|
+| `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移 | T36、T37、T41、T42 | 36、37、41、42 | 否，要开 `enableBackend` |
+| `BackendTrafficPolicy` | 后端侧策略：超时、重试、一致性哈希、健康检查、限流、熔断、故障注入、压缩、限带宽、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59 | 32、33、34、37、38、39、47、48、49、53、58、59 | 是 |
+| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化 | T51、T52 | 51 | 是 |
+| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60 | 44、45、46、60 | 是（Lua 另需 `enableLua`） |
+| `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
+| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、访问日志格式、Prometheus 指标 | T03、T04、T05、T16、T17、T18、T26 | 20、21 | 是 |
+| `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径 | T30、T54、T55、T61、T62、T63、T65 | 30、54、55、61、62、63、65 | 是 |
+| `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证 | T28、T29、T40 | 28、29、40 | 是 |
+
+"清单"列是 `tests/e2e/gateway/manifests/` 下的文件名前缀。
+
+两个默认关掉的开关在装控制面时打开（`tests/e2e/common/install-envoy-gateway.sh`）：
+
+```bash
+--set config.envoyGateway.extensionApis.enableBackend=true
+--set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true
+```
+
+没开的话资源不会被 reconcile —— 现象是"资源被 API server 接受了，但一点效果
+都没有"，不看控制面日志很难发现。
+
+几点值得单独说的：
+
+- `EnvoyProxy` 是靠 GatewayClass 的 `parametersRef` 引进来的，所以它坏了
+  最先反映在 **T03**（GatewayClass 不 Accepted）而不是代理本身；
+  **T26** 之所以能"替换代理 Pod 期间零失败"，靠的是里面的 `replicas: 2`
+  （EG 默认是 1），**T17/T18** 查的则是 `telemetry` 那段配置生效后的结果。
+- `Backend` 和 `BackendTrafficPolicy` 经常一起出现（T37 的故障转移就是
+  `Backend.fallback` 配 `BackendTrafficPolicy.healthCheck`）。
+- `HTTPRouteFilter` 只覆盖标准 API 装不下的那部分：直接应答、gRPC 转码、
+  注入凭据、正则改路径。响应头改写（T31）和整条路径替换（T64）走的是标准
+  `ResponseHeaderModifier` / `ReplaceFullPath`，**不是**这个 CRD。
+
 ### 扩展 API：EnvoyExtensionPolicy
 
 Envoy Gateway 唯一能把"自己的过滤器"装进数据面、而不重编 Envoy 的办法。
