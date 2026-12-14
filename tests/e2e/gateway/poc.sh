@@ -3296,10 +3296,10 @@ case_filter_order() {
 # How strictly the Lua scripts are validated (EnvoyProxy.spec.lua).
 #
 # Strict is the default: the control plane *runs* the script in a
-# sandbox, and a script that reads an environment variable is refused
-# there — it never reaches the proxy, so the proxy has no Lua filter at
-# all. InsecureSyntax only looks at the syntax: the same script goes
-# straight to the proxy and runs there.
+# sandbox, and a script that uses one of the functions the sandbox
+# takes away is refused there — it never reaches the proxy, so the
+# proxy has no Lua filter at all. InsecureSyntax only looks at the
+# syntax: the same script goes straight to the proxy and runs there.
 case_lua_validation() {
     local url_strict url_insecure headers chains status
 

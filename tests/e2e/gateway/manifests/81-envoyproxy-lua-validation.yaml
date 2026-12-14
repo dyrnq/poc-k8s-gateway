@@ -1,19 +1,22 @@
 # How strictly the Lua scripts are validated — EnvoyProxy.spec.lua.
 #
 # The default level (Strict) makes the *control plane* run the script in
-# a sandbox before it is allowed into the data plane: a script that
-# reads an environment variable is refused there, so it never reaches
-# the proxy. InsecureSyntax only looks at the syntax — the same script
-# goes straight to the proxy and runs there.
+# a sandbox before it is allowed into the data plane. The sandbox takes
+# a list of functions away (io.popen, os.execute, require, load,
+# debug, rawget, …) and it gates the ones that reach outside the
+# script: reading an environment variable needs the variable on the
+# allowlist, opening a file needs the path on the allowlist.
+#
+# A script that uses one of the taken-away functions does not get past
+# the control plane — it never reaches the proxy. InsecureSyntax only
+# looks at the syntax: the same script goes straight to the proxy and
+# runs there.
 #
 # Two Gateways, two EnvoyProxies, one script: the only difference
-# between them is the validation level. The script reads one environment
-# variable, POC_LUA_PROBE — which is never set anywhere in this POC (not
-# in the manifests, not in the deployment), so there is no value to keep
-# secret. The script reports only *whether* the variable was found
-# ("found") or not ("unset"), never its value, so the header it adds
-# cannot leak anything even if the variable were set later. What the
-# test actually looks at is that the header is there at all.
+# between them is the validation level. The script uses rawget — a
+# plain base-library function, and one of the ones the sandbox takes
+# away. Nothing is read out of the proxy: the value in the header is a
+# literal in the script.
 #
 # The sandbox can be told what a script may reach:
 # `strictValidation.allowedEnvVars` (os.getenv, os.setenv) and
@@ -125,13 +128,17 @@ spec:
     - type: Inline
       inline: |
         function envoy_on_request(request_handle)
-          local probe = os.getenv("POC_LUA_PROBE")
-          request_handle:headers():add("x-poc-lua-probe", probe and "found" or "unset")
+          -- rawget is one of the functions the sandbox takes away, so
+          -- under the Strict validation this script does not get past
+          -- the control plane. The value is a literal in the script:
+          -- nothing is read out of the proxy.
+          local value = rawget({ probe = "ran" }, "probe")
+          request_handle:headers():add("x-poc-lua-probe", value)
         end
 
         function envoy_on_response(response_handle)
-          local probe = os.getenv("POC_LUA_PROBE")
-          response_handle:headers():add("x-poc-lua-probe", probe and "found" or "unset")
+          local value = rawget({ probe = "ran" }, "probe")
+          response_handle:headers():add("x-poc-lua-probe", value)
         end
 ---
 apiVersion: gateway.networking.k8s.io/v1
@@ -167,11 +174,15 @@ spec:
     - type: Inline
       inline: |
         function envoy_on_request(request_handle)
-          local probe = os.getenv("POC_LUA_PROBE")
-          request_handle:headers():add("x-poc-lua-probe", probe and "found" or "unset")
+          -- The same script as on the strict Gateway. Here the
+          -- validation only looks at the syntax, so the script goes
+          -- to the proxy as it is — and rawget is an ordinary
+          -- function there.
+          local value = rawget({ probe = "ran" }, "probe")
+          request_handle:headers():add("x-poc-lua-probe", value)
         end
 
         function envoy_on_response(response_handle)
-          local probe = os.getenv("POC_LUA_PROBE")
-          response_handle:headers():add("x-poc-lua-probe", probe and "found" or "unset")
+          local value = rawget({ probe = "ran" }, "probe")
+          response_handle:headers():add("x-poc-lua-probe", value)
         end

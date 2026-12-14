@@ -214,7 +214,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T78 | global rate limit (BackendTrafficPolicy) | 全局限流：计数器放在 Redis 里，**所有副本共用一份预算**（本地限流是每个副本各算各的）；超预算的请求回 429，响应头带 `x-ratelimit-remaining: 0`（注意**没有** `x-envoy-ratelimited`） |
 | T79 | request buffer limit (BackendTrafficPolicy) | 请求缓冲上限：`BufferAndLimit` 先把整个 body 收下来再转发，超限回 413；`LimitOnly` 只抬高缓冲上限、自己不缓存 body，body 直接流给后端 |
 | T80 | filter order (EnvoyProxy) | 过滤器顺序（`EnvoyProxy.spec.filterOrder`）：默认顺序里**故障注入在 CORS 之前**，所以预检请求被注入的 503 掐掉；把 CORS 挪到故障注入前面，预检就有人答了（200），普通请求照样撞上注入的故障（503） |
-| T81 | Lua validation level (EnvoyProxy) | Lua 校验级别（`EnvoyProxy.spec.lua.validationType`）：`Strict`（默认）下控制面**把脚本在沙箱里跑一遍**，读环境变量的脚本在那里就被拒了，根本进不了数据面；`InsecureSyntax` 只查语法，同一个脚本直接下发到代理里跑 |
+| T81 | Lua validation level (EnvoyProxy) | Lua 校验级别（`EnvoyProxy.spec.lua.validationType`）：`Strict`（默认）下控制面**把脚本在沙箱里跑一遍**，用了沙箱抹掉的函数的脚本在那里就被拒了，根本进不了数据面；`InsecureSyntax` 只查语法，同一个脚本直接下发到代理里跑 |
 | T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
 
 ---
@@ -812,16 +812,18 @@ dump 里把两条链的过滤器顺序读出来对了一遍 —— 读的是连�
 
 为什么默认这么严：`EnvoyExtensionPolicy` 是跨 namespace 被监听的，任何人都能
 在自己的 namespace 里建一个带 Lua 的策略 —— 如果控制面不验，**这段代码就是在
-控制面进程里跑的**。沙箱管的是脚本能碰什么：`strictValidation.allowedEnvVars`
-（`os.getenv` / `os.setenv`）和 `strictValidation.allowedPaths`（`io.open`
-那一类文件操作）—— 不在名单里的访问一律拒绝，另外 `/etc`、`/proc`、`/sys`、
-`/certs`、`/var/run/secrets`、`/run/secrets` 这些路径**永远**拒绝，加进名单
-也不行。
+控制面进程里跑的**。沙箱管的是脚本能碰什么，一层是**名单**：
+`strictValidation.allowedEnvVars`（`os.getenv` / `os.setenv`）和
+`strictValidation.allowedPaths`（`io.open` 那一类文件操作）—— 不在名单里的访问
+一律拒绝，另外 `/etc`、`/proc`、`/sys`、`/certs`、`/var/run/secrets`、
+`/run/secrets` 这些路径**永远**拒绝，加进名单也不行；另一层是**直接抹掉**一批
+函数（`io.popen`、`os.execute`、`require`、`load` / `loadstring`、`debug`、
+`rawget` / `rawset`、`getmetatable` / `setmetatable`、`_G`……），脚本用上它们
+就通不过。
 
-用例的办法：同一个脚本（读一个环境变量）挂在两个 Gateway 上，两个 Gateway
-各带一个 EnvoyProxy，**只有校验级别不同**。脚本读的那个变量（`POC_LUA_PROBE`）
-在整个 POC 里**从来没有被设置过**，脚本也只回报"找没找到"（`found` / `unset`），
-不回报它的值 —— 所以响应里不可能带出任何机密的内容：
+用例的办法：同一个脚本挂在两个 Gateway 上，两个 Gateway 各带一个 EnvoyProxy，
+**只有校验级别不同**。脚本里用的是 `rawget` —— 沙箱抹掉的正是这个函数，脚本里
+没有任何机密：它不读环境变量、不碰文件，头里的值是脚本里的一个字面量。
 
 | Gateway | 校验级别 | 结果 |
 |---|---|---|
@@ -992,12 +994,12 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     那些 2023 年的示例输出已经过期。能看的是 `x-ratelimit-*` 那几个头
     （`xRateLimitHeaders: DraftVersion03` 要的）和 `retry-after`（T78）。
 18. **默认的 Lua 校验级别会让控制面替你跑脚本**。`Strict`（默认）不是"查一遍
-    语法"，而是控制面**在沙箱里把脚本执行一遍**：读环境变量、碰文件这些操作在
-    沙箱里被拒，脚本就通不过，**进不了数据面**。所以一个在代理里跑得好好的
-    脚本，换到默认配置下可能压根不生效 —— 而症状是"网关像没装这个过滤器
-    一样"，不报错。`InsecureSyntax` 只查语法，但那样控制面就成了跑别人代码
-    的地方（策略是跨 namespace 被监听的）。沙箱的白名单在
-    `strictValidation.allowedEnvVars` / `allowedPaths` 里（T81）。
+    语法"，而是控制面**在沙箱里把脚本执行一遍**：脚本用上被抹掉的函数（或者
+    读了不在名单里的环境变量、碰了不在名单里的文件），就通不过，**进不了数据
+    面**。所以一个在代理里跑得好好的脚本，换到默认配置下可能压根不生效 ——
+    而症状是"网关像没装这个过滤器一样"，不报错。`InsecureSyntax` 只查语法，
+    但那样控制面就成了跑别人代码的地方（策略是跨 namespace 被监听的）。沙箱的
+    白名单在 `strictValidation.allowedEnvVars` / `allowedPaths` 里（T81）。
 19. **config dump 里提到过滤器名字的地方不止一处**。想看过滤器链的顺序，
     grep 一句 `"name": "envoy.filters.http.cors"` 是不够的：bootstrap 里列着这个
     Envoy 版本**认识的全部**过滤器（链上有没有它都列），路由的
