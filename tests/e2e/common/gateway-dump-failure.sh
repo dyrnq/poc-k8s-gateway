@@ -47,8 +47,10 @@ gateway_dump_failure() {
     # the schema that is actually installed is invisible in every
     # object dumped below. Without this, a manifest the cluster
     # rejected looks like a manifest that was simply never applied.
+    # The channel (standard / experimental) is what says which schema
+    # the cluster ended up serving.
     _dump "crd-versions.txt" kubectl get crd \
-        -o custom-columns=NAME:.metadata.name,VERSIONS:.spec.versions[*].name,STORED:.status.storedVersions
+        -o custom-columns=NAME:.metadata.name,VERSIONS:.spec.versions[*].name,STORED:.status.storedVersions,CHANNEL:.metadata.annotations.gateway\\.networking\\.k8s\\.io/channel
     # The schema the API server validates against (OpenAPI v3 of the
     # Gateway API group-version): "sessionPersistence" shows up here
     # only when the installed schema knows the field.

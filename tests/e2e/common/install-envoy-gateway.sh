@@ -37,6 +37,93 @@ EG_VERSION="${EG_VERSION:-v1.10.1}"
 EG_NAMESPACE="${EG_NAMESPACE:-envoy-gateway-system}"
 EG_CHART="oci://docker.io/envoyproxy/gateway-helm"
 
+# ---------------------------------------------------------------------------
+# Gateway API schema
+# ---------------------------------------------------------------------------
+#
+# The API server rejects a manifest that carries a field its schema does
+# not know ("strict decoding error: unknown field ..."), and the POC uses
+# a field that only exists in the *experimental* Gateway API channel:
+# HTTPRoute.spec.rules[].sessionPersistence.
+#
+# Helm installs the Gateway API CRDs from the chart's crds/ directory,
+# which Helm only touches on install — so what the API server ends up
+# serving is not guaranteed to be the channel the POC needs. A cluster
+# that serves the standard channel answers every other manifest fine and
+# rejects only the one with the experimental field, which is a very
+# confusing way to fail. So check the served schema before the POC
+# applies anything.
+
+# Channel (standard / experimental) the Gateway API CRDs in the chart
+# carry. Printed as a diagnostic: it says what the chart intends to
+# install, the check below says what the cluster actually serves.
+_gatewayapi_chart_channel() {
+    local namespace="$1"
+    helm show crds eg --namespace "$namespace" 2>/dev/null \
+        | grep -E 'gateway\.networking\.k8s\.io/(channel|bundle-version)' \
+        | sed 's/^ *//' | sort -u
+}
+
+# 0 when the served HTTPRoute v1 schema knows sessionPersistence.
+_gatewayapi_schema_has_session_persistence() {
+    local t
+    t="$(kubectl get crd httproutes.gateway.networking.k8s.io \
+        -o jsonpath='{.spec.versions[?(@.name=="v1")].schema.openAPIV3Schema.properties.spec.properties.rules.items.properties.sessionPersistence.type}' \
+        2>/dev/null)"
+    [ -n "$t" ]
+}
+
+# Re-apply the Gateway API CRDs that ship with the chart.
+#
+# The chart installs a "safe-upgrades" ValidatingAdmissionPolicy that
+# refuses experimental CRDs on top of standard ones — exactly the repair
+# wanted here, so the policy goes first. It is a guard rail for real
+# upgrades; this cluster is thrown away after the run.
+_repair_gatewayapi_crds() {
+    local namespace="$1"
+    echo "=== re-applying the Gateway API CRDs from the chart ==="
+    kubectl delete validatingadmissionpolicy safe-upgrades.gateway.networking.k8s.io \
+        --ignore-not-found
+    kubectl delete validatingadmissionpolicybinding safe-upgrades.gateway.networking.k8s.io \
+        --ignore-not-found
+    helm show crds eg --namespace "$namespace" \
+        | kubectl apply --server-side --force-conflicts -f -
+    kubectl wait --timeout=2m --for=condition=Established \
+        crd/httproutes.gateway.networking.k8s.io
+}
+
+# Make sure the cluster serves a Gateway API schema the POC can use:
+# wait for it, and repair the CRDs if it never shows up.
+ensure_gatewayapi_schema() {
+    local namespace="$1"
+    local wait_s="${EG_SCHEMA_WAIT:-60}"
+    local waited=0
+
+    echo "=== Gateway API CRDs in the chart ==="
+    _gatewayapi_chart_channel "$namespace" || true
+
+    while [ "$waited" -lt "$wait_s" ]; do
+        if _gatewayapi_schema_has_session_persistence; then
+            echo "=== served HTTPRoute schema knows sessionPersistence ==="
+            return 0
+        fi
+        sleep 3
+        waited=$(( waited + 3 ))
+    done
+
+    echo "::warning::the served HTTPRoute schema does not know sessionPersistence"
+    kubectl get crd httproutes.gateway.networking.k8s.io -o json \
+        | jq -r '.metadata.annotations // {} | to_entries[] | "\(.key)=\(.value)"' 2>/dev/null || true
+    _repair_gatewayapi_crds "$namespace" || return 1
+
+    if _gatewayapi_schema_has_session_persistence; then
+        echo "=== served HTTPRoute schema knows sessionPersistence (after repair) ==="
+        return 0
+    fi
+    echo "::error::the served HTTPRoute schema still does not know sessionPersistence"
+    return 1
+}
+
 install_envoy_gateway() {
     local version="${1:-$EG_VERSION}"
     local namespace="${2:-$EG_NAMESPACE}"
@@ -101,6 +188,11 @@ install_envoy_gateway() {
         crd/envoyproxies.gateway.envoyproxy.io \
         crd/backendtrafficpolicies.gateway.envoyproxy.io \
         crd/envoyextensionpolicies.gateway.envoyproxy.io
+
+    # Established is not the same as "usable": the CRD can be
+    # Established and still serve a schema that does not know the
+    # fields the POC applies.
+    ensure_gatewayapi_schema "$namespace" || return 1
 
     kubectl --namespace "$namespace" get pods -o wide
 }
