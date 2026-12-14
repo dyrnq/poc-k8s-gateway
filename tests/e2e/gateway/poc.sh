@@ -663,7 +663,8 @@ wait_for_workloads() {
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Available \
         deployment/echo-v1 deployment/echo-v2 deployment/echo-hdr deployment/echo-tcp \
         deployment/echo-grpc-v1 deployment/echo-grpc-v2 deployment/echo-tls \
-        deployment/echo-slow deployment/echo-flaky deployment/echo-hash \
+        deployment/echo-slow deployment/echo-slow-keepalive \
+        deployment/echo-flaky deployment/echo-hash \
         deployment/echo-failover-primary deployment/echo-failover-fallback \
         deployment/auth-service deployment/echo-mtls \
         deployment/lookup-service deployment/grpc-ext-proc \
@@ -2745,7 +2746,7 @@ case_passive_health_check() {
 # maxParallelRequests alone the excess is shed right away, here one of
 # them waits for the connection to become free and is served later.
 case_circuit_breaker_thresholds() {
-    local url out served shed queued
+    local url out served shed waited cx
     url="$(gateway_service_url_for "${POC_BREAKER_GATEWAY}" "${POC_BREAKER_PORT}")" || {
         echo "gateway service not found"; return 1; }
 
@@ -2756,9 +2757,9 @@ case_circuit_breaker_thresholds() {
     # so the connection pool is a single one and the thresholds below
     # mean the same thing on every machine:
     #
-    #   2 requests   dispatched right away   -> 200 after 5s
+    #   1 request    dispatched right away   -> 200 after 5s
     #   1 request    waits for a connection  -> 200 after ~10s
-    #   5 requests   rejected right away     -> 503 in no time
+    #   6 requests   rejected right away     -> 503 in no time
     #
     # The requests are started inside the client pod: one `kubectl exec`
     # per request would spread them over a second or two, and by then
@@ -2778,7 +2779,9 @@ case_circuit_breaker_thresholds() {
     printf '%s\n' "${out}" | sed 's/^/  /'
     served="$(printf '%s\n' "${out}" | awk '$1 == "200"' | wc -l)"
     shed="$(printf '%s\n' "${out}" | awk '$1 == "503" && $2 < 1' | wc -l)"
-    queued="$(printf '%s\n' "${out}" | awk '$1 == "200" && $2 >= 8' | wc -l)"
+    # One request needs five seconds, so every request that took
+    # longer than that waited for something: the connection.
+    waited="$(printf '%s\n' "${out}" | awk '$2 >= 4' | wc -l)"
 
     if [ "${served}" -lt 1 ]; then
         echo "no request reached the backend"
@@ -2788,10 +2791,22 @@ case_circuit_breaker_thresholds() {
         echo "no request was rejected right away by the circuit breaker"
         return 1
     fi
-    # The request that waited for the connection: it was served, but
-    # only after the one in front of it had finished.
-    if [ "${queued}" -lt 1 ]; then
+    # Two requests took longer than the backend needs for one request:
+    # the one that was dispatched right away and the one that had to
+    # wait for the connection to become free.
+    if [ "${waited}" -lt 2 ]; then
         echo "no request waited for the connection to become free"
+        return 1
+    fi
+
+    # `maxConnections: 1` means one connection to the backend. Envoy's
+    # own counter says how many it opened.
+    cx="$(envoy_admin_all_pods "/stats" \
+        "eg-poc-breaker-threshold.*upstream_cx_total" "${POC_BREAKER_GATEWAY}" |
+        awk '{print $2}' | head -1)"
+    echo "connections to the backend: ${cx:-<none>}"
+    if [ "${cx:-0}" != "1" ]; then
+        echo "expected exactly one connection to the backend, got ${cx:-<none>}"
         return 1
     fi
     echo "the excess was shed right away, one request waited for the connection"

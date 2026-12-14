@@ -17,16 +17,14 @@
 # would then depend on the number of CPUs of the machine. With a single
 # thread the numbers are the same everywhere:
 #
-#   maxConnections: 1       the effective limit is "limit + endpoints x
-#                           pools" (Envoy's documentation), so here
-#                           1 + 1 x 1 = 2 connections to the backend
-#   maxPendingRequests: 1   one request may wait for a connection
+#   maxConnections: 1       one connection to the backend
+#   maxPendingRequests: 1   one request may wait for that connection
 #
 # Eight requests at the same time therefore end up like this:
 #
-#   2 requests   dispatched right away   → 200 after 5s
+#   1 request    dispatched right away   → 200 after 5s
 #   1 request    waits for a connection  → 200 after ~10s
-#   5 requests   rejected right away     → 503 in no time
+#   6 requests   rejected right away     → 503 in no time
 #
 # The queued request is the point of this case: with
 # `maxParallelRequests` alone (T48) the excess is shed without waiting
@@ -36,6 +34,104 @@
 # (Do not set `maxPendingRequests: 0` here: that counts the requests
 # waiting for a connection, and the very first request waits for the
 # connection to be established — so it rejects that one too.)
+#
+# A note on the connection count: Envoy's documentation gives an upper
+# bound of "limit + endpoints × pools" for the number of connections.
+# That bound is about what happens *after* the breaker has overflowed —
+# Envoy then still gives the host that load balancing picked *at least
+# one* connection. Here the host already has one (it is just busy), so
+# the limit is what counts: one connection. The case checks that with
+# Envoy's own counter (`upstream_cx_total`).
+---
+# The backend of this case: the slow one, but behind an nginx that
+# keeps the connection open.
+#
+# The socat backend (echo-slow) answers and closes the connection
+# right afterwards. That is fine for the timeout cases, but not here:
+# the request that waits for the busy connection would be put on the
+# connection that is being closed and would fail instead of being
+# served — that is the backend closing the connection, not the gateway
+# refusing the request.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-slow-keepalive-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+
+        location / {
+            # The socat backend needs five seconds per request and
+            # closes the connection afterwards. nginx opens a new
+            # connection to it for every request but keeps the
+            # connection to the gateway (Envoy) open.
+            proxy_pass http://echo-slow.eg-poc.svc.cluster.local:8080;
+            proxy_http_version 1.0;
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-slow-keepalive
+  namespace: eg-poc
+  labels:
+    app: echo-slow-keepalive
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-slow-keepalive
+  template:
+    metadata:
+      labels:
+        app: echo-slow-keepalive
+    spec:
+      volumes:
+        - name: config
+          configMap:
+            name: echo-slow-keepalive-config
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          # Not an HTTP probe: every request takes five seconds, and a
+          # probe that times out would keep the pod from ever becoming
+          # ready.
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-slow-keepalive
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-slow-keepalive
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
@@ -89,7 +185,7 @@ spec:
             type: PathPrefix
             value: /breaker-threshold
       backendRefs:
-        - name: echo-slow
+        - name: echo-slow-keepalive
           port: 8080
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
