@@ -17,6 +17,12 @@
 # The header principal is the simplest of the principals
 # (`clientCIDRs` / `jwt` / `headers` / `clientIPGeoLocations`); a rule
 # matches only when *all* of its principals match.
+#
+# A rule needs *either* a principal or a CEL expression — an
+# `operation` alone is not enough, the CRD rejects it with "at least
+# one of principal or cel must be specified". Rule 1 has no identity
+# to match on (everybody may read), so it uses a CEL expression
+# instead; the method still comes from `operation`.
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -52,6 +58,7 @@ spec:
     rules:
       - name: allow-reads
         action: Allow
+        cel: "request.path.startsWith('/authz')"
         operation:
           methods:
             - GET
