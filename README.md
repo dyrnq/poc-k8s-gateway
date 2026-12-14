@@ -333,7 +333,7 @@ ClusterIP Service），跟别的用例完全隔开。
 | 设置 | 默认 | 配了之后 |
 |---|---|---|
 | `withUnderscoresAction` | 拒绝（400） | `Allow`：头名带下划线的请求放行，头照常到后端 |
-| `requestID` | `Generate`：客户端的 `X-Request-ID` 被换成新 UUID | `Preserve`：客户端自己带的 id 留着 |
+| `requestID` | 不配：客户端的 `X-Request-ID` 原样到后端 | `Generate`：换成网关自己的 UUID；`Preserve` 跟不配一样，客户端的 id 留着 |
 | `enableEnvoyHeaders` | 关：Envoy 自己的 `x-envoy-*` 头一律不发 | 开：响应里带上 `x-envoy-upstream-service-time` |
 | `host.stripTrailingHostDot` | 关：`example.com.` 匹配不到 `example.com` 那条路由（404） | 开：末尾的点是 DNS 根的残留，去掉 |
 | `maxRequestHeaderLimit` | 60 KiB | 1 KiB：超了回 **431**（不是 400，也不是 413） |
@@ -343,6 +343,9 @@ ClusterIP Service），跟别的用例完全隔开。
 - **默认值得自己确认**。"下划线头默认拒绝"是 Envoy 的默认值
   （`with_underscores_action`），EG 只是没改它 —— 所以断言里专门跟没配的
   listener 对照了一次，不然"放行了"可能只是因为默认值本来就是放行。
+  `requestID` 更明显：CRD 的注释写着"不配就是 `Generate`"（客户端的
+  `X-Request-ID` 会被换掉），但 v1.10.1 实测**不配就是原样透传** —— 只有
+  显式写 `Generate` 才会换成网关自己的 UUID。
 - **nginx 自己也会丢下划线头**。`underscores_in_headers` 默认是 off，头就算
   过了 Envoy 也到不了后端 —— 回显后端里得先把它打开（`10-backends.yaml`）。
 

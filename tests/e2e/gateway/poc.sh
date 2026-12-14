@@ -81,8 +81,8 @@ POC_PROXY_OPT_ROUTE="${POC_PROXY_OPT_ROUTE:-eg-poc-proxydown-opt}"
 # need a Gateway of their own too.
 POC_HEADERS_GATEWAY="${POC_HEADERS_GATEWAY:-eg-poc-headers}"
 POC_HEADERS_PORT="${POC_HEADERS_PORT:-8084}"
-POC_HEADERS_ROUTE="${POC_HEADERS_ROUTE:-eg-poc-headers}"
-POC_HEADERS_HOST_ROUTE="${POC_HEADERS_HOST_ROUTE:-eg-poc-headers-host}"
+POC_HEADERS_ROUTE="${POC_HEADERS_ROUTE:-eg-poc-hdrs}"
+POC_HEADERS_HOST_ROUTE="${POC_HEADERS_HOST_ROUTE:-eg-poc-hdrs-host}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -1409,11 +1409,14 @@ case_csrf() {
 proxy_protocol_request() {
     local host="$1" port="$2" client_ip="$3" path="$4" mode="${5:-proxy}"
     local payload=""
+    # The caller may hand in "host:port" (that is how the gateway URL
+    # is built); the address below needs the host on its own.
+    host="${host%%:*}"
     if [ "${mode}" != "no-proxy" ]; then
         # PROXY TCP4 <client-ip> <proxy-ip> <client-port> <proxy-port>
         payload="PROXY TCP4 ${client_ip} 10.96.0.1 12345 ${port}\r\n"
     fi
-    payload="${payload}GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n"
+    payload="${payload}GET ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
     kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
         sh -c "printf '${payload}' | socat -T5 - TCP:${host}:${port}" 2>&1
 }
@@ -1506,30 +1509,38 @@ case_client_traffic_policy_headers() {
         return 1
     fi
 
-    # X-Request-ID: kept when the policy says so, replaced by a fresh
-    # UUID otherwise.
+    # X-Request-ID: the listener that is told to generate one replaces
+    # the id the client chose with a UUID of its own.
     gw_request "${url}/hdrs" -H "X-Request-ID: poc-req-42" || true
     if [ "${REQ_CODE}" != "200" ]; then
         echo "expected 200 for a request with an X-Request-ID, got ${REQ_CODE} ${REQ_ERROR}"
         return 1
     fi
-    if ! grep -q "reqid=poc-req-42" <<<"${REQ_BODY}"; then
-        echo "the X-Request-ID was not kept: ${REQ_BODY}"
+    if grep -q "reqid=poc-req-42" <<<"${REQ_BODY}"; then
+        echo "the X-Request-ID of the client was not replaced: ${REQ_BODY}"
+        return 1
+    fi
+    if ! grep -qE "reqid=[0-9a-f]{8}-[0-9a-f]{4}-" <<<"${REQ_BODY}"; then
+        echo "the gateway did not generate an X-Request-ID of its own: ${REQ_BODY}"
         return 1
     fi
 
+    # The other way around: without the setting the id of the client
+    # reaches the backend unchanged.
     gw_request "${main_url}/rewrite" -H "X-Request-ID: poc-req-42" || true
     if [ "${REQ_CODE}" != "200" ]; then
         echo "expected 200 for a request with an X-Request-ID, got ${REQ_CODE} ${REQ_ERROR}"
         return 1
     fi
-    if grep -q "reqid=poc-req-42" <<<"${REQ_BODY}"; then
-        echo "the default listener kept the client's X-Request-ID, expected a generated one"
+    if ! grep -q "reqid=poc-req-42" <<<"${REQ_BODY}"; then
+        echo "the default listener did not keep the X-Request-ID of the client: ${REQ_BODY}"
         return 1
     fi
 
     # Envoy's own x-envoy-* headers are suppressed by default.
     headers="$(gw_response_headers "${url}/hdrs")"
+    echo "response headers of the headers gateway:"
+    printf '%s\n' "${headers}" | sed 's/^/  /'
     if ! grep -qiE "^x-envoy-upstream-service-time:[[:space:]]*[0-9]" <<<"${headers}"; then
         echo "expected an x-envoy-upstream-service-time response header"
         return 1
@@ -1542,9 +1553,19 @@ case_client_traffic_policy_headers() {
 
     # "example.com." is "example.com" — the route only answers to that
     # host name, so a 404 would mean the dot was not stripped.
-    gw_request "${url}/hdrs" -H "Host: example.com." || true
+    gw_request "${url}/hostdot" -H "Host: example.com." || true
     if [ "${REQ_CODE}" != "200" ]; then
         echo "expected 200 for a host with a trailing dot, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # The other way around: a host name that does not match the route
+    # gets a 404. This is what makes the answer above meaningful —
+    # without it, the request could have been answered by the catch-all
+    # route of this Gateway.
+    gw_request "${url}/hostdot" -H "Host: example.org." || true
+    if [ "${REQ_CODE}" != "404" ]; then
+        echo "expected 404 for a host name that does not match, got ${REQ_CODE}"
         return 1
     fi
 
