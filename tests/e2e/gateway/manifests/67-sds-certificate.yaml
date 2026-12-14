@@ -1,0 +1,150 @@
+# SDS certificate reference: the certificate comes from an *external*
+# Secret Discovery Service instead of a Kubernetes Secret.
+#
+# Envoy Gateway terminates TLS with the certificates it reads from
+# Kubernetes. That is the common case, but it is not the only one: an
+# Envoy can also ask a separate SDS server for its certificates over
+# xDS. That is how SPIRE issues short-lived certificates: the private
+# key never lands in Kubernetes at all.
+#
+# Three objects make that work:
+#
+#   1. a Secret of type `gateway.envoyproxy.io/sds` — it does *not*
+#      carry a certificate, only the address of the SDS server and the
+#      name of the resource to ask for
+#   2. an EnvoyProxy that mounts the SDS socket into the Envoy container
+#      and runs the SDS server next to it as a sidecar
+#   3. a Gateway whose listener references the SDS Secret
+#
+# The control plane needs `extensionApis.enableSDSSecretRef` for this
+# (see tests/e2e/common/install-envoy-gateway.sh); without it the
+# Secret is rejected as an unknown certificate type.
+#
+# The SDS server is the one in tests/e2e/gateway/sds-server — built by
+# the CI job and imported into k3s' containerd. It generates a
+# self-signed certificate at startup and can rotate it on request,
+# which is the part that makes SDS interesting: Envoy picks the new
+# certificate up without a restart.
+#
+# This Gateway has its own proxy fleet (its own EnvoyProxy, one
+# replica, a ClusterIP Service): the SDS server has to run in the same
+# pod as the Envoy that talks to it, and a broken SDS setup must not
+# take the other 66 cases down with it.
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: eg-poc-sds-cert
+  namespace: eg-poc
+# The type is what tells Envoy Gateway "this Secret is a pointer to an
+# SDS server", not a certificate.
+type: gateway.envoyproxy.io/sds
+stringData:
+  # The socket, as seen from inside the Envoy container.
+  url: unix:///var/run/poc-sds/socket
+  # The resource the server is asked for.
+  secretName: poc-sds-cert
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-sds-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      # ClusterIP: this proxy fleet is only reached from inside the
+      # cluster (and through a port-forward for the certificate check).
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  volumes:
+                    # The socket lives in a volume that both containers
+                    # see — a Unix socket is a file, and a file has to
+                    # be in a shared filesystem.
+                    - name: poc-sds
+                      emptyDir: {}
+                  containers:
+                    # The socket has to be mounted at the path the
+                    # Secret names, inside the Envoy container.
+                    - name: envoy
+                      volumeMounts:
+                        - name: poc-sds
+                          mountPath: /var/run/poc-sds
+                    # The SDS server itself, next to the Envoy that
+                    # asks it for certificates.
+                    - name: sds-server
+                      image: poc-sds-server:local
+                      imagePullPolicy: Never
+                      args:
+                        - --socket-path=/var/run/poc-sds/socket
+                        - --work-dir=/var/run/poc-sds
+                        - --secret-name=poc-sds-cert
+                        - --common-name=sds.example.com
+                      volumeMounts:
+                        - name: poc-sds
+                          mountPath: /var/run/poc-sds
+                      resources:
+                        requests:
+                          cpu: 10m
+                          memory: 16Mi
+                        limits:
+                          cpu: 200m
+                          memory: 64Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-sds
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  # The GatewayClass points at the proxy fleet of the other cases; this
+  # Gateway brings its own. The EnvoyProxy has to live in the namespace
+  # of the Gateway — a parametersRef cannot point elsewhere.
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-sds-proxy
+  listeners:
+    - name: sds
+      protocol: HTTPS
+      port: 8446
+      tls:
+        mode: Terminate
+        # The same reference a Kubernetes certificate Secret would use.
+        # The difference is in the type of the Secret.
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-sds-cert
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-sds-route
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-sds
+      namespace: eg-poc
+      sectionName: sds
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /sds
+      backendRefs:
+        - name: echo-v1
+          port: 8080

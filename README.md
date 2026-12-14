@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 66 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 67 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -55,6 +55,7 @@ tests/
     gateway/
       poc.sh                   验证矩阵（setup + validate 两个阶段）
       manifests/               Gateway API / Envoy Gateway 资源
+      sds-server/              T67 的 SDS 服务器（Go，CI 里编译成镜像）
 ```
 
 ---
@@ -71,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 66 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 67 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -199,6 +200,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T64 | SetPath (ReplaceFullPath) | 整条路径换成一个固定值，原路径一点不留（SCG `SetPath` 对标） |
 | T65 | StripContextPath (path regex) | 按位置砍掉第一段，路由并不知道那一段叫什么（SCG `StripContextPath` 对标） |
 | T66 | EnvoyPatchPolicy (xDS JSON patch) | 直接改 Envoy Gateway 生成出来的 xDS：给一个专属 listener 的响应加上补丁加进去的头 |
+| T67 | SDS certificate from an external server | 证书不从 Kubernetes 来：Envoy 自己去外部 SDS 服务器取；取到的就是那台服务器握的那张，换证书不用重启代理 |
 
 ---
 
@@ -331,15 +333,16 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | `enableExtensionBackends` | 关 | `EnvoyExtensionPolicy.spec.backends` 里的 HTTP callout 依赖 | 开（T45 的 Lua 回调后端） |
 | `enableLua` | 关 | Lua 类型的 `EnvoyExtensionPolicy` | 开（T44、T45） |
 | `disableLua` | 关 | 已废弃，跟 `enableLua` 互斥 | 不用 |
-| `enableSDSSecretRef` | 关 | listener 的 `tls.certificateRefs` 指向 `type: gateway.envoyproxy.io/sds` 的 Secret 时，让 Envoy 自己去外部 SDS 服务器取证书 | 不用 |
+| `enableSDSSecretRef` | 关 | listener 的 `tls.certificateRefs` 指向 `type: gateway.envoyproxy.io/sds` 的 Secret 时，让 Envoy 自己去外部 SDS 服务器取证书 | 开（T67） |
 
-这个 POC 用到的四个在装控制面时打开（`tests/e2e/common/install-envoy-gateway.sh`）：
+这个 POC 用到的五个在装控制面时打开（`tests/e2e/common/install-envoy-gateway.sh`）：
 
 ```bash
 --set config.envoyGateway.extensionApis.enableBackend=true
 --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true
 --set config.envoyGateway.extensionApis.enableLua=true
 --set config.envoyGateway.extensionApis.enableExtensionBackends=true
+--set config.envoyGateway.extensionApis.enableSDSSecretRef=true
 ```
 
 没开的话资源不会被 reconcile —— 现象是"资源被 API server 接受了，但一点效果
@@ -448,6 +451,47 @@ spec:
 补丁打在**专属的 listener** 上（`patch`，HTTP 8082），不是主路由那条 ——
 不然"补丁生效了"和"补丁到处都生效了"长得一模一样。断言因此有两条：被
 patch 的 listener 响应里有 `x-poc-patch-policy`，主 listener 没有。
+
+### 证书从外部 SDS 服务器来（enableSDSSecretRef）
+
+Envoy Gateway 终止 TLS 用的是它从 Kubernetes 读到的证书 —— 常规做法，但不是
+唯一做法。Envoy 自己也能用 xDS 协议（**SDS**，Secret Discovery Service）去问
+另一台服务器要证书：SPIRE 就是这么签短期证书的，私钥根本不出节点。
+
+开关打开后，listener 的 `tls.certificateRefs` 可以指向一个**不是证书**的
+Secret —— 类型决定了它是"证书"还是"地址"：
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: eg-poc-sds-cert
+type: gateway.envoyproxy.io/sds   # ← 决定了它是一张指针
+stringData:
+  url: unix:///var/run/poc-sds/socket   # SDS 服务器的 Unix socket
+  secretName: poc-sds-cert               # 要哪个资源
+```
+
+T67 走的就是这条路。SDS 服务器跑在 **Envoy 旁边**（同一个 Pod 里的 sidecar）：
+socket 是个文件，两个容器得看得到同一个文件系统，所以用 emptyDir 共享。服务器
+是 CI 里编译成镜像导入 k3s containerd 的（`tests/e2e/gateway/sds-server`）。
+
+断言三条：
+
+1. listener 正常服务：握手成功，请求打到后端；
+2. Envoy 递出来的那张证书**就是** SDS 服务器手上那张（比 SHA-256 指纹）；
+3. 让服务器换一张证书（写一个标记文件），Envoy 不重启就换掉了 —— 而且
+   Envoy Pod 的 UID 没变。
+
+第三条才是 SDS 的意义所在。所以这个服务器是自己写的，没用官方示例：官方的
+`examples/sds-test-server` 启动时读一次证书，之后不轮换。
+
+这个用例**另起了一个 Gateway**（`eg-poc-sds`，自带 EnvoyProxy、单副本、
+ClusterIP Service）：SDS 服务器必须和要用它的 Envoy 在同一个 Pod 里，而一套
+坏掉的 SDS 配置不该把另外 66 条用例一起带下水。
+
+⚠️ 官方文档的提醒：任何能创建或引用这种 Secret 的人，都能让 Envoy 去请求 SDS
+上的任意资源 —— 多租户环境得靠 RBAC、或者干脆分开数据面隔开。
 
 ### 流控：限流、熔断、故障注入
 

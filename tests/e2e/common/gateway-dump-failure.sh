@@ -77,6 +77,13 @@ gateway_dump_failure() {
         -l gateway.envoyproxy.io/owning-gateway-name="$gw" -o yaml
     _dump "gatewayclass.yaml" kubectl -n "$ns" get gatewayclass "$gw" -o yaml
     _dump "gateway.yaml" kubectl -n "$ns" get gateway "$gw" -o yaml
+    # Every Gateway, not just the one under test: the SDS case has a
+    # Gateway of its own, and its listener status says whether Envoy
+    # got the certificate from the SDS server.
+    _dump "gateways.yaml" kubectl -n "$ns" get gateway -o yaml
+    # The SDS reference Secret: it carries the address of the SDS
+    # server, not a certificate.
+    _dump "sds-secret.yaml" kubectl -n "$ns" get secret eg-poc-sds-cert -o yaml
     _dump "httproute.yaml" kubectl -n "$ns" get httproute -o yaml
     _dump "grpcroute.yaml" kubectl -n "$ns" get grpcroute -o yaml
     _dump "tlsroute.yaml" kubectl -n "$ns" get tlsroute -o yaml
@@ -111,6 +118,25 @@ gateway_dump_failure() {
     sleep 5
     for pod in $envoy_pods; do
         _dump "envoy-${pod}.log" kubectl -n "$envoy_ns" logs "$pod" -c envoy --tail=-1
+    done
+
+    # The SDS case has a proxy fleet of its own, with the SDS server
+    # running next to Envoy. Its log says whether the server came up
+    # and whether it rotated the certificate; Envoy's log says whether
+    # it could fetch the certificate at all.
+    local sds_gw="${POC_SDS_GATEWAY:-eg-poc-sds}" sds_ns="" sds_pods=""
+    for ns in "$ns" "$eg_ns"; do
+        sds_pods="$(kubectl -n "$ns" get pods \
+            -l gateway.envoyproxy.io/owning-gateway-name="$sds_gw" \
+            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
+        if [ -n "$sds_pods" ]; then
+            sds_ns="$ns"
+            break
+        fi
+    done
+    for pod in $sds_pods; do
+        _dump "envoy-${pod}.log" kubectl -n "$sds_ns" logs "$pod" -c envoy --tail=-1
+        _dump "sds-server-${pod}.log" kubectl -n "$sds_ns" logs "$pod" -c sds-server --tail=-1
     done
 
     # Envoy's own view of the configuration it was given (routes,

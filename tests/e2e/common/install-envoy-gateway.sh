@@ -115,21 +115,24 @@ ensure_gatewayapi_schema() {
 #   * enableLua               — Lua filters in an EnvoyExtensionPolicy
 #   * enableExtensionBackends — the backends those Lua filters call
 #   * enableEnvoyPatchPolicy  — the EnvoyPatchPolicy (T66)
+#   * enableSDSSecretRef      — certificates from an external SDS server (T67)
 #
 # The helm install passes them as values
 # (`--set config.envoyGateway.extensionApis....`); the release manifest
 # carries the config in a ConfigMap, which has to be patched and the
 # control plane restarted.
 
-# Switch the EnvoyPatchPolicy API on in the EnvoyGateway config the
-# control plane reads.
+# Switch extension APIs on in the EnvoyGateway config the control plane
+# reads.
 #
 # Only used by the release-manifest install path — the helm install
-# passes the flag as a value. The config lives in a ConfigMap and the
+# passes the flags as values. The config lives in a ConfigMap and the
 # control plane reads it at startup, hence the restart.
-enable_envoy_patch_policy() {
-    local namespace="$1"
-    local current
+#
+# Usage: enable_extension_apis <namespace> <flag>...
+enable_extension_apis() {
+    local namespace="$1"; shift
+    local current flag block=""
     current="$(kubectl -n "$namespace" get configmap envoy-gateway-config \
         -o jsonpath='{.data.envoy-gateway\.yaml}' 2>/dev/null)" || {
         echo "::error::cannot read configmap/envoy-gateway-config in ${namespace}"
@@ -140,28 +143,31 @@ enable_envoy_patch_policy() {
         return 1
     }
 
-    if ! grep -q 'enableEnvoyPatchPolicy' <<<"${current}"; then
-        if grep -q '^extensionApis: *{}$' <<<"${current}"; then
-            # `extensionApis: {}` — the default spelling of "no extension
-            # API is enabled".
-            current="$(awk '
+    for flag in "$@"; do
+        if ! grep -q "${flag}" <<<"${current}"; then
+            block+="  ${flag}: true"$'\n'
+        fi
+    done
+
+    if [ -n "$block" ]; then
+        if grep -q '^extensionApis:' <<<"${current}"; then
+            # A section with other keys (or the default `extensionApis: {}`
+            # — the spelling of "no extension API is enabled"): add ours
+            # next to them.
+            current="$(awk -v block="${block}" '
                 /^extensionApis: *\{\}$/ {
                     print "extensionApis:"
-                    print "  enableEnvoyPatchPolicy: true"
+                    printf "%s", block
                     next
                 }
-                { print }' <<<"${current}")"
-        elif grep -q '^extensionApis:' <<<"${current}"; then
-            # A section with other keys: add ours next to them.
-            current="$(awk '
                 /^extensionApis:/ {
                     print
-                    print "  enableEnvoyPatchPolicy: true"
+                    printf "%s", block
                     next
                 }
                 { print }' <<<"${current}")"
         else
-            current="${current}"$'\n'"extensionApis:"$'\n'"  enableEnvoyPatchPolicy: true"
+            current="${current}"$'\n'"extensionApis:"$'\n'"${block}"
         fi
 
         kubectl -n "$namespace" patch configmap envoy-gateway-config --type=merge \
@@ -196,7 +202,8 @@ install_envoy_gateway() {
                 --set config.envoyGateway.extensionApis.enableBackend=true \
                 --set config.envoyGateway.extensionApis.enableLua=true \
                 --set config.envoyGateway.extensionApis.enableExtensionBackends=true \
-                --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true; then
+                --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true \
+                --set config.envoyGateway.extensionApis.enableSDSSecretRef=true; then
                 break
             fi
             if [ "$i" -eq "$retries" ]; then
@@ -218,9 +225,10 @@ install_envoy_gateway() {
             "https://github.com/envoyproxy/gateway/releases/download/${version}/install.yaml" \
             | kubectl apply --server-side --force-conflicts -f - >/dev/null
         # The manifest ships the default EnvoyGateway config, and the
-        # EnvoyPatchPolicy API is off in it (see
-        # enable_envoy_patch_policy).
-        enable_envoy_patch_policy "$namespace" || return 1
+        # extension APIs are off in it (see enable_extension_apis).
+        enable_extension_apis "$namespace" \
+            enableEnvoyPatchPolicy \
+            enableSDSSecretRef || return 1
     fi
 
     # The controller deployment must be Available before any Gateway API

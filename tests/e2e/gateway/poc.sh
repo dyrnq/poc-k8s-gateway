@@ -53,6 +53,20 @@ POC_CLIENT_CERT_PORT="${POC_CLIENT_CERT_PORT:-8445}"
 # patch cannot leak into the traffic of the other cases.
 POC_PATCH_PORT="${POC_PATCH_PORT:-8082}"
 POC_PATCH_POLICY="${POC_PATCH_POLICY:-eg-poc-patch-policy}"
+# The SDS case: the certificate comes from an external SDS server
+# instead of from Kubernetes. It needs a Gateway of its own, because
+# the SDS server has to run in the same pod as the Envoy that asks it
+# for certificates.
+POC_SDS_GATEWAY="${POC_SDS_GATEWAY:-eg-poc-sds}"
+POC_SDS_ROUTE="${POC_SDS_ROUTE:-eg-poc-sds-route}"
+POC_SDS_PORT="${POC_SDS_PORT:-8446}"
+POC_SDS_SERVERNAME="${POC_SDS_SERVERNAME:-sds.example.com}"
+# The local ports the certificate handshakes go through. More than one:
+# a port-forward that was just killed can need a moment before its
+# local port accepts a new listener.
+POC_SDS_PORT_LOCAL="${POC_SDS_PORT_LOCAL:-18446}"
+POC_SDS_PORT_LOCAL2="${POC_SDS_PORT_LOCAL2:-18447}"
+POC_SDS_PORT_LOCAL3="${POC_SDS_PORT_LOCAL3:-18448}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -561,6 +575,15 @@ gateway_service_url_port() {
     echo "http://${ref#*/}.${ref%%/*}.svc.cluster.local:${port}"
 }
 
+# The URL of the SDS gateway's listener. Its proxy fleet has a
+# ClusterIP Service of its own, so the address is not the one of the
+# main gateway.
+sds_gateway_service_url() {
+    local ref
+    ref="$(envoy_service_ref "$POC_SDS_GATEWAY")" || return 1
+    echo "https://${ref#*/}.${ref%%/*}.svc.cluster.local:${POC_SDS_PORT}"
+}
+
 setup() {
     echo "=========================================="
     echo " Envoy Gateway POC — setup"
@@ -601,6 +624,13 @@ setup() {
     wait_for_tcproute_accepted "${POC_NAMESPACE}" "${POC_ROUTE_TCP}" 180 || return 1
     wait_for_xroute_accepted grpcroute "${POC_NAMESPACE}" "${POC_ROUTE_GRPC}" 60 || return 1
     wait_for_xroute_accepted tlsroute "${POC_NAMESPACE}" "${POC_ROUTE_TLS}" 60 || return 1
+
+    # The SDS case has a Gateway of its own. Its listener only becomes
+    # active once Envoy has fetched the certificate from the SDS server
+    # next to it, so the wait is part of the setup.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_SDS_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_SDS_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_SDS_ROUTE}" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -2648,6 +2678,180 @@ case_envoy_patch_policy() {
 }
 
 # ---------------------------------------------------------------------------
+# SDS certificate reference
+# ---------------------------------------------------------------------------
+
+# The fingerprint of a certificate, read from a PEM on stdin.
+#
+# openssl prints "sha256 Fingerprint=AB:CD:..."; only the part behind
+# the "=" is the fingerprint, and it has to be compared in one spelling.
+_cert_fingerprint_of_pem() {
+    openssl x509 -noout -fingerprint -sha256 2>/dev/null \
+        | sed 's/^.*=//' | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]'
+}
+
+# The fingerprint of the certificate Envoy presents on the SDS listener.
+#
+# The handshake goes through a port-forward to the proxy Service: the
+# runner has no route into the cluster, and the Service of this proxy
+# fleet is a ClusterIP.
+#
+# Usage: presented_cert_fingerprint <local-port>
+presented_cert_fingerprint() {
+    local port="$1" ref ns svc pf_pid fp i
+    ref="$(envoy_service_ref "$POC_SDS_GATEWAY")" || return 1
+    ns="${ref%%/*}"
+    svc="${ref#*/}"
+
+    kubectl -n "$ns" port-forward "svc/${svc}" "${port}:${POC_SDS_PORT}" >/dev/null 2>&1 &
+    pf_pid=$!
+    # Wait for the forward to accept connections instead of guessing
+    # with a fixed sleep.
+    for i in $(seq 1 30); do
+        if exec 3<>"/dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
+            exec 3<&- 2>/dev/null || true
+            break
+        fi
+        sleep 1
+    done
+
+    fp="$(timeout 20 openssl s_client -connect "127.0.0.1:${port}" \
+            -servername "${POC_SDS_SERVERNAME}" </dev/null 2>/dev/null \
+        | _cert_fingerprint_of_pem)"
+
+    kill "$pf_pid" >/dev/null 2>&1 || true
+    wait "$pf_pid" >/dev/null 2>&1 || true
+
+    [ -n "$fp" ] || return 1
+    printf '%s\n' "${fp}"
+}
+
+# The fingerprint of the certificate the SDS server holds — the file it
+# writes next to its socket.
+served_cert_fingerprint() {
+    local ref ns pod
+    ref="$(envoy_pod_ref "$POC_SDS_GATEWAY")" || return 1
+    ns="${ref%%/*}"
+    pod="${ref#*/}"
+    kubectl -n "$ns" exec "$pod" -c sds-server -- cat /var/run/poc-sds/tls.crt 2>/dev/null \
+        | _cert_fingerprint_of_pem
+}
+
+# The UID of the Envoy pod of the SDS gateway — it changes when the pod
+# is replaced.
+sds_envoy_pod_uid() {
+    local ns
+    ns="$(envoy_proxy_namespace "$POC_SDS_GATEWAY")" || return 1
+    kubectl -n "$ns" get pods -l gateway.envoyproxy.io/owning-gateway-name="$POC_SDS_GATEWAY" \
+        -o jsonpath='{.items[0].metadata.uid}' 2>/dev/null
+}
+
+# The certificate does not come from Kubernetes: Envoy asks an external
+# SDS server for it, over a Unix socket, in xDS terms.
+#
+# Three things are asserted:
+#
+#   1. the listener serves traffic — the handshake worked and the
+#      request reached the backend
+#   2. the certificate Envoy presents is the one the SDS server holds
+#   3. after a rotation the certificate changes — and the Envoy pod is
+#      not replaced for it
+#
+# The third one is the point of SDS: the certificate can be replaced
+# without touching the data plane. (Envoy Gateway's own example server
+# reads the certificate once at startup, so the rotation is the reason
+# for the server in tests/e2e/gateway/sds-server.)
+case_sds_certificate() {
+    local url fp_presented fp_served fp_before fp_after pod_before pod_after i
+
+    # The listener only becomes active once Envoy has the certificate
+    # from the SDS server.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_SDS_GATEWAY}" 300 || {
+        echo "the SDS Gateway was never programmed — is the SDS server running next to Envoy?"
+        kubectl -n "${POC_NAMESPACE}" get gateway "${POC_SDS_GATEWAY}" -o yaml | sed -n '/^status:/,$p'
+        return 1
+    }
+
+    url="$(sds_gateway_service_url)" || { echo "no proxy Service for the SDS gateway"; return 1; }
+    echo "the SDS listener is at ${url}"
+
+    # 1. the listener serves traffic
+    gw_request "${url}/sds" -k
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the SDS listener, got ${REQ_CODE}: ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "backend-v1" <<<"${REQ_BODY}"; then
+        echo "the request did not reach the backend: $(printf '%s' "${REQ_BODY}" | head -1)"
+        return 1
+    fi
+    echo "the listener terminated the handshake and forwarded the request"
+
+    # 2. the certificate Envoy presents is the one the SDS server holds
+    fp_presented="$(presented_cert_fingerprint "${POC_SDS_PORT_LOCAL}")" || {
+        echo "could not read the certificate from the SDS listener"
+        return 1
+    }
+    fp_served="$(served_cert_fingerprint)" || {
+        echo "could not read the certificate from the SDS server"
+        return 1
+    }
+    echo "presented: ${fp_presented}"
+    echo "served   : ${fp_served}"
+    if [ "${fp_presented}" != "${fp_served}" ]; then
+        echo "Envoy presents a certificate the SDS server does not hold"
+        return 1
+    fi
+    echo "Envoy presents exactly the certificate the SDS server holds"
+
+    # 3. the rotation reaches Envoy without a restart
+    pod_before="$(sds_envoy_pod_uid)" || { echo "no Envoy pod for the SDS gateway"; return 1; }
+    fp_before="${fp_presented}"
+
+    local ref pod
+    ref="$(envoy_pod_ref "$POC_SDS_GATEWAY")" || { echo "no Envoy pod for the SDS gateway"; return 1; }
+    pod="${ref#*/}"
+    echo "asking the SDS server for a new certificate"
+    kubectl -n "${ref%%/*}" exec "$pod" -c sds-server -- \
+        touch /var/run/poc-sds/rotate || { echo "could not write the rotation marker"; return 1; }
+
+    fp_after=""
+    for i in $(seq 1 30); do
+        sleep 2
+        # Alternate the local port: the previous port-forward was just
+        # killed, and its port may need a moment to become free again.
+        if [ $((i % 2)) -eq 0 ]; then
+            fp_after="$(presented_cert_fingerprint "${POC_SDS_PORT_LOCAL2}")" || fp_after=""
+        else
+            fp_after="$(presented_cert_fingerprint "${POC_SDS_PORT_LOCAL3}")" || fp_after=""
+        fi
+        [ -n "${fp_after}" ] && [ "${fp_after}" != "${fp_before}" ] && break
+    done
+    if [ -z "${fp_after}" ] || [ "${fp_after}" = "${fp_before}" ]; then
+        echo "the certificate was not replaced after the rotation (still ${fp_before})"
+        return 1
+    fi
+    echo "the certificate was replaced: ${fp_before} → ${fp_after}"
+
+    # ... and the Envoy pod is the same one: the certificate was
+    # updated over the SDS stream, not by restarting the proxy.
+    pod_after="$(sds_envoy_pod_uid)" || { echo "no Envoy pod for the SDS gateway"; return 1; }
+    if [ "${pod_before}" != "${pod_after}" ]; then
+        echo "the Envoy pod was replaced (${pod_before} → ${pod_after}) — the certificate was not rotated over SDS"
+        return 1
+    fi
+    echo "the Envoy pod was not replaced (${pod_after})"
+
+    # The server's own copy has to be the new certificate, too.
+    fp_served="$(served_cert_fingerprint)" || { echo "could not read the certificate from the SDS server"; return 1; }
+    if [ "${fp_served}" != "${fp_after}" ]; then
+        echo "the SDS server holds ${fp_served}, Envoy presents ${fp_after}"
+        return 1
+    fi
+    echo "the SDS server and Envoy agree on the new certificate"
+}
+
+# ---------------------------------------------------------------------------
 # Resilience cases
 # ---------------------------------------------------------------------------
 
@@ -2905,6 +3109,7 @@ validate() {
     run_case "T64 SetPath (ReplaceFullPath)"          case_set_path
     run_case "T65 StripContextPath (path regex)"      case_strip_context_path
     run_case "T66 EnvoyPatchPolicy (xDS JSON patch)"  case_envoy_patch_policy
+    run_case "T67 SDS certificate from an external server" case_sds_certificate
 
     echo
     echo "=========================================="
