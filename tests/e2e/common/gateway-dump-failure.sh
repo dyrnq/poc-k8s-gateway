@@ -82,6 +82,11 @@ gateway_dump_failure() {
     _dump "tlsroute.yaml" kubectl -n "$ns" get tlsroute -o yaml
     _dump "tcproute.yaml" kubectl -n "$ns" get tcproute -o yaml
     _dump "envoyproxy.yaml" kubectl -n "$ns" get envoyproxy -o yaml
+    # The EnvoyPatchPolicy status is where "the patch did not apply" and
+    # "the patch named an xDS resource that does not exist" tell each
+    # other apart (the latter is reported as ResourceNotFound, not as
+    # an error).
+    _dump "envoypatchpolicy.yaml" kubectl -n "$ns" get envoypatchpolicy -o yaml
     _dump "events.txt" kubectl -n "$ns" get events --sort-by=.lastTimestamp
 
     # Envoy proxy logs — the actual reason a request failed (upstream

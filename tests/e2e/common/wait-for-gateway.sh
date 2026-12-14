@@ -13,6 +13,7 @@
 #   wait_for_gateway_programmed    <namespace> <name> [timeout]
 #   wait_for_httproute_accepted    <namespace> <name> [timeout]
 #   wait_for_envoy_proxy_ready     <namespace> <gateway-name> [timeout]
+#   wait_for_envoypatchpolicy_programmed <namespace> <name> [timeout]
 #   wait_for_loadbalancer_address  <namespace> <service-name> [timeout]
 #   envoy_service_name             <namespace> <gateway-name>
 #   gateway_address                <namespace> <gateway-name>
@@ -148,6 +149,40 @@ _xroute_conditions_ok() {
     echo "Accepted=True ResolvedRefs=True"
 }
 
+# EnvoyPatchPolicy: the policy status has a different shape than the
+# Gateway API resources — the conditions live under
+# status.ancestors[].conditions[], one entry per ancestor (here: the
+# Gateway the patch is attached to).
+#
+# Programmed=True with reason "Programmed" means the patch was applied
+# to the xDS resource it named. A reason of "ResourceNotFound" means
+# Envoy Gateway could not find that resource — usually a wrong name,
+# which is the failure mode this case has to be able to tell apart
+# from "the patch did nothing".
+_envoypatchpolicy_programmed() {
+    local ns="$1" name="$2"
+    local json
+    json="$(kubectl -n "$ns" get envoypatchpolicy "$name" -o json 2>/dev/null)" || return 1
+    local bad
+    bad="$(jq -r '
+        [ .status.ancestors[]?.conditions[]?
+           | select(.type == "Programmed" and .status != "True")
+           | "\(.reason): \(.message)" ] | join(" | ")' <<<"$json" 2>/dev/null)"
+    if [ -n "$bad" ]; then
+        echo "EnvoyPatchPolicy/${name}: ${bad}"
+        return 1
+    fi
+    local ok
+    ok="$(jq -r '
+        [ .status.ancestors[]?.conditions[]?
+           | select(.type == "Programmed" and .status == "True") ] | length' <<<"$json" 2>/dev/null)"
+    if [ "${ok:-0}" -eq 0 ]; then
+        echo "EnvoyPatchPolicy/${name}: no Programmed condition yet"
+        return 1
+    fi
+    echo "Programmed=True"
+}
+
 # Envoy proxy fleet: the Deployment created by Envoy Gateway must have at
 # least one ready replica.
 #
@@ -212,6 +247,11 @@ wait_for_xroute_accepted() {
 wait_for_envoy_proxy_ready() {
     local gw="$1" timeout="${2:-300}"
     wait_until "$timeout" "Envoy proxy fleet for gateway/${gw} ready" _envoy_proxy_ready "$gw"
+}
+
+wait_for_envoypatchpolicy_programmed() {
+    local ns="$1" name="$2" timeout="${3:-120}"
+    wait_until "$timeout" "EnvoyPatchPolicy/${name} programmed" _envoypatchpolicy_programmed "$ns" "$name"
 }
 
 wait_for_loadbalancer_address() {

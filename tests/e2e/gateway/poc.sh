@@ -48,6 +48,11 @@ POC_GRPC_PORT="${POC_GRPC_PORT:-8081}"
 POC_TLS_PORT="${POC_TLS_PORT:-8444}"
 # The listener that asks the client for a certificate.
 POC_CLIENT_CERT_PORT="${POC_CLIENT_CERT_PORT:-8445}"
+# The listener of the EnvoyPatchPolicy case and the policy that patches
+# it. The listener has a route configuration of its own, so the xDS
+# patch cannot leak into the traffic of the other cases.
+POC_PATCH_PORT="${POC_PATCH_PORT:-8082}"
+POC_PATCH_POLICY="${POC_PATCH_POLICY:-eg-poc-patch-policy}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -547,6 +552,13 @@ gateway_service_url_https_port() {
     local port="$1" ref
     ref="$(envoy_service_ref "$POC_GATEWAY")" || return 1
     echo "https://${ref#*/}.${ref%%/*}.svc.cluster.local:${port}"
+}
+
+# The gateway's Service URL on one of its plain HTTP ports.
+gateway_service_url_port() {
+    local port="$1" ref
+    ref="$(envoy_service_ref "$POC_GATEWAY")" || return 1
+    echo "http://${ref#*/}.${ref%%/*}.svc.cluster.local:${port}"
 }
 
 setup() {
@@ -2574,6 +2586,68 @@ case_strip_context_path() {
 }
 
 # ---------------------------------------------------------------------------
+# EnvoyPatchPolicy
+# ---------------------------------------------------------------------------
+
+# The escape hatch.
+#
+# Envoy Gateway's own APIs stop short of some Envoy features; the
+# EnvoyPatchPolicy patches the *generated xDS* directly, with JSON Patch
+# semantics. The patch here adds a response header to the route
+# configuration of the `patch` listener — a listener this case owns.
+#
+# Three things are asserted:
+#
+#   1. the policy is Programmed — the patch was found and applied
+#   2. the patched listener answers with the patched header
+#   3. the main listener does *not* have it — the patch hit one xDS
+#      resource, not all of them
+case_envoy_patch_policy() {
+    local url main_url headers main_headers body
+    url="$(gateway_service_url_port "${POC_PATCH_PORT}")" || { echo "gateway service not found"; return 1; }
+    main_url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The status of the policy says more than the response header: a
+    # patch that names an xDS resource that does not exist is reported
+    # as ResourceNotFound, not as an error.
+    wait_for_envoypatchpolicy_programmed "${POC_NAMESPACE}" "${POC_PATCH_POLICY}" 60 || {
+        kubectl -n "${POC_NAMESPACE}" get envoypatchpolicy "${POC_PATCH_POLICY}" -o yaml | sed -n '/^status:/,$p'
+        echo "the EnvoyPatchPolicy never became Programmed — is the extension API enabled?"
+        echo "  (helm install: --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true)"
+        return 1
+    }
+
+    headers="$(gw_response_headers "${url}/patch")"
+    echo "--- response headers of the patched listener ---"
+    printf '%s\n' "${headers}" | head -15
+    if ! grep -qi '^HTTP/.* 200' <<<"${headers}"; then
+        echo "expected 200 on the patch listener, got: $(head -1 <<<"${headers}")"
+        return 1
+    fi
+    if ! grep -qi '^x-poc-patch-policy: *applied' <<<"${headers}"; then
+        echo "the response has no x-poc-patch-policy header — the xDS patch did not take effect"
+        return 1
+    fi
+
+    # The request really went through the gateway ...
+    body="$(gw_request "${url}/patch" >/dev/null 2>&1; printf '%s' "${REQ_BODY}")"
+    if ! grep -q "backend-v1" <<<"${body}"; then
+        echo "the request did not reach the backend: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+
+    # ... and the patch stayed where it was put: the main listener has a
+    # route configuration of its own, and it must not have grown the
+    # header.
+    main_headers="$(gw_response_headers "${main_url}/v1")"
+    if grep -qi '^x-poc-patch-policy:' <<<"${main_headers}"; then
+        echo "the main listener has the patched header too — the patch was not scoped to one xDS resource"
+        return 1
+    fi
+    echo "the xDS patch added the header on the patched listener only"
+}
+
+# ---------------------------------------------------------------------------
 # Resilience cases
 # ---------------------------------------------------------------------------
 
@@ -2830,6 +2904,7 @@ validate() {
     run_case "T63 PrefixPath (URLRewrite / regex)"    case_prefix_path
     run_case "T64 SetPath (ReplaceFullPath)"          case_set_path
     run_case "T65 StripContextPath (path regex)"      case_strip_context_path
+    run_case "T66 EnvoyPatchPolicy (xDS JSON patch)"  case_envoy_patch_policy
 
     echo
     echo "=========================================="

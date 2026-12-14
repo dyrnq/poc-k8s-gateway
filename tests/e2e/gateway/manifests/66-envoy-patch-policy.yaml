@@ -1,0 +1,72 @@
+# EnvoyPatchPolicy — the escape hatch.
+#
+# Envoy Gateway's own APIs stop short of some Envoy features; this one
+# patches the *generated xDS* directly, with JSON Patch semantics.
+#
+# The patch adds a response header to the route configuration of the
+# `patch` listener — a listener this case owns, so the patch cannot
+# leak into the traffic of the other cases.
+#
+# Two things have to line up for this to work:
+#
+#   1. The EnvoyPatchPolicy API is *disabled by default*: the control
+#      plane has to be installed with
+#      `--set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true`
+#      (see tests/e2e/common/install-envoy-gateway.sh). Without it the
+#      policy is not reconciled at all.
+#
+#   2. The patch names the xDS resource it patches. The name of a route
+#      configuration is the name of the listener it belongs to:
+#      `<namespace>/<gateway>/<listener>` — here `eg-poc/eg-poc/patch`.
+#      Envoy Gateway v1.5 introduced a second naming scheme
+#      (`http-<port>`) behind the XDSNameSchemeV2 runtime flag, which
+#      is still off by default in v1.10.1.
+#
+# A name that does not exist is not an error — the policy reports
+# `ResourceNotFound` instead, so the status of the policy is what
+# tells "the patch did not apply" from "the patch hit the wrong
+# resource".
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyPatchPolicy
+metadata:
+  name: eg-poc-patch-policy
+  namespace: eg-poc
+spec:
+  type: JSONPatch
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: eg-poc
+  jsonPatches:
+    - type: type.googleapis.com/envoy.config.route.v3.RouteConfiguration
+      name: eg-poc/eg-poc/patch
+      operation:
+        op: add
+        # RouteConfiguration.response_headers_to_add: added to every
+        # response the connection manager encodes.
+        path: /response_headers_to_add
+        value:
+          - header:
+              key: x-poc-patch-policy
+              value: applied
+---
+# The route the patch applies to. It hangs on a listener of its own, so
+# the route configuration it patches is one of its own.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-patch
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: patch
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /patch
+      backendRefs:
+        - name: echo-v1
+          port: 8080

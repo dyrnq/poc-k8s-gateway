@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 65 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 66 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -71,7 +71,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 65 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 66 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -198,6 +198,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T63 | PrefixPath (URLRewrite / regex) | 给路径换上/加上前缀（SCG `PrefixPath` 对标） |
 | T64 | SetPath (ReplaceFullPath) | 整条路径换成一个固定值，原路径一点不留（SCG `SetPath` 对标） |
 | T65 | StripContextPath (path regex) | 按位置砍掉第一段，路由并不知道那一段叫什么（SCG `StripContextPath` 对标） |
+| T66 | EnvoyPatchPolicy (xDS JSON patch) | 直接改 Envoy Gateway 生成出来的 xDS：给一个专属 listener 的响应加上补丁加进去的头 |
 
 ---
 
@@ -205,7 +206,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 
 ### 路由拓扑
 
-Gateway 上挂了六个 listener，每条路由用 `sectionName` **显式**指定自己服务
+Gateway 上挂了七个 listener，每条路由用 `sectionName` **显式**指定自己服务
 哪个 listener：
 
 | listener | 协议/端口 | 路由 | 后端 |
@@ -216,6 +217,7 @@ Gateway 上挂了六个 listener，每条路由用 `sectionName` **显式**指�
 | `grpc` | HTTP 8081 | GRPCRoute eg-poc-grpc | echo-grpc-v1 / v2 |
 | `tls-passthrough` | TLS 8444（透传） | TLSRoute eg-poc-tls | echo-tls |
 | `mtls-client` | HTTPS 8445（TLS 终止 + 要客户端证书） | HTTPRoute eg-poc-client-cert | echo-v1 |
+| `patch` | HTTP 8082 | HTTPRoute eg-poc-patch | echo-v1（专供 T66 的 xDS 补丁） |
 
 **`sectionName` 不能省**：`parentRefs` 不带它的路由会挂到 Gateway 上所有
 允许该 kind 的 listener——HTTP listener 默认允许 GRPCRoute，于是 gRPC 的
@@ -347,6 +349,51 @@ T44/T45 是 **Lua**（T45 还演示了脚本回调另一个服务），T60 是 *
 到 Wasm 的语言写）。四种里只剩 **dynamicModule**（运行时加载 `.so`，
 例如 Coraza WAF）还没碰 —— 它要往 Envoy 容器里塞 `.so` 并开白名单，比
 其它三种重得多。
+
+### 逃生舱：EnvoyPatchPolicy
+
+前面那些扩展 API 都在 Gateway API 的框架里说话。`EnvoyPatchPolicy` 不一样：
+它直接改 Envoy Gateway **生成出来的 xDS**，用 JSON Patch 的语义。官方文档
+说得很直白——这个 API 不稳定、跨版本可能变，还带着一句安全警告：谁有它的
+写权限，谁就能往代理里塞任意配置（生产环境得配 RBAC / admission 兜着）。
+
+它**默认是关的**，装控制面时要显式打开：
+
+```bash
+--set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true
+```
+
+T66 用它干一件别的 API 干不了的事：给 route configuration 加一个响应头。
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyPatchPolicy
+spec:
+  type: JSONPatch
+  targetRef: {group: gateway.networking.k8s.io, kind: Gateway, name: eg-poc}
+  jsonPatches:
+    - type: type.googleapis.com/envoy.config.route.v3.RouteConfiguration
+      name: eg-poc/eg-poc/patch
+      operation:
+        op: add
+        path: /response_headers_to_add
+        value:
+          - header: {key: x-poc-patch-policy, value: applied}
+```
+
+两个坑：
+
+- **补丁得按名字指到 xDS 资源上，而名字对不上不算错误**：策略会报
+  `ResourceNotFound`，而不是失败。所以断言除了看响应头，还得看策略状态的
+  reason——不然分不清"补丁没生效"和"补丁打在了别的资源上"。
+- **xDS 资源名有两套**。route configuration 的名字 = listener 的名字 =
+  `<namespace>/<gateway>/<listener>`（这里是 `eg-poc/eg-poc/patch`）；EG v1.5
+  起了第二套（`http-<port>`），由 `XDSNameSchemeV2` runtime flag 控制，
+  v1.10.1 里默认还是关的。
+
+补丁打在**专属的 listener** 上（`patch`，HTTP 8082），不是主路由那条 ——
+不然"补丁生效了"和"补丁到处都生效了"长得一模一样。断言因此有两条：被
+patch 的 listener 响应里有 `x-poc-patch-policy`，主 listener 没有。
 
 ### 流控：限流、熔断、故障注入
 

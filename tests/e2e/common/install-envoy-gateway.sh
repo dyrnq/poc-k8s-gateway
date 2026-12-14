@@ -104,6 +104,74 @@ ensure_gatewayapi_schema() {
     return 1
 }
 
+# ---------------------------------------------------------------------------
+# Extension APIs
+# ---------------------------------------------------------------------------
+#
+# A few of Envoy Gateway's extension APIs are off by default and have to
+# be switched on in the control plane configuration:
+#
+#   * enableBackend           — the Backend CRD
+#   * enableLua               — Lua filters in an EnvoyExtensionPolicy
+#   * enableExtensionBackends — the backends those Lua filters call
+#   * enableEnvoyPatchPolicy  — the EnvoyPatchPolicy (T66)
+#
+# The helm install passes them as values
+# (`--set config.envoyGateway.extensionApis....`); the release manifest
+# carries the config in a ConfigMap, which has to be patched and the
+# control plane restarted.
+
+# Switch the EnvoyPatchPolicy API on in the EnvoyGateway config the
+# control plane reads.
+#
+# Only used by the release-manifest install path — the helm install
+# passes the flag as a value. The config lives in a ConfigMap and the
+# control plane reads it at startup, hence the restart.
+enable_envoy_patch_policy() {
+    local namespace="$1"
+    local current
+    current="$(kubectl -n "$namespace" get configmap envoy-gateway-config \
+        -o jsonpath='{.data.envoy-gateway\.yaml}' 2>/dev/null)" || {
+        echo "::error::cannot read configmap/envoy-gateway-config in ${namespace}"
+        return 1
+    }
+    [ -n "$current" ] || {
+        echo "::error::configmap/envoy-gateway-config in ${namespace} carries no config"
+        return 1
+    }
+
+    if ! grep -q 'enableEnvoyPatchPolicy' <<<"${current}"; then
+        if grep -q '^extensionApis: *{}$' <<<"${current}"; then
+            # `extensionApis: {}` — the default spelling of "no extension
+            # API is enabled".
+            current="$(awk '
+                /^extensionApis: *\{\}$/ {
+                    print "extensionApis:"
+                    print "  enableEnvoyPatchPolicy: true"
+                    next
+                }
+                { print }' <<<"${current}")"
+        elif grep -q '^extensionApis:' <<<"${current}"; then
+            # A section with other keys: add ours next to them.
+            current="$(awk '
+                /^extensionApis:/ {
+                    print
+                    print "  enableEnvoyPatchPolicy: true"
+                    next
+                }
+                { print }' <<<"${current}")"
+        else
+            current="${current}"$'\n'"extensionApis:"$'\n'"  enableEnvoyPatchPolicy: true"
+        fi
+
+        kubectl -n "$namespace" patch configmap envoy-gateway-config --type=merge \
+            -p "$(jq -n --arg v "${current}" '{"data":{"envoy-gateway.yaml":$v}}')" >/dev/null
+    fi
+
+    kubectl -n "$namespace" rollout restart deployment/envoy-gateway
+    kubectl -n "$namespace" rollout status deployment/envoy-gateway --timeout=5m
+}
+
 install_envoy_gateway() {
     local version="${1:-$EG_VERSION}"
     local namespace="${2:-$EG_NAMESPACE}"
@@ -127,7 +195,8 @@ install_envoy_gateway() {
                 --set deployment.replicas=1 \
                 --set config.envoyGateway.extensionApis.enableBackend=true \
                 --set config.envoyGateway.extensionApis.enableLua=true \
-                --set config.envoyGateway.extensionApis.enableExtensionBackends=true; then
+                --set config.envoyGateway.extensionApis.enableExtensionBackends=true \
+                --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true; then
                 break
             fi
             if [ "$i" -eq "$retries" ]; then
@@ -148,6 +217,10 @@ install_envoy_gateway() {
         curl -fsSL --retry 3 --retry-delay 5 \
             "https://github.com/envoyproxy/gateway/releases/download/${version}/install.yaml" \
             | kubectl apply --server-side --force-conflicts -f - >/dev/null
+        # The manifest ships the default EnvoyGateway config, and the
+        # EnvoyPatchPolicy API is off in it (see
+        # enable_envoy_patch_policy).
+        enable_envoy_patch_policy "$namespace" || return 1
     fi
 
     # The controller deployment must be Available before any Gateway API

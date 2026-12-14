@@ -1,8 +1,13 @@
 # The Gateway under test.
 #
-# Two listeners:
-#   http  : plain HTTP on port 80
-#   https : TLS terminated by Envoy on port 443
+# The listeners, one per capability the POC validates:
+#   http           : plain HTTP on port 80
+#   https          : TLS terminated by Envoy on port 443
+#   tcp            : L4, for the TCPRoute
+#   grpc           : HTTP/2, for the GRPCRoute
+#   tls-passthrough: TLS passed through to the backend
+#   mtls-client    : TLS terminated, client certificate required
+#   patch          : a listener of its own, for the EnvoyPatchPolicy
 #
 # The TLS secret (eg-poc-tls) is generated at test time — a self-signed
 # certificate for `eg-poc.local` — and must exist before the Gateway is
@@ -103,6 +108,20 @@ spec:
         certificateRefs:
           - kind: Secret
             name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # A listener of its own for the EnvoyPatchPolicy case: the xDS
+    # patch needs a route configuration that belongs to nobody else,
+    # otherwise "the patch applied" and "the patch applied everywhere"
+    # would look the same.
+    #
+    # The port is outside k3s' default ServiceLB range (80-443), so
+    # this listener is only reachable from inside the cluster — which
+    # is all the case needs.
+    - name: patch
+      protocol: HTTP
+      port: 8082
       allowedRoutes:
         namespaces:
           from: Same

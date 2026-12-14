@@ -30,6 +30,7 @@ args="$*"
 case "$args" in
   *gatewayclass*) cat "$FAKE_DIR/gatewayclass.json" ;;
   *httproute*)    cat "$FAKE_DIR/httproute.json" ;;
+  *envoypatchpolicy*) cat "$FAKE_DIR/envoypatchpolicy.json" ;;
   *gateway*)      cat "$FAKE_DIR/gateway.json" ;;
   *) echo "fake kubectl: unsupported args: $args" >&2; exit 1 ;;
 esac
@@ -108,6 +109,37 @@ cat > "${FAKE_DIR}/httproute.json" <<'JSON'
 JSON
 out="$(_httproute_accepted eg-poc eg-poc 2>&1)"; rc=$?
 check "httproute with unresolved refs returns 1" "1" "$rc"
+
+echo "== EnvoyPatchPolicy =="
+# The conditions of a policy live under status.ancestors[], not under
+# status.conditions[] like the Gateway API resources.
+cat > "${FAKE_DIR}/envoypatchpolicy.json" <<'JSON'
+{"status":{"ancestors":[{"ancestorRef":{"group":"gateway.networking.k8s.io","kind":"Gateway","name":"eg-poc"},
+  "conditions":[{"type":"Programmed","status":"True","reason":"Programmed","message":"Patches have been successfully applied."}]}]}}
+JSON
+out="$(_envoypatchpolicy_programmed eg-poc eg-poc-patch-policy 2>&1)"; rc=$?
+check "programmed envoypatchpolicy returns 0" "0" "$rc"
+check "programmed envoypatchpolicy message" "Programmed=True" "$out"
+
+# A patch that names an xDS resource that does not exist is not an
+# error — the policy reports ResourceNotFound instead.
+cat > "${FAKE_DIR}/envoypatchpolicy.json" <<'JSON'
+{"status":{"ancestors":[{"conditions":[{"type":"Programmed","status":"False","reason":"ResourceNotFound",
+  "message":"Unable to find xds resources: type.googleapis.com/envoy.config.route.v3.RouteConfiguration/eg-poc/eg-poc/nope"}]}]}}
+JSON
+out="$(_envoypatchpolicy_programmed eg-poc eg-poc-patch-policy 2>&1)"; rc=$?
+check "envoypatchpolicy with a missing xds resource returns 1" "1" "$rc"
+case "$out" in
+  *"ResourceNotFound"*) echo "  ok   the missing xds resource is named" ;;
+  *) echo "  FAIL the missing xds resource is not named: $out"; fail=$((fail + 1)) ;;
+esac
+
+# A policy that has not been reconciled yet has no conditions at all.
+cat > "${FAKE_DIR}/envoypatchpolicy.json" <<'JSON'
+{"status":{}}
+JSON
+out="$(_envoypatchpolicy_programmed eg-poc eg-poc-patch-policy 2>&1)"; rc=$?
+check "envoypatchpolicy without a status returns 1" "1" "$rc"
 
 echo
 if [ "$fail" -eq 0 ]; then
