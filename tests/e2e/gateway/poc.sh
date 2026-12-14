@@ -242,6 +242,84 @@ gw_response_headers() {
 }
 
 
+# Read a path from the admin endpoint of the first proxy pod that
+# answers.
+#
+# The replicas of a fleet share one configuration, so one of them is
+# enough to look at a config dump.
+#
+# Usage: envoy_admin_fetch <path> [gateway]
+envoy_admin_fetch() {
+    local path="$1" gw="${2:-$POC_GATEWAY}"
+    local ns pod out i port pf j
+    ns="$(envoy_proxy_namespace "$gw")" || return 1
+    i=0
+    for pod in $(kubectl -n "$ns" get pods \
+        -l "gateway.envoyproxy.io/owning-gateway-name=${gw}" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        i=$((i + 1))
+        port=$((19200 + i))
+        kubectl -n "$ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
+        pf=$!
+        for j in $(seq 1 20); do
+            if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+                break
+            fi
+            sleep 1
+        done
+        out="$(curl -sS --max-time 10 "http://127.0.0.1:${port}${path}" 2>/dev/null)"
+        kill "$pf" >/dev/null 2>&1 || true
+        wait "$pf" >/dev/null 2>&1 || true
+        if [ -n "${out}" ]; then
+            printf '%s' "${out}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# The HTTP filter chains of a Gateway, in the order Envoy runs them.
+#
+# One line per chain, the names of the filters separated by spaces.
+#
+# The config dump names the filters in more than one place: the
+# bootstrap lists every filter the build knows about, and the route
+# configuration names them again in its per-filter settings — and a
+# JSON map is printed with its keys sorted, so there the order is
+# alphabetical, not the order of the chain. Only the http_filters
+# array of the connection manager is the chain itself.
+#
+# Usage: envoy_http_filter_chains <gateway>
+envoy_http_filter_chains() {
+    local gw="$1" dump
+    dump="$(envoy_admin_fetch "/config_dump" "${gw}")" || return 1
+    printf '%s' "${dump}" | jq -r '
+        [.. | objects |
+         select(."@type"? == "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager") |
+         [.http_filters[]?.name] | join(" ")] | .[]' 2>/dev/null
+}
+
+# The longest filter chain of a Gateway — the data plane one, the
+# bootstrap and the admin listeners have chains of their own.
+#
+# Usage: envoy_longest_filter_chain <gateway>
+envoy_longest_filter_chain() {
+    envoy_http_filter_chains "$1" |
+        awk 'length($0) > length(best) { best = $0 } END { print best }'
+}
+
+# Where a filter sits in a chain: the position (1 = first) of the
+# first filter whose name starts with the given one. Empty when the
+# chain does not have that filter at all.
+#
+# Usage: filter_position <chain> <filter name>
+filter_position() {
+    local chain="$1" name="$2"
+    awk -v name="${name}" \
+        '{ for (i = 1; i <= NF; i++) if (index($i, name) == 1) { print i; exit } }' \
+        <<<"${chain}"
+}
+
 # Read a path from the admin endpoint of *every* proxy pod.
 #
 # The proxy fleet has more than one replica and a request is served by
@@ -3140,7 +3218,7 @@ case_request_buffer() {
 # The contrast is the same pair of policies on the main Gateway, where
 # the order is the default one: there the preflight is aborted.
 case_filter_order() {
-    local url_default url_reordered headers order
+    local url_default url_reordered headers chain cors_at fault_at
 
     url_default="$(gateway_service_url_for "${POC_GATEWAY}")" || {
         echo "gateway service not found"; return 1; }
@@ -3187,20 +3265,28 @@ case_filter_order() {
 
     # The chain itself: the CORS filter is in front of the fault filter
     # in the reordered proxy, and behind it in the main one.
-    order="$(envoy_admin_all_pods "/config_dump" \
-        'envoy\.filters\.http\.(cors|fault)' "${POC_FILTERORDER_GATEWAY}")"
-    echo "reordered chain: $(printf '%s\n' "${order}" | head -1 | tr -d ' ')"
-    if ! printf '%s\n' "${order}" | head -1 | grep -q "cors"; then
-        echo "the CORS filter is not in front of the fault filter"
-        printf '%s\n' "${order}" | head -3
+    chain="$(envoy_longest_filter_chain "${POC_FILTERORDER_GATEWAY}")"
+    if [ -z "${chain}" ]; then
+        echo "the config dump of the reordered gateway could not be read"
         return 1
     fi
-    order="$(envoy_admin_all_pods "/config_dump" \
-        'envoy\.filters\.http\.(cors|fault)' "${POC_GATEWAY}")"
-    echo "default chain: $(printf '%s\n' "${order}" | head -1 | tr -d ' ')"
-    if ! printf '%s\n' "${order}" | head -1 | grep -q "fault"; then
-        echo "the fault filter is not in front of the CORS filter"
-        printf '%s\n' "${order}" | head -3
+    echo "reordered chain: ${chain}"
+    cors_at="$(filter_position "${chain}" "envoy.filters.http.cors")"
+    fault_at="$(filter_position "${chain}" "envoy.filters.http.fault")"
+    if [ -z "${cors_at}" ] || [ -z "${fault_at}" ] || [ "${cors_at}" -ge "${fault_at}" ]; then
+        echo "the CORS filter does not run before the fault filter"
+        return 1
+    fi
+    chain="$(envoy_longest_filter_chain "${POC_GATEWAY}")"
+    if [ -z "${chain}" ]; then
+        echo "the config dump of the main gateway could not be read"
+        return 1
+    fi
+    echo "default chain: ${chain}"
+    cors_at="$(filter_position "${chain}" "envoy.filters.http.cors")"
+    fault_at="$(filter_position "${chain}" "envoy.filters.http.fault")"
+    if [ -z "${cors_at}" ] || [ -z "${fault_at}" ] || [ "${fault_at}" -ge "${cors_at}" ]; then
+        echo "the fault filter does not run before the CORS filter"
         return 1
     fi
 
@@ -3215,24 +3301,43 @@ case_filter_order() {
 # all. InsecureSyntax only looks at the syntax: the same script goes
 # straight to the proxy and runs there.
 case_lua_validation() {
-    local url_strict url_insecure headers dump
+    local url_strict url_insecure headers chains status
 
     url_strict="$(gateway_service_url_for "${POC_LUA_STRICT_GATEWAY}" "${POC_LUA_STRICT_PORT}")" || {
         echo "gateway service not found"; return 1; }
     url_insecure="$(gateway_service_url_for "${POC_LUA_INSECURE_GATEWAY}" "${POC_LUA_INSECURE_PORT}")" || {
         echo "gateway service not found"; return 1; }
 
+    # The status of the two policies is where the control plane says
+    # what it made of the script.
+    status="$(kubectl -n "$POC_NAMESPACE" get envoyextensionpolicy \
+        eg-poc-lua-strict eg-poc-lua-insecure \
+        -o jsonpath='{range .items[*]}{.metadata.name}{" "}{range .status.conditions[*]}{.type}={.status} {end}{"\n"}{end}' 2>/dev/null)"
+    echo "policy status: ${status}"
+
     # Strict: the script was refused by the control plane, so the
     # proxy has no Lua filter at all.
-    dump="$(envoy_admin_all_pods "/config_dump" \
-        'envoy\.filters\.http\.lua' "${POC_LUA_STRICT_GATEWAY}")"
-    if [ -n "${dump}" ]; then
+    #
+    # The chains are looked at one by one: the bootstrap of the proxy
+    # lists every filter the build knows about — the Lua filter is
+    # among them, whether the Gateway uses it or not.
+    chains="$(envoy_http_filter_chains "${POC_LUA_STRICT_GATEWAY}")"
+    if [ -z "${chains}" ]; then
+        echo "the config dump of the strict gateway could not be read"
+        return 1
+    fi
+    if grep -q "envoy.filters.http.lua" <<<"${chains}"; then
         echo "the strict proxy runs a Lua filter — the script was not refused"
-        printf '%s\n' "${dump}" | head -3
+        echo "${chains}" | head -3
         return 1
     fi
     headers="$(gw_response_headers "${url_strict}/lua-strict")"
     echo "strict gateway: $(head -1 <<<"${headers}")"
+    if ! grep -qi '^HTTP/.* 200' <<<"${headers}"; then
+        echo "expected 200 on the strict route — the refusal took the route with it"
+        echo "${headers}" | head -5
+        return 1
+    fi
     if grep -qi "^x-poc-lua-probe:" <<<"${headers}"; then
         echo "the script ran even though the strict validation should have refused it"
         echo "${headers}" | head -5
@@ -3240,14 +3345,23 @@ case_lua_validation() {
     fi
 
     # InsecureSyntax: the script went straight to the proxy and ran.
-    dump="$(envoy_admin_all_pods "/config_dump" \
-        'envoy\.filters\.http\.lua' "${POC_LUA_INSECURE_GATEWAY}")"
-    if [ -z "${dump}" ]; then
+    chains="$(envoy_http_filter_chains "${POC_LUA_INSECURE_GATEWAY}")"
+    if [ -z "${chains}" ]; then
+        echo "the config dump of the insecure gateway could not be read"
+        return 1
+    fi
+    if ! grep -q "envoy.filters.http.lua" <<<"${chains}"; then
         echo "the insecure proxy has no Lua filter — the script did not reach it"
+        echo "${chains}" | head -3
         return 1
     fi
     headers="$(gw_response_headers "${url_insecure}/lua-insecure")"
     echo "insecure gateway: $(head -1 <<<"${headers}")"
+    if ! grep -qi '^HTTP/.* 200' <<<"${headers}"; then
+        echo "expected 200 on the insecure route"
+        echo "${headers}" | head -5
+        return 1
+    fi
     if ! grep -qi "^x-poc-lua-probe:" <<<"${headers}"; then
         echo "the script did not run in the proxy"
         echo "${headers}" | head -5

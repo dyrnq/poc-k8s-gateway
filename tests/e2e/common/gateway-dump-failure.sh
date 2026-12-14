@@ -94,6 +94,11 @@ gateway_dump_failure() {
     # other apart (the latter is reported as ResourceNotFound, not as
     # an error).
     _dump "envoypatchpolicy.yaml" kubectl -n "$ns" get envoypatchpolicy -o yaml
+    # The EnvoyExtensionPolicy status is where "the control plane
+    # refused the policy" and "the policy never reached the proxy"
+    # tell each other apart — the Lua validation refuses a script
+    # before it is translated, and the status says so.
+    _dump "envoyextensionpolicy.yaml" kubectl -n "$ns" get envoyextensionpolicy -o yaml
     _dump "events.txt" kubectl -n "$ns" get events --sort-by=.lastTimestamp
 
     # Envoy proxy logs — the actual reason a request failed (upstream

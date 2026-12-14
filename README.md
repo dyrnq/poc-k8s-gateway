@@ -798,7 +798,8 @@ spec:
 `/filter-order-default` 上 —— 那里是默认顺序，预检请求被注入的 503 掐掉。
 
 （`envoy.filters.http.router` 永远是链上最后一个，不能挪。用例还从 config
-dump 里把两条链的过滤器顺序读出来对了一遍。）
+dump 里把两条链的过滤器顺序读出来对了一遍 —— 读的是连接管理器里的
+`http_filters` 数组，坑 19 说为什么不能直接 grep。）
 
 ### Lua 校验级别：控制面先把脚本跑一遍
 
@@ -997,6 +998,13 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     一样"，不报错。`InsecureSyntax` 只查语法，但那样控制面就成了跑别人代码
     的地方（策略是跨 namespace 被监听的）。沙箱的白名单在
     `strictValidation.allowedEnvVars` / `allowedPaths` 里（T81）。
+19. **config dump 里提到过滤器名字的地方不止一处**。想看过滤器链的顺序，
+    grep 一句 `"name": "envoy.filters.http.cors"` 是不够的：bootstrap 里列着这个
+    Envoy 版本**认识的全部**过滤器（链上有没有它都列），路由的
+    `typed_per_filter_config` 又把按路由配的过滤器名写一遍 —— 而 JSON 对象的键
+    是**按字母序**打印的，在那儿看到的是 `cors` 排在 `fault` 前面，跟链的顺序
+    无关。链本身只有一处：连接管理器（HttpConnectionManager）里的
+    `http_filters` 数组。用例用 `jq` 取那个数组（T80、T81）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。
