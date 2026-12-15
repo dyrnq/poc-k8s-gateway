@@ -160,7 +160,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T24 | gRPC call routed (GRPCRoute) | gRPC 调用按 method 匹配路由到 v1 后端；兜底规则指向 v2，响应里的 Pod 名证明命中的是 method 匹配那条 |
 | T25 | TLS passthrough (TLSRoute) | TLS 透传：Envoy 按 SNI 选路，密文原样转发给后端由其终止 TLS |
 | T26 | proxy rollout without traffic loss | 逐个替换 Envoy 代理 Pod，全程 150 个请求零失败，Pod UID 确实变了 |
-| T27 | control plane restart self-heals | 删掉 Envoy Gateway 控制面 Pod，Gateway 重新 Programmed，流量恢复；**丢了路由配置的代理集群会被换掉**（新代理是空订阅，什么都推一遍） |
+| T27 | control plane restart self-heals | 删掉 Envoy Gateway 控制面 Pod，Gateway 重新 Programmed，流量恢复 |
 | T28 | basic auth enforced (SecurityPolicy) | `SecurityPolicy` 的 basicAuth：没凭据 → 401，带凭据 → 200 |
 | T29 | CORS enforced (SecurityPolicy) | `SecurityPolicy` 的 CORS：带 Origin 的请求放行并回 CORS 头，预检请求由网关直接应答 |
 | T30 | direct response (HTTPRouteFilter) | `HTTPRoute` 的 directResponse 过滤器：不碰后端，由网关自己应答 |
@@ -201,7 +201,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T65 | StripContextPath (path regex) | 按位置砍掉第一段，路由并不知道那一段叫什么（SCG `StripContextPath` 对标） |
 | T66 | EnvoyPatchPolicy (xDS JSON patch) | 直接改 Envoy Gateway 生成出来的 xDS：给一个专属 listener 的响应加上补丁加进去的头 |
 | T67 | SDS certificate from an external server | 证书不从 Kubernetes 来：Envoy 自己去外部 SDS 服务器取；取到的就是那台服务器手上那张，换证书不用重启代理 |
-| T68 | extProc without the processor (failOpen) | 外部处理器被下线：一条路由放行（`failOpen`），一条路由拦下（`statusOnError`） |
+| T68 | extProc without the processor (failOpen) | 外部处理器被下线：一条路由放行（`failOpen`），一条路由拦下（`statusOnError`）。处理器**真的没了**才算数（Service 的端点空了），拦下的那条路由要**重试到它被拦**为止 —— 干净的关闭不是错误 |
 | T69 | API key enforced (SecurityPolicy) | API key 认证：没带、带错都拒；带对了放行，而且只有客户端 id 到达后端（`x-api-client`），key 本身被剥掉 |
 | T70 | JWT enforced (SecurityPolicy) | JWT 认证：签名对着 ConfigMap 里的 JWKS 验（`localJWKS`，不联网取）；没带 token、拿别的 key 签的 token 都拒，对了才放行，`sub` 声明转发到 `x-jwt-sub` |
 | T71 | authorization rules (SecurityPolicy) | `SecurityPolicy` 的 `authorization`：读一律放行，写只放行一个团队（按请求头匹配），其余 403；规则按顺序比对，**第一条命中的说了算** |
@@ -229,7 +229,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T93 | backend priority (HTTPRouteFilter) | 同一条规则的两个 backendRef 靠优先级做故障转移（`backendPriority`）：0 是最高优先级，Envoy 先往**数字小的**发，健康度掉了才轮到数字大的。优先级只在高优先级的后端**不健康**时才有用，所以这条路由还挂了主动健康检查；没挂检查的对照路由永远走优先级 0 那个 |
 | T94 | Lua filter context (EnvoyExtensionPolicy) | 控制面把一段 JSON 塞进 Lua 过滤器的 filter context，脚本用 `filterContext():get("greeting")` 取值 —— filter context 是个**包装对象**，用下标取值只会得到 nil |
 | T95 | extProc shadow mode (EnvoyExtensionPolicy) | 影子模式（`shadowMode`）：外部处理器照样收到请求和响应，但它的答复**不生效** —— 它加的请求头后端看不到，它加的响应头客户端也看不到。处理器自己的日志证明它确实跑了 |
-| T96 | graceful shutdown (EnvoyProxy) | 优雅退出（`EnvoyProxy.spec.shutdown`）：Pod 被删的时候，shutdown manager 把 listener 排空 —— **在飞的请求照样拿到 200**（连接是被排空的，不是被砍断的）；比排空超时还长的请求则被砍断，而且砍断的时间落在超时（20 秒）附近。"在飞"是从数据面看的（cluster 上的在飞请求），动手之前先确认路由配置还在数据面里 |
+| T96 | graceful shutdown (EnvoyProxy) | 优雅退出（`EnvoyProxy.spec.shutdown`）：Pod 被删的时候，shutdown manager 把 listener 排空 —— **在飞的请求照样拿到 200**（连接是被排空的，不是被砍断的）；比排空超时还长的请求则被砍断，而且砍断的时间落在超时（20 秒）附近。"在飞"是从数据面看的（cluster 上的在飞请求），动手之前先确认路由配置还在数据面里、请求路径也真的匹配这条路由 |
 | T97 | merged Gateways (EnvoyProxy) | 合网关（`EnvoyProxy.spec.mergeGateways`）：同一个 GatewayClass 下的所有 Gateway 共用**一份**代理资源（一个 Deployment、一个 Service），Service 把每个网关的 listener 都开出来。listener 的（端口, 协议, 主机名）三元组必须唯一 —— 清单里故意放了两个同端口的网关，**较新的那个被拒**（`Accepted=False`） |
 | T98 | merged backends (EnvoyProxy) | 合后端（`EnvoyProxy.spec.mergeBackends`）：默认**一条路由规则一个 cluster**，两条路由指向同一个后端就是两个 cluster；开了这个设置之后它们共用一个。对照组是同样两条路由、但没有这个设置的另一个网关类 |
 
@@ -635,10 +635,16 @@ echo 是在**答完**之后才写日志的，等日志出现的时候请求早�
 `upstream_cx_active` —— 那是**连接**数，HTTP/1.1 的 keep-alive 让连接一直挂着，
 哪怕根本没有请求在飞。
 
-动手之前还有一条前提：**路由配置得在数据面里**。代理要是丢了路由配置，listener
-还在、请求也打得进去，但 Envoy 自己答 404 `route_not_found` —— 那测的就不是排空，
-是一个坏掉的代理了（见坑 42）。用例先看一眼自己的路由配置在不在，不在就把这个
-集群的 Pod 换掉（新代理是空订阅，什么都推一遍）。
+动手之前有两条前提。第一条：**路由配置得在数据面里**。代理要是没有路由配置，
+listener 还在、请求也打得进去，但 Envoy 自己答 404 `route_not_found` —— 那测的就
+不是排空，是一个坏掉的代理了。用例先看一眼自己的路由配置在不在（见坑 42）。
+
+第二条更隐蔽：**请求路径得真的匹配这条路由**。路由的前缀是 `/shutdown`，而
+Gateway API 的 `PathPrefix` 在 Envoy 那边是 **path separated prefix** ——
+`/shutdown` 匹配 `/shutdown` 和 `/shutdown/...`，**不匹配** `/shutdown-drain`。
+匹配不上的请求一样是 404 `route_not_found`、访问日志里一样是 `response_flags: NR`
+和 `upstream_cluster: null` —— 跟"代理坏了"长得一模一样。所以两条请求都打在
+`/shutdown/drain` 和 `/shutdown/timeout` 上（见坑 42）。
 
 三个设置值本身也要能在代理的 Deployment 里找到（`--drain-timeout=20s` 之类），
 否则"排空超时是 20 秒"就只是用例自己的一句话。
@@ -924,6 +930,15 @@ T94 给 Lua 加了**参数**：控制面把一段 JSON（`spec.lua[].filterConte
 T95 是 extProc 的**影子模式**（`shadowMode`）：处理器照样收到请求和响应，但它
 的答复一律不采纳（Envoy 的 `observability_mode`，"发完就走"）。想先看看一条
 新授权规则会拦下哪些流量、又不想真的改流量，就用这个模式。
+
+T68 是 extProc 的**失效策略**：`failOpen: true` 的路由在处理器调不通时**放行**，
+`statusOnError` 的那条路由则用这个状态码**答掉**（Envoy Gateway 的文档说
+`failOpen` 默认是 false，也就是"拦下来，返回一个 5xx"）。处理器被下线之后，
+Envoy 认出"处理器没了"要花一阵子：一条**干净关掉**的 gRPC 流在 Envoy 眼里
+**不算错误**，请求照样过去；下一条请求开新流、连接被拒，那**才是**错误，请求
+才被拦下。所以用例先等**处理器的 Service 没有端点了**（处理器真的没了），再
+**重试到**那条路由被拦为止 —— 只问一次的话，答案取决于 Envoy 看到的是"关掉"
+还是"连不上"（见坑 43）。
 
 T44/T45 是 **Lua**（T45 还演示了脚本回调另一个服务），T60 是 **Wasm**
 （扩展 API 里唯一有沙箱的那种：插件跑在自己的沙箱里，可以用任何能编译
@@ -1429,16 +1444,29 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     端点在 `EndpointsConfigDump` 里，只有 `?include_eds` 才有。不加这个参数，每个
     cluster 看起来都是空的，"指向这个后端的 cluster 有几个"数出来永远是 0 —— 看着
     像"合后端没生效"，其实是 dump 没带端点（T98）。
-42. **控制面重启之后，某个代理集群可能拿不回路由配置**。代理走的是 delta-xDS：
-    控制面重启把流断了，代理重新订阅时把自己"手上有的资源"报上去 —— 版本号对得上
-    的资源就不再推了。于是代理的 listener 还在（请求打得进去），但路由配置没了，
-    Envoy 自己答 **404 `route_not_found`**（访问日志里 `response_flags: NR`、
-    `upstream_cluster: null`，后端那边什么都没有）。**换一个新 Pod 就好**：新代理
-    是空订阅，什么都推一遍。T27（控制面重启）因此在结尾把"没有路由配置的集群"
-    换掉，T96 在动手之前也先看一眼自己的路由配置在不在（T27、T96）。
+42. **404 `route_not_found` 有两种来路，症状一模一样**。一是代理手里**没有**路由
+    配置（listener 还在，请求也打得进去，Envoy 自己答 404）；二是路由配置**有**，
+    但**没有一条路由匹配这个路径**。两种情况的访问日志都是
+    `response_code_details: route_not_found`、`response_flags: NR`、
+    `upstream_cluster: null`，后端那边什么都没有 —— 看起来都是"代理坏了"。
+    Gateway API 的 `PathPrefix` 在 Envoy 那边是 **path separated prefix**：
+    `/shutdown` 匹配 `/shutdown` 和 `/shutdown/...`，**不匹配** `/shutdown-drain`。
+    T96 一开始就栽在这里：请求打在 `/shutdown-drain` 上，路由的前缀却是
+    `/shutdown`。分得清的办法有两条：看**路由配置的名字**在不在数据面里
+    （Envoy Gateway 起的是 `<命名空间>/<网关>/<listener>`），再看**在飞请求**
+    （`upstream_rq_active`）—— 请求真的到了后端，才说明路径匹配上了（T96）。
+43. **extProc 的"干净的关闭"不是错误**。`failOpen: false`（加上 `statusOnError`）
+    说的是"**处理器调不通**的时候拦下"：调用**出错**的时候 Envoy 答
+    `statusOnError`。但处理器**被关掉**的时候，那条 gRPC 流是**干干净净地关掉**
+    的 —— Envoy 把它当成"处理器说完了"，于是请求**照样放行**（200）。下一条请求
+    才开新流，连接被拒，这次**才是错误**，请求被拦下。所以"处理器没了之后
+    `failOpen: false` 会拦"这条断言**不能只问一次**：要问到它被拦为止。
+    还有一点：处理器是不是真的没了，要看**它的 Service 还有没有端点** ——
+    处理器设的头（`extproc=true`）不见了，只能说明**这一条**流断了，说明不了
+    处理器已经不在了（T68）。
 
-前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
-集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
+坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
+不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
 `tests/unit/test_backend_traffic_policy_helpers.sh` 守着它们 —— 读错字段的话，
 两条路由会拿对方的地址和对方的计数器来比，用例照样"通过"。读后端答复里某个
 字段的助手（`echo_hdr_field`）也归 `tests/unit/test_request_helpers.sh` 管：
@@ -1451,11 +1479,11 @@ config_dump 解析 —— 读错的话，"两个网关共用一份资源"和"两
 空间的话，kubectl 根本找不到这个资源，答案永远是空的，于是一个**早就绪了**的
 代理集群被硬等到超时。
 
-同一份单测还守着这一组新加的解析助手：数据面里的**路由配置名字**（代理丢了路由
-配置，listener 还在，Envoy 自己答 404 `route_not_found` —— 名字才是分得清两者的
-东西）、**在飞请求的计数**（一个正在排空的 Pod 计数是 0，所以计数得**整个代理集群**
-加起来），以及**正在被删掉的 Pod**（它还留着管理接口，但已经不接请求了，问它等于
-问排空前的世界）。
+同一份单测还守着这一组新加的解析助手：数据面里的**路由配置名字**（Envoy 自己
+的那两条 `local_route` / `ready_route` 每个代理都有，**不是**分得清两者的东西 ——
+名字才是）、**在飞请求的计数**（一个正在排空的 Pod 计数是 0，所以计数得**整个代理
+集群**加起来），以及**正在被删掉的 Pod**（它还留着管理接口，但已经不接请求了，
+问它等于问排空前的世界）。
 
 ---
 

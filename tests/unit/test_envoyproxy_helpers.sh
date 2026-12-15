@@ -439,9 +439,11 @@ check "no cluster in an empty dump" "0" \
     "$(cluster_count_for_address '{"configs":[]}' "10.42.0.5")"
 
 echo "== the route configurations in the data plane =="
-# A proxy that lost its route configuration keeps its listeners and
-# answers "route_not_found" — so the name of the route configuration is
-# what tells the two apart.
+# Envoy Gateway names a route configuration after the Gateway and the
+# listener it belongs to ("<namespace>/<gateway>/<listener>"), while
+# Envoy's own routes are called "local_route" and "ready_route" — they
+# are in every proxy, healthy or not. The name is what tells the two
+# apart.
 cat > "${FAKE_DIR}/routes.json" <<'JSON'
 {
   "configs": [
@@ -484,15 +486,9 @@ routes="$(cat "${FAKE_DIR}/routes.json")"
 check "the names of the route configurations" \
     "eg-poc/eg-poc-shutdown/http eg-poc/eg-poc-shutdown-opt/http local_route ready_route" \
     "$(route_config_names "${routes}" | tr '\n' ' ' | sed 's/ $//')"
-# The routes of Envoy itself are in every proxy, healthy or not: they
-# are not what tells a fleet with routes apart from a fleet that lost
-# them.
-check "the route configurations of the Gateways" \
-    "eg-poc/eg-poc-shutdown/http eg-poc/eg-poc-shutdown-opt/http" \
-    "$(gateway_route_config_names "${routes}" | tr '\n' ' ' | sed 's/ $//')"
-check "a fleet without a route configuration of a Gateway" "" \
-    "$(gateway_route_config_names '{"configs":[{"@type":"type.googleapis.com/envoy.admin.v3.RoutesConfigDump","static_route_configs":[{"route_config":{"name":"local_route"}},{"route_config":{"name":"ready_route"}}]}]}' |
-        tr '\n' ' ' | sed 's/ $//')"
+# The routes of Envoy itself ("local_route", "ready_route") are in every
+# proxy: they must not be mistaken for the route configuration of a
+# Gateway.
 check "the route configuration of the Gateway is there" "0" \
     "$(route_config_present "${routes}" "eg-poc/eg-poc-shutdown/http"; echo $?)"
 # The name of another Gateway must not match: the name of the Gateway

@@ -79,7 +79,10 @@ spec:
         - path:
             type: PathPrefix
             # Both requests of the case — the one the drain finishes
-            # and the one that outlives the drain timeout.
+            # and the one that outlives the drain timeout. They live
+            # *under* this prefix ("/shutdown/drain", "/shutdown/
+            # timeout"): a prefix in Envoy Gateway is a path separated
+            # prefix, so "/shutdown-drain" would not match it.
             value: /shutdown
       backendRefs:
         - name: echo-drain
