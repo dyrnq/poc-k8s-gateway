@@ -641,9 +641,13 @@ listener 都开出来。
 合起来是另一回事。
 
 合并之后 listener 的 **(端口, 协议, 主机名)** 三元组必须唯一。清单里故意放了
-两个都用 8105 端口的 Gateway：**较新的那个**（按创建时间）被拒，状态变成
-`Accepted=False`。用例断言的是"两个里恰好一个被接受、一个被拒"，而不是指定是
-哪一个 —— 创建时间只有秒级精度，钉死赢家反而脆。
+两个都用 8105 端口的 Gateway：**较新的那个**（按创建时间）被拒。被拒的那个
+Gateway 的状态是 `Accepted=False`（原因 `ListenersNotValid`），而它的 listener
+上**没有** `Accepted` 条件 —— Envoy Gateway 在 listener 上报的是
+`Conflicted=True`（原因 `HostnameConflict`）加上 `Programmed=False`（原因
+`Invalid`）。所以读状态不能只看 `Accepted`：没有这个条件**不等于**"还没定"，
+它恰恰是"被拒了"的说法。用例断言的是"两个里恰好一个被接受、一个被拒"，而不是
+指定是哪一个 —— 创建时间只有秒级精度，钉死赢家反而脆。
 
 **T98 合后端**。Envoy Gateway 默认**一条路由规则一个 cluster**：两条路由指向同一
 个后端，就是两个 cluster、两套连接池、两套统计、两份健康检查。
@@ -1397,9 +1401,13 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     `infrastructure.parametersRef` 里不管用 —— 合并是"这个类里的所有网关"的性质，
     不是单个网关的（T97、T98）。
 39. **合并之后 listener 的三元组必须唯一，被拒的是较新的那个**。同一个端口被两个
-    网关用了，Envoy Gateway 按**创建时间**挑一个留下，另一个的 listener 状态变成
-    `Accepted=False`。创建时间只有秒级精度，所以别去指定"谁赢"，断言"恰好一个被
-    接受、一个被拒"就够（T97）。
+    网关用了，Envoy Gateway 按**创建时间**挑一个留下。被拒的那个网关状态是
+    `Accepted=False`（原因 `ListenersNotValid`），但它的 listener 上**没有**
+    `Accepted` 条件 —— listener 上报的是 `Conflicted=True`（原因
+    `HostnameConflict`）和 `Programmed=False`（原因 `Invalid`）。所以"listener 上
+    没有 `Accepted` 条件"这句话，在别的场景里是"还没定"，在这里却是"被拒了"。
+    创建时间只有秒级精度，所以别去指定"谁赢"，断言"恰好一个被接受、一个被拒"就
+    够（T97）。
 40. **cluster 的名字里没有后端的名字**。Envoy Gateway 给一条路由规则生成一个
     cluster，名字是 `httproute/<ns>/<route>/rule/<n>` —— 两个路由指向同一个后端，
     名字上一点都看不出来。数 cluster 得去 config_dump 的**端点段**里数"指向这个
@@ -1414,7 +1422,10 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 （T96–T98）的解析助手归 `tests/unit/test_envoyproxy_helpers.sh` 管：合网关的
 代理资源是按**类**找的（不是按网关），listener 的状态和 cluster 的数量都靠
 config_dump 解析 —— 读错的话，"两个网关共用一份资源"和"两个网关各有一份"读出来
-是一样的。
+是一样的。这组助手还守着一个特别容易犯的错：代理资源的引用是
+`<命名空间>/<名字>`，而 kubectl 要的是**分开**的两个参数 —— 名字里还带着命名
+空间的话，kubectl 根本找不到这个资源，答案永远是空的，于是一个**早就绪了**的
+代理集群被硬等到超时。
 
 ---
 

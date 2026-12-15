@@ -1235,33 +1235,48 @@ gatewayclass_service_url_for() {
     fi
 }
 
-# The state of a listener: "True", "False" or "unknown".
+# The state of a listener: "accepted", "rejected", "pending" or
+# "unknown".
 #
-# The condition sits on the listener in the Gateway's status. A Gateway
-# that has no listener status at all falls back to its own Accepted
-# condition — that is what a Gateway that is rejected as a whole looks
-# like. A listener that has a status but no Accepted condition of its
-# own stays "unknown": the state of the Gateway says nothing about the
-# state of the listener.
+# The condition sits on the listener in the Gateway's status. A
+# listener that collides with another one is not reported as
+# "Accepted=False": Envoy Gateway reports it as "Conflicted=True"
+# with the reason "HostnameConflict", marks the listener as not
+# programmed ("Invalid") and the Gateway as a whole as
+# "ListenersNotValid". All of that means the same thing — the
+# listener was not accepted.
 #
-# Usage: gateway_listener_accepted <gateway> <listener>
-gateway_listener_accepted() {
-    local gw="$1" listener="$2" value
-    value="$(kubectl -n "$POC_NAMESPACE" get gateway "${gw}" -o json 2>/dev/null |
+# A Gateway without any status at all is "unknown": nothing was read,
+# which is not the same as "not accepted yet". A listener that has a
+# status but no verdict yet is "pending".
+#
+# Usage: gateway_listener_state <gateway> <listener>
+gateway_listener_state() {
+    local gw="$1" listener="$2" state
+    state="$(kubectl -n "$POC_NAMESPACE" get gateway "${gw}" -o json 2>/dev/null |
         jq -r --arg l "${listener}" '
-            ( [ .status.listeners[]? | select(.name == $l) ] | length ) as $n
-            | if $n == 0 then "no-listener"
-              else ( [ .status.listeners[] | select(.name == $l)
-                       | .conditions[]? | select(.type == "Accepted") | .status ]
-                     | first // "unknown" )
+            (.status // {}) as $st
+            | ($st.listeners // [] | map(select(.name == $l)) | first) as $lis
+            | (($st.conditions // [])
+               | map(select(.type == "Accepted")) | first) as $gacc
+            | if $lis == null and $gacc == null then "unknown"
+              else
+                (($lis.conditions // [])
+                 | map(select(.type == "Accepted")) | first) as $acc
+                | (($lis.conditions // [])
+                   | map(select(.type == "Conflicted")) | first) as $conf
+                | (($lis.conditions // [])
+                   | map(select(.type == "Programmed")) | first) as $prog
+                | if ($gacc != null and $gacc.status == "False") then "rejected"
+                  elif ($acc != null and $acc.status == "False") then "rejected"
+                  elif ($conf != null and $conf.status == "True") then "rejected"
+                  elif ($prog != null and $prog.status == "False"
+                        and $prog.reason == "Invalid") then "rejected"
+                  elif ($acc != null and $acc.status == "True"
+                        and ($prog == null or $prog.status != "False")) then "accepted"
+                  else "pending" end
               end' 2>/dev/null)"
-    if [ "${value}" = "no-listener" ]; then
-        value="$(kubectl -n "$POC_NAMESPACE" get gateway "${gw}" -o json 2>/dev/null |
-            jq -r '[ .status.conditions[]?
-                     | select(.type == "Accepted") | .status ]
-                   | first // "unknown"' 2>/dev/null)"
-    fi
-    printf '%s' "${value:-unknown}"
+    printf '%s' "${state:-unknown}"
 }
 
 # The number of clusters that send their traffic to an address.
@@ -1289,25 +1304,43 @@ cluster_count_for_address() {
 # Envoy Gateway writes them into the Deployment of the proxy — where
 # exactly depends on its version, so the whole object is searched for
 # the name of the setting and its value. The name is written in
-# different ways ("drain-timeout", "drainTimeout"), so only the name
-# and the value have to be there — close to each other.
+# different ways ("drain-timeout", "drainTimeout", "DRAIN_TIMEOUT"),
+# so only the name and the value have to be there — close to each
+# other. A duration is written in seconds ("20s") or in milliseconds
+# ("20000ms").
 #
 # Usage: shutdown_settings_present <deployment-json> <drain-timeout> <min-drain-duration> <health-check-failure-delay>
 shutdown_settings_present() {
     local manifest="$1" drain="$2" minimum="$3" delay="$4"
-    if ! grep -Eq "drain[-_]?[Tt]imeout[^0-9]{0,6}${drain}s?" <<<"${manifest}"; then
+    if ! grep -Eqio "drain[-_]?timeout[^0-9]{0,16}($(_duration_pattern "${drain}"))" \
+        <<<"${manifest}"; then
         echo "the Deployment does not carry the drain timeout of ${drain}"
         return 1
     fi
-    if ! grep -Eq "min[-_]?[Dd]rain[-_]?[Dd]uration[^0-9]{0,6}${minimum}s?" <<<"${manifest}"; then
+    if ! grep -Eqio "min[-_]?drain[-_]?duration[^0-9]{0,16}($(_duration_pattern "${minimum}"))" \
+        <<<"${manifest}"; then
         echo "the Deployment does not carry the minimum drain duration of ${minimum}"
         return 1
     fi
-    if ! grep -Eq "health[-_]?[Cc]heck[-_]?[Ff]ailure[-_]?[Dd]elay[^0-9]{0,6}${delay}s?" <<<"${manifest}"; then
+    if ! grep -Eqio "health[-_]?check[-_]?failure[-_]?delay[^0-9]{0,16}($(_duration_pattern "${delay}"))" \
+        <<<"${manifest}"; then
         echo "the Deployment does not carry the health check failure delay of ${delay}"
         return 1
     fi
     return 0
+}
+
+# The ways a duration can be written: "20s" is "20s" or "20" or
+# "20000ms" or "20000". A duration that is not written in seconds comes
+# back unchanged.
+_duration_pattern() {
+    local d="$1" n unit
+    n="${d%%[!0-9]*}"
+    unit="${d#"${n}"}"
+    case "${unit}" in
+        s|"") printf '%ss?|%sms?' "$n" "$(( n * 1000 ))" ;;
+        *)    printf '%s' "${d}" ;;
+    esac
 }
 
 setup() {
@@ -3954,11 +3987,19 @@ case_envoyproxy_shutdown() {
         -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
     [ -n "${deploy}" ] || { echo "no Envoy Deployment for ${POC_SHUTDOWN_GATEWAY}"; return 1; }
 
-    # The settings have to reach the proxy. Envoy Gateway writes them
-    # into the Deployment of the proxy — where exactly depends on its
-    # version, so the whole object is searched for the name of the
-    # setting and its value.
+    # The settings have to reach the proxy. Envoy Gateway hands them to
+    # the shutdown manager that runs next to Envoy — where exactly
+    # depends on its version, so the Deployment of the proxy is
+    # searched for the name of the setting and its value. A setting
+    # that ends up in a ConfigMap hangs in the volumes of the
+    # Deployment: those are searched too.
     manifest="$(kubectl -n "$ns" get deploy "${deploy}" -o json 2>/dev/null)"
+    local cm
+    for cm in $(jq -r '[ .spec.template.spec.volumes[]?
+                        | select(.configMap != null) | .configMap.name ] | .[]' \
+                 <<<"${manifest}" 2>/dev/null); do
+        manifest="${manifest}"$'\n'"$(kubectl -n "$ns" get configmap "${cm}" -o json 2>/dev/null)"
+    done
     if ! shutdown_settings_present "${manifest}" "20s" "5s" "2s"; then
         echo "the shutdown settings of ${POC_SHUTDOWN_GATEWAY} did not reach the proxy"
         return 1
@@ -4077,7 +4118,7 @@ case_envoyproxy_shutdown() {
 # of its creation, so the case asks that the tuple is not accepted
 # twice — and that the rejection is reported.
 case_envoyproxy_merge_gateways() {
-    local ns count svc url_a url_b accepted rejected gw state i
+    local ns count svc url_a url_b accepted rejected state state_a state_b i
     ns="$(envoy_class_proxy_namespace "${POC_MERGED_CLASS}")" || {
         echo "no Envoy proxy for the merged class ${POC_MERGED_CLASS}"
         return 1
@@ -4124,25 +4165,27 @@ case_envoyproxy_merge_gateways() {
     # The status of the listeners settles a moment after the Gateways
     # are created.
     for i in $(seq 1 15); do
-        state="$(gateway_listener_accepted "${POC_MERGED_DUP_GATEWAY_A}" http)"
-        [ "${state}" != "unknown" ] &&
-            [ "$(gateway_listener_accepted "${POC_MERGED_DUP_GATEWAY_B}" http)" != "unknown" ] && break
+        state_a="$(gateway_listener_state "${POC_MERGED_DUP_GATEWAY_A}" http)"
+        state_b="$(gateway_listener_state "${POC_MERGED_DUP_GATEWAY_B}" http)"
+        if { [ "${state_a}" = "accepted" ] || [ "${state_a}" = "rejected" ]; } &&
+           { [ "${state_b}" = "accepted" ] || [ "${state_b}" = "rejected" ]; }; then
+            break
+        fi
         sleep 2
     done
 
     accepted=0
     rejected=0
-    for gw in "${POC_MERGED_DUP_GATEWAY_A}" "${POC_MERGED_DUP_GATEWAY_B}"; do
-        case "$(gateway_listener_accepted "${gw}" http)" in
-            True)  accepted=$((accepted + 1)) ;;
-            False) rejected=$((rejected + 1)) ;;
+    for state in "${state_a}" "${state_b}"; do
+        case "${state}" in
+            accepted) accepted=$((accepted + 1)) ;;
+            rejected) rejected=$((rejected + 1)) ;;
         esac
     done
     if [ "${accepted}" -ne 1 ] || [ "${rejected}" -ne 1 ]; then
         echo "the duplicated listener tuple was not rejected: ${accepted} accepted, ${rejected} rejected"
-        for gw in "${POC_MERGED_DUP_GATEWAY_A}" "${POC_MERGED_DUP_GATEWAY_B}"; do
-            echo "    ${gw}: $(gateway_listener_accepted "${gw}" http)"
-        done
+        echo "    ${POC_MERGED_DUP_GATEWAY_A}: ${state_a}"
+        echo "    ${POC_MERGED_DUP_GATEWAY_B}: ${state_b}"
         return 1
     fi
     echo "two Gateways on one fleet, the duplicated listener rejected"

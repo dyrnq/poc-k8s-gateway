@@ -75,6 +75,12 @@ gateway_dump_failure() {
     # here is invisible in `kubectl get svc` (which only shows nodePorts).
     _dump "gateway-service.yaml" kubectl -n "$eg_ns" get svc \
         -l gateway.envoyproxy.io/owning-gateway-name="$gw" -o yaml
+    # The Deployment of the proxy: the settings of the EnvoyProxy are
+    # rendered into it (the graceful shutdown settings, the number of
+    # replicas), and a case that fails on them can only be explained
+    # with the manifest at hand.
+    _dump "gateway-deployment.yaml" kubectl -n "$eg_ns" get deploy \
+        -l gateway.envoyproxy.io/owning-gateway-name="$gw" -o yaml
     _dump "gatewayclass.yaml" kubectl -n "$ns" get gatewayclass "$gw" -o yaml
     _dump "gateway.yaml" kubectl -n "$ns" get gateway "$gw" -o yaml
     # Every Gateway, not just the one under test: the SDS case has a
@@ -139,6 +145,26 @@ gateway_dump_failure() {
         _dump "sds-server-${row_pod}.log" kubectl -n "$row_ns" logs "$row_pod" -c sds-server --tail=-1
     done <<< "$fleet_rows"
 
+    # The shutdown manager runs next to Envoy and is the one that
+    # drains the connections when a proxy Pod goes away. Its log says
+    # which settings it got — the graceful shutdown case is about
+    # exactly those.
+    while read -r row_ns row_gw row_pod; do
+        [ -n "${row_pod:-}" ] || continue
+        _dump "shutdown-${row_pod}.log" kubectl -n "$row_ns" logs "$row_pod" -c shutdown-manager --tail=-1
+    done <<< "$fleet_rows"
+
+    # A merged GatewayClass has one fleet for all of its Gateways, so
+    # its Pods carry the class and not a single Gateway — the loop
+    # above does not see them. Their configuration is dumped as well:
+    # it is where the listeners of all the Gateways of the class show
+    # up.
+    local class_rows="" class_ns class_cls class_pod
+    class_rows="$(kubectl -n "$eg_ns" get pods \
+        -l gateway.envoyproxy.io/owning-gatewayclass \
+        -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.labels.gateway\.envoyproxy\.io/owning-gatewayclass}{" "}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+"
+
     # Envoy's own view of the configuration it was given (routes,
     # clusters, listeners). One file per Gateway: every Gateway has a
     # fleet of its own, with a configuration of its own.
@@ -150,6 +176,12 @@ gateway_dump_failure() {
         _envoy_config_dump "$row_ns" "$row_pod" "$row_gw" "$gw" "$out_dir" "$port"
         port=$((port + 1))
     done <<< "$fleet_rows"
+
+    while read -r class_ns class_cls class_pod; do
+        [ -n "${class_pod:-}" ] || continue
+        _envoy_config_dump "$class_ns" "$class_pod" "${class_cls}" "$gw" "$out_dir" "$port"
+        port=$((port + 1))
+    done <<< "$class_rows"
 
     echo
     echo "=== dump written to ${out_dir} ==="

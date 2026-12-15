@@ -211,16 +211,17 @@ _envoy_proxy_ready() {
 # Gateway.
 _envoy_class_proxy_ready() {
     local cls="$1"
-    local ns deploy
-    ns="$(envoy_class_proxy_namespace "${cls}")" || {
-        echo "no Envoy proxy found for the merged GatewayClass ${cls}"
-        return 1
-    }
-    deploy="$(envoy_class_deployment_ref "${cls}")" || {
+    local ref deploy ns ready
+    ref="$(envoy_class_deployment_ref "${cls}")" || {
         echo "no Envoy proxy Deployment for the merged GatewayClass ${cls}"
         return 1
     }
-    local ready
+    # The reference carries the namespace and the name. kubectl wants
+    # them apart: a name that still has the namespace in it is not
+    # found at all — the read comes back empty and the wait would
+    # never end, even though the fleet is ready.
+    ns="${ref%%/*}"
+    deploy="${ref##*/}"
     ready="$(kubectl -n "$ns" get deploy "$deploy" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)"
     [ "${ready:-0}" -ge 1 ] || { echo "Deployment/${ns}/${deploy} readyReplicas=${ready:-0}"; return 1; }
     echo "Deployment/${ns}/${deploy} readyReplicas=${ready}"
