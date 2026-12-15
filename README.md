@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 98 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 102 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 98 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 102 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -232,6 +232,10 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T96 | graceful shutdown (EnvoyProxy) | 优雅退出（`EnvoyProxy.spec.shutdown`）：Pod 被删的时候，shutdown manager 把 listener 排空 —— **在飞的请求照样拿到 200**（连接是被排空的，不是被砍断的）；比排空超时还长的请求则被砍断，而且砍断的时间落在超时（20 秒）附近。"在飞"是从数据面看的（cluster 上的在飞请求），动手之前先确认路由配置还在数据面里、请求路径也真的匹配这条路由 |
 | T97 | merged Gateways (EnvoyProxy) | 合网关（`EnvoyProxy.spec.mergeGateways`）：同一个 GatewayClass 下的所有 Gateway 共用**一份**代理资源（一个 Deployment、一个 Service），Service 把每个网关的 listener 都开出来。listener 的（端口, 协议, 主机名）三元组必须唯一 —— 清单里故意放了两个同端口的网关，**较新的那个被拒**（`Accepted=False`） |
 | T98 | merged backends (EnvoyProxy) | 合后端（`EnvoyProxy.spec.mergeBackends`）：默认**一条路由规则一个 cluster**，两条路由指向同一个后端就是两个 cluster；开了这个设置之后它们共用一个。对照组是同样两条路由、但没有这个设置的另一个网关类 |
+| T99 | backend SNI (Backend) | 网关连后端时用哪个名字做 SNI：写死的 `sni`（**不是** endpoint 的主机名）和 `autoSNIFromEndpointHostname`（跟着 endpoint 的主机名走）**不是一回事** —— 后端把客户端给的 SNI 原样报出来，两条路由各报各的 |
+| T100 | CORS credentials, exposed headers and origin regex (SecurityPolicy) | CORS 剩下的三个字段：`allowCredentials`（响应带 `access-control-allow-credentials: true`）、`exposeHeaders`（**实际请求**的响应带 `access-control-expose-headers`）、`allowOriginRegexes`（正则匹配的来源放行，**多一个端口就不算了** —— 正则要匹配整个来源，含端口） |
+| T101 | extAuth without the auth service (failOpen) | 认证服务**调不通**的时候：`failOpen: false` 把请求拦下（状态码由 `statusOnError` 定，默认 403），`failOpen: true` 放行。服务还在、它说"不"的时候，两条路由**都是** 403 —— `failOpen` 管的是"服务没了"，不是"服务说不" |
+| T102 | policies attached by label (targetSelectors) | 四种策略都能**按标签**挂上去（`matchLabels`），不用点名（`targetRefs`）：SecurityPolicy 的 CORS 头、BackendTrafficPolicy 的 503 改写、EnvoyExtensionPolicy 的 Lua 头、ClientTrafficPolicy 的响应头，在**打了标签**的那条路由上生效；标签不一样的那条不受影响 |
 
 ---
 
@@ -682,6 +686,45 @@ Gateway 的状态是 `Accepted=False`（原因 `ListenersNotValid`），而它�
 空的。对照组是同样两条路由、但网关类上没有这个设置的另一个网关类 —— 唯一的差别
 就是那个设置。
 
+### 后端的 SNI、CORS 剩下的字段、认证服务没了和按标签挂策略
+
+这一批（T99–T102）是两个 CRD 的收尾：`Backend` 剩下 `tls.sni`，`SecurityPolicy`
+剩下 CORS 的三个字段和 `extAuth.failOpen`，外加一个跨 CRD 的通用字段 ——
+`targetSelectors`。
+
+**SNI 有三个来源**（T99）。`Backend.spec.tls` 里可以写死一个名字
+（`sni: poc-sni.example.com`），也可以让它跟着 endpoint 的主机名走
+（`autoSNIFromEndpointHostname: true`），两个**互斥**。都不写的时候，Envoy
+Gateway 让 Envoy 用**下游的 Host 头**当 SNI —— 也就是客户端访问网关用的那个
+名字，对着一个按 Service DNS 名字签的证书来说是错的（这也是
+`autoSNIFromEndpointHostname` 存在的理由）。网关是拿**握手时用的那个名字**去
+核对后端证书的，所以那张证书得**两个名字都带**。用例让后端把客户端给的 SNI
+原样报出来（nginx 的 `$ssl_server_name`）：写死的那条路由报的是写死的名字，
+跟着 endpoint 的那条报的是 endpoint 的主机名 —— 两条路由只差这一个设置。
+
+**CORS 的正则要匹配整个来源**（T100）。`allowOriginRegexes` 里的正则要匹配
+**整个** Origin，**端口也在里头**：`https://preview-123.example.com` 匹配，
+`https://preview-123.example.com:8443` 不匹配。`allowCredentials: true` 和
+来源 `"*"` 也不能一起用（规范如此），所以来源列表里写的是具体域名。
+`exposeHeaders` 落在**实际请求**的响应上（`access-control-expose-headers`），
+预检响应里也有这一条 —— 预检和实际请求用的是同一份 CORS 配置。
+
+**`failOpen` 管的是"服务没了"，不是"服务说不"**（T101）。认证服务还在、它拒绝
+这个请求的时候，两条路由**都是 403** —— `failOpen` 对此没有意见。它管的是
+**认证服务调不通**的时候：`failOpen: false` 把请求拦下（状态码是
+`statusOnError` 定的，默认 403；用例里把它设成 500，好跟"服务自己拒绝"的
+403 区分开），`failOpen: true` 放行，请求照常到后端。跟 T68 一样，用例先等
+认证服务的 **Service 没有端点**了再问那两条路由 —— 服务还在那儿的时候，它
+的回答说明不了任何事。
+
+**按标签挂策略**（T102）。四种策略都能用 `targetSelectors` 挂上去，不用点名
+（`targetRefs`）：`group` 和 `kind` **都是必填**的（`kind` 没有默认值），
+`matchLabels` 选中的是**路由**（HTTPRoute）。有一处例外：**ClientTrafficPolicy
+配的是 listener，只能挂在 Gateway（或者 ListenerSet）上** —— 它的选择器挑的是
+**网关**，效果出现在那个网关的路由上。四种策略各挑一条路由（标签 `poc-selector: selected`），
+另一条路由（标签 `poc-selector: other`）是**对照**：同样的后端、同样的路径、
+没有策略。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -795,14 +838,14 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 
 | Kind | 干什么 | 用例 | 清单 | 默认是否生效 |
 |------|--------|------|------|--------------|
-| `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护 | T36、T37、T41、T42、T82 | 36、37、41、42 | 否，要开 `enableBackend` |
-| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议、**路由方式**（ClusterIP 还是 Pod）、**上游协议**、**预连接**、**准入控制** | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79、T88、T89、T90、T91 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77、78、79、88、89、90、91 | 是 |
-| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化（转义斜杠、相邻斜杠）、下游 PROXY 协议、请求头处理、客户端证书头、**客户端侧超时**、连接数上限、`:scheme` | T51、T52、T73、T74、T83、T84、T85、T86、T87 | 51、73、74、83、84、85、86、87 | 是 |
-| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua（含 filter context）、Wasm、extProc（含影子模式） | T44、T45、T46、T60、T68、T94、T95 | 44、45、46、60、68、94、95 | 是（Lua 另需 `enableLua`） |
+| `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护、**SNI**（写死的名字 / 跟着 endpoint 的主机名走） | T36、T37、T41、T42、T82、T99 | 36、37、41、42、99 | 否，要开 `enableBackend` |
+| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议、**路由方式**（ClusterIP 还是 Pod）、**上游协议**、**预连接**、**准入控制**、**按标签挂** | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79、T88、T89、T90、T91、T102 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77、78、79、88、89、90、91、102 | 是 |
+| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化（转义斜杠、相邻斜杠）、下游 PROXY 协议、请求头处理、客户端证书头、**客户端侧超时**、连接数上限、`:scheme`、**按标签挂**（只能挂 Gateway/ListenerSet） | T51、T52、T73、T74、T83、T84、T85、T86、T87、T102 | 51、73、74、83、84、85、86、87、102 | 是 |
+| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua（含 filter context）、Wasm、extProc（含影子模式）、**按标签挂** | T44、T45、T46、T60、T68、T94、T95、T102 | 44、45、46、60、68、94、95、102 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
 | `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）、**Lua 校验级别**（`lua.validationType`）、**优雅退出**（`shutdown`）、**合网关**（`mergeGateways`）、**合后端**（`mergeBackends`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81、T96、T97、T98 | 20、21、76、80、81、96、97、98 | 是 |
 | `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径、**改写 Host**、**按优先级做故障转移** | T30、T54、T55、T61、T62、T63、T65、T92、T93 | 30、54、55、61、62、63、65、92、93 | 是 |
-| `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证、API key、JWT、授权规则、CSRF 防护 | T28、T29、T40、T69、T70、T71、T72 | 28、29、40、69、70、71、72 | 是 |
+| `SecurityPolicy` | 认证与授权：basicAuth、CORS（**凭据、暴露的头、来源正则**）、外部认证（**服务没了怎么办**）、API key、JWT、授权规则、CSRF 防护、**按标签挂** | T28、T29、T40、T69、T70、T71、T72、T100、T101、T102 | 28、29、40、69、70、71、72、100、101、102 | 是 |
 
 "清单"列是 `tests/e2e/gateway/manifests/` 下的文件名前缀。
 
@@ -810,7 +853,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 
 | 开关 | 默认 | 管什么 | 这个 POC |
 |------|------|--------|-----------|
-| `enableBackend` | 关 | reconcile `Backend` 资源 | 开（T36、T37、T41、T42） |
+| `enableBackend` | 关 | reconcile `Backend` 资源 | 开（T36、T37、T41、T42、T99） |
 | `enableEnvoyPatchPolicy` | 关 | reconcile `EnvoyPatchPolicy` 资源 | 开（T66） |
 | `enableExtensionBackends` | 关 | `EnvoyExtensionPolicy.spec.backends` 里的 HTTP callout 依赖 | 开（T45 的 Lua 回调后端） |
 | `enableLua` | 关 | Lua 类型的 `EnvoyExtensionPolicy` | 开（T44、T45） |
@@ -1464,6 +1507,27 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     还有一点：处理器是不是真的没了，要看**它的 Service 还有没有端点** ——
     处理器设的头（`extproc=true`）不见了，只能说明**这一条**流断了，说明不了
     处理器已经不在了（T68）。
+44. **SNI 不写下来，用的是下游的 Host 头**。网关是拿**握手时用的那个名字**去
+    核对后端证书的，所以那张证书里得**有那个名字**。`Backend.spec.tls` 里写死的
+    `sni` 和 `autoSNIFromEndpointHostname` 是**两回事**：前者是写死的名字，后者是
+    endpoint 的主机名（也就是 Service 的 DNS 名）；两个**互斥**，都填会被拒。都不
+    填的时候，Envoy Gateway 让 Envoy 用**下游的 Host 头**当 SNI —— 那是客户端访问
+    网关用的名字，对着一张按 Service DNS 名字签的证书来说是错的（T99）。
+45. **CORS 的来源正则要匹配整个 Origin，端口也在里头**。`https://preview-123.example.com`
+    匹配上了，`https://preview-123.example.com:8443` 匹配不上 —— 正则是拿整个
+    Origin 头去比的。另外 `allowCredentials: true` 不能跟来源 `"*"` 一起用
+    （规范如此）（T100）。
+46. **`failOpen` 说的是"服务调不通"，不是"服务拒绝"**。两个字段同名、默认值也相同
+    （false），但一个是扩展处理器（extProc，T68），一个是认证服务（extAuth，
+    T101）。认证服务还在、它拒绝的时候，两条路由**都是** 403 —— `failOpen` 对此
+    没有意见；服务没了的时候，`failOpen: false` 才用 `statusOnError` 拦下、
+    `failOpen: true` 才放行。`statusOnError` 的**默认值是 403**，跟"服务自己拒绝"
+    的 403 长得一模一样 —— 想把这两种情况分开，要么把 `statusOnError` 改成别的
+    码，要么**先确认服务真的没了**（看它的 Service 还有没有端点）（T101）。
+47. **`targetSelectors` 的 `group` / `kind` 都是必填的，而且 ClientTrafficPolicy
+    只能选 Gateway（或者 ListenerSet）**。`kind` 没有默认值，省了会被 API server 拒。选中的资源一般
+    是**路由**（HTTPRoute）；但 ClientTrafficPolicy 配的是 **listener**，它的选择器
+    挑的是 **Gateway** —— 按标签挂它，得先给**网关**打标签（T102）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：

@@ -1,0 +1,256 @@
+# Attaching a policy by label instead of by name.
+#
+# Every policy kind can be attached to a resource by `targetRefs`
+# (by name) or by `targetSelectors` (by label). This case tries the
+# second way with all four policy kinds that have it:
+#
+#   SecurityPolicy         → the CORS headers of the route
+#   BackendTrafficPolicy   → the 503 of the backend is replaced
+#   EnvoyExtensionPolicy   → the Lua filter adds a response header
+#   ClientTrafficPolicy    → the response header of the listener
+#
+# Two routes, one label apart:
+#
+#   /t102/selected   the route with the label "poc-selector: selected"
+#   /t102/other      the route with the label "poc-selector: other"
+#
+# The four policies select the first one. The second one is the
+# control: it has the same backend and the same paths, so a difference
+# in the answers can only come from the policies.
+#
+# Two details:
+#
+#  * `group` and `kind` are **required** in a target selector — there
+#    is no default for `kind`.
+#  * the ClientTrafficPolicy is the odd one out: it configures the
+#    *listener*, so it can only be attached to a Gateway (or a
+#    ListenerSet), not to a route. Its selector therefore picks the
+#    Gateway (which carries the same label) — and the route that
+#    hangs on that Gateway is the one that shows the effect.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-selector-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+
+        # The path that makes the backend answer 503 — the
+        # BackendTrafficPolicy of the case replaces it.
+        location /t102/selected/fail {
+            default_type text/plain;
+            return 503 "the backend is unavailable\n";
+        }
+
+        location /t102/other/fail {
+            default_type text/plain;
+            return 503 "the backend is unavailable\n";
+        }
+
+        location / {
+            default_type text/plain;
+            return 200 "selector ok\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-selector
+  namespace: eg-poc
+  labels:
+    app: echo-selector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-selector
+  template:
+    metadata:
+      labels:
+        app: echo-selector
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 8m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: echo-selector-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-selector
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-selector
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# The Gateway the ClientTrafficPolicy is attached to. The label is
+# what the policy picks it up by.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-selector
+  namespace: eg-poc
+  labels:
+    poc-selector: selected
+spec:
+  gatewayClassName: eg-poc
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8108
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-selector-selected
+  namespace: eg-poc
+  labels:
+    poc-selector: selected
+spec:
+  parentRefs:
+    - name: eg-poc-selector
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /t102/selected
+      backendRefs:
+        - name: echo-selector
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-selector-other
+  namespace: eg-poc
+  labels:
+    poc-selector: other
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /t102/other
+      backendRefs:
+        - name: echo-selector
+          port: 8080
+---
+# The CORS headers of the selected route.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-selector-cors
+  namespace: eg-poc
+spec:
+  targetSelectors:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      matchLabels:
+        poc-selector: selected
+  cors:
+    allowOrigins:
+      - https://selected.example.com
+    allowMethods:
+      - GET
+      - POST
+---
+# The 503 of the backend of the selected route is replaced.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-selector-override
+  namespace: eg-poc
+spec:
+  targetSelectors:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      matchLabels:
+        poc-selector: selected
+  responseOverride:
+    - match:
+        statusCodes:
+          - value: 503
+      source: Backend
+      response:
+        statusCode: 418
+        contentType: text/plain
+        body:
+          inline: "the backend is unavailable, try again later\n"
+---
+# A Lua filter on the selected route.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-selector-lua
+  namespace: eg-poc
+spec:
+  targetSelectors:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      matchLabels:
+        poc-selector: selected
+  lua:
+    - type: Inline
+      inline: |
+        function envoy_on_response(response_handle)
+          response_handle:headers():add("x-poc-selector", "applied")
+        end
+---
+# The response header of the listener of the selected Gateway.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-selector-client
+  namespace: eg-poc
+spec:
+  targetSelectors:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      matchLabels:
+        poc-selector: selected
+  headers:
+    lateResponseHeaders:
+      set:
+        - name: x-poc-client-policy
+          value: applied

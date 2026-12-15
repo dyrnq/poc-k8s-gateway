@@ -1,0 +1,189 @@
+# What happens when the external authorization service is gone.
+#
+# `SecurityPolicy.spec.extAuth.failOpen` decides whether a request that
+# could not be authorized is let through:
+#
+#   false (the default)  the traffic is blocked
+#   true                 the traffic is let through
+#
+# The two routes differ in nothing but that one setting:
+#
+#   /extauth-failclosed  failOpen: false — the request is blocked
+#   /extauth-failopen    failOpen: true  — the request goes through
+#
+# The status of a blocked request comes from `statusOnError`, which
+# defaults to 403. It is set to 500 here, so that the two answers can
+# be told apart: 403 is what the *authorization service* says when it
+# denies a request, 500 is what the *gateway* says when it could not
+# reach the service at all.
+#
+# The auth service is nginx: it allows a request unless it carries
+# `x-poc-credential: deny`. It has to be listed in `headersToExtAuth`:
+# in HTTP mode only Host, Method, Path, Content-Length and
+# Authorization are forwarded to the auth service by default.
+#
+# The auth service of this case is a deployment of its own — the case
+# scales it to zero, and that must not disturb the extAuth case of
+# T40, which runs on the same gateway.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auth-service-failopen-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+
+        location / {
+            if ($http_x_poc_credential = "deny") {
+                return 403;
+            }
+            default_type text/plain;
+            return 200 "allowed by the auth service\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service-failopen
+  namespace: eg-poc
+  labels:
+    app: auth-service-failopen
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auth-service-failopen
+  template:
+    metadata:
+      labels:
+        app: auth-service-failopen
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 8m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: auth-service-failopen-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service-failopen
+  namespace: eg-poc
+spec:
+  selector:
+    app: auth-service-failopen
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-extauth-failclosed
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /extauth-failclosed
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-extauth-failopen
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /extauth-failopen
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-extauth-failclosed
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-extauth-failclosed
+  extAuth:
+    headersToExtAuth:
+      - x-poc-credential
+    http:
+      backendRefs:
+        - name: auth-service-failopen
+          port: 8080
+    # The default — written out so that the contrast with the other
+    # policy is visible in the manifest.
+    failOpen: false
+    # The status of a request that could not be authorized because the
+    # auth service could not be reached. 403 is the default; 500 says
+    # "the service was not there" and is not what the service itself
+    # answers when it denies a request.
+    statusOnError: 500
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-extauth-failopen
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-extauth-failopen
+  extAuth:
+    headersToExtAuth:
+      - x-poc-credential
+    http:
+      backendRefs:
+        - name: auth-service-failopen
+          port: 8080
+    # The request that could not be authorized is let through.
+    failOpen: true

@@ -167,6 +167,14 @@ POC_MB_PORT="${POC_MB_PORT:-8106}"
 POC_MB_PLAIN_CLASS="${POC_MB_PLAIN_CLASS:-eg-poc-mb-plain}"
 POC_MB_PLAIN_GATEWAY="${POC_MB_PLAIN_GATEWAY:-eg-poc-mb-plain}"
 POC_MB_PLAIN_PORT="${POC_MB_PLAIN_PORT:-8107}"
+# The SNI the backend case asks for: a fixed name that is NOT the
+# endpoint's hostname, so that the two can be told apart.
+POC_SNI_NAME="${POC_SNI_NAME:-poc-sni.example.com}"
+# The policy attachment case: the ClientTrafficPolicy configures a
+# listener, so it needs a Gateway of its own — one that carries the
+# label the policy selects by.
+POC_SELECTOR_GATEWAY="${POC_SELECTOR_GATEWAY:-eg-poc-selector}"
+POC_SELECTOR_PORT="${POC_SELECTOR_PORT:-8108}"
 # How often the access-log helper looks for the entry of a request
 # before it gives up. The log of the proxy is buffered, so the entry
 # may take a moment to show up.
@@ -997,6 +1005,60 @@ setup_mtls_certs() {
     echo "secrets eg-poc-mtls-ca, eg-poc-mtls-server, eg-poc-mtls-client created"
 }
 
+# A CA and a server certificate for the SNI case.
+#
+# The server certificate carries **two** names: the endpoint's hostname
+# (the Service DNS name) and the fixed SNI the Backend asks for. The
+# gateway verifies the backend's certificate against the name it used
+# for the handshake, so a certificate with only one of the two would
+# fail the other route.
+#
+# Generated at test time — a certificate committed to the repository
+# would be a private key in git.
+setup_sni_certs() {
+    local tmp endpoint rc=0
+    tmp="$(mktemp -d)"
+    endpoint="echo-sni.${POC_NAMESPACE}.svc.cluster.local"
+
+    if ! openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/ca.key" -out "${tmp}/ca.crt" \
+        -days 2 -subj "/CN=poc-sni-ca" >/dev/null 2>&1; then
+        echo "::error::openssl failed to create the CA"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    if ! openssl req -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/server.key" -out "${tmp}/server.csr" \
+        -subj "/CN=${endpoint}" >/dev/null 2>&1; then
+        echo "::error::openssl failed to create the server key"
+        rm -rf "$tmp"
+        return 1
+    fi
+    printf 'subjectAltName=DNS:%s,DNS:%s\n' "$endpoint" "$POC_SNI_NAME" > "${tmp}/server.ext"
+    if ! openssl x509 -req -in "${tmp}/server.csr" \
+        -CA "${tmp}/ca.crt" -CAkey "${tmp}/ca.key" -CAcreateserial \
+        -out "${tmp}/server.crt" -days 2 -extfile "${tmp}/server.ext" >/dev/null 2>&1; then
+        echo "::error::openssl failed to sign the server certificate"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    kubectl -n "$POC_NAMESPACE" create secret generic eg-poc-sni-ca \
+        --from-file="ca.crt=${tmp}/ca.crt" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || rc=1
+    kubectl -n "$POC_NAMESPACE" create secret tls eg-poc-sni-server \
+        --cert="${tmp}/server.crt" --key="${tmp}/server.key" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null || rc=1
+
+    rm -rf "$tmp"
+    if [ "$rc" -ne 0 ]; then
+        echo "::error::failed to create the SNI secrets"
+        return 1
+    fi
+    echo "secrets eg-poc-sni-ca, eg-poc-sni-server created"
+}
+
 # Copy the mTLS certificates into the client pod.
 #
 # The pod image (curlimages/curl) has no kubectl, so the files are
@@ -1182,6 +1244,8 @@ wait_for_workloads() {
         deployment/redis \
         deployment/echo-priority-primary deployment/echo-priority-secondary \
         deployment/echo-drain deployment/echo-dedup \
+        deployment/echo-sni deployment/echo-selector \
+        deployment/auth-service-failopen \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -1456,6 +1520,7 @@ setup() {
     setup_basic_auth_secret || return 1
     setup_injected_credential || return 1
     setup_mtls_certs || return 1
+    setup_sni_certs || return 1
     # The API key and the JWT material: both are credentials, both are
     # needed before the manifests go in — the policies reference the
     # Secret and the ConfigMap they end up in.
@@ -1622,6 +1687,22 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-mb-b" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-mb-plain-a" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-mb-plain-b" 180 || return 1
+
+    # The SNI, the CORS and the extAuth cases hang on the main gateway:
+    # they only add routes and policies to it.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-sni" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-sni-auto" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-cors-more" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-extauth-failclosed" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-extauth-failopen" 180 || return 1
+
+    # The policy attachment case: a Gateway of its own, because the
+    # ClientTrafficPolicy configures a listener — and the policies
+    # select it (and its route) by label.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_SELECTOR_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_SELECTOR_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-selector-selected" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-selector-other" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -4375,6 +4456,302 @@ case_envoyproxy_merge_backends() {
 }
 
 # ---------------------------------------------------------------------------
+# Backend TLS settings, CORS, extAuth and policy attachment
+# ---------------------------------------------------------------------------
+
+# The SNI the gateway uses when it connects to a backend.
+#
+# Two routes over the same backend, differing in nothing but the SNI
+# setting of their Backend: one names the SNI explicitly, the other
+# follows the endpoint's hostname. The backend reports the name it was
+# given, so the two can be told apart — and the point of the case is
+# that the fixed name is *not* the endpoint's hostname.
+case_backend_tls_sni() {
+    local url fixed_sni auto_sni endpoint
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    endpoint="echo-sni.${POC_NAMESPACE}.svc.cluster.local"
+
+    # The fixed SNI.
+    gw_request "${url}/sni" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 from the backend with the fixed SNI, got ${REQ_CODE}"
+        return 1
+    fi
+    fixed_sni="$(echo_hdr_field "$REQ_BODY" sni)"
+    if [ "$fixed_sni" != "$POC_SNI_NAME" ]; then
+        echo "the backend saw the SNI '${fixed_sni}', expected '${POC_SNI_NAME}'"
+        return 1
+    fi
+
+    # The SNI that follows the endpoint's hostname.
+    gw_request "${url}/sni-auto" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 from the backend with the endpoint's hostname as the SNI, got ${REQ_CODE}"
+        return 1
+    fi
+    auto_sni="$(echo_hdr_field "$REQ_BODY" sni)"
+    if [ "$auto_sni" != "$endpoint" ]; then
+        echo "the backend saw the SNI '${auto_sni}', expected the endpoint's hostname '${endpoint}'"
+        return 1
+    fi
+    if [ "$fixed_sni" = "$auto_sni" ]; then
+        echo "both routes saw the same SNI — the setting makes no difference"
+        return 1
+    fi
+    echo "the fixed SNI was '${fixed_sni}', the endpoint's hostname was '${auto_sni}'"
+}
+
+# The three CORS fields the first CORS case did not use:
+# allowCredentials, exposeHeaders and allowOriginRegexes.
+case_cors_more() {
+    local url headers allowed regex_origin
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    allowed="https://app.example.com"
+    regex_origin="https://preview-123.example.com"
+
+    # 1. the preflight of an origin from the list: it carries the
+    #    allowed origin, the credentials and the allowed methods
+    headers="$(gw_response_headers "${url}/cors-more" -X OPTIONS \
+        -H "Origin: ${allowed}" \
+        -H "Access-Control-Request-Method: GET")"
+    if ! grep -qi '^HTTP/.* 200' <<<"$headers"; then
+        echo "expected 200 for the preflight, got: $(head -1 <<<"$headers")"
+        return 1
+    fi
+    if ! grep -qi "^access-control-allow-origin: ${allowed}" <<<"$headers"; then
+        echo "the preflight response carries no Access-Control-Allow-Origin"
+        return 1
+    fi
+    if ! grep -qi '^access-control-allow-credentials: true' <<<"$headers"; then
+        echo "the preflight response carries no Access-Control-Allow-Credentials: true"
+        return 1
+    fi
+    if ! grep -qi '^access-control-allow-methods:.*GET' <<<"$headers"; then
+        echo "the preflight response carries no Access-Control-Allow-Methods"
+        return 1
+    fi
+
+    # 2. the actual request: the exposed headers are here
+    headers="$(gw_response_headers "${url}/cors-more" -H "Origin: ${allowed}")"
+    if ! grep -qi '^HTTP/.* 200' <<<"$headers"; then
+        echo "expected 200 for the actual request, got: $(head -1 <<<"$headers")"
+        return 1
+    fi
+    if ! grep -qi '^access-control-allow-origin: ' <<<"$headers"; then
+        echo "the response carries no Access-Control-Allow-Origin"
+        return 1
+    fi
+    if ! grep -qi '^access-control-allow-credentials: true' <<<"$headers"; then
+        echo "the response carries no Access-Control-Allow-Credentials: true"
+        return 1
+    fi
+    if ! grep -qi '^access-control-expose-headers:.*x-poc-exposed-header' <<<"$headers"; then
+        echo "the response carries no Access-Control-Expose-Headers"
+        return 1
+    fi
+
+    # 3. an origin that matches the regular expression is allowed
+    headers="$(gw_response_headers "${url}/cors-more" -X OPTIONS \
+        -H "Origin: ${regex_origin}" \
+        -H "Access-Control-Request-Method: GET")"
+    if ! grep -qi "^access-control-allow-origin: ${regex_origin}" <<<"$headers"; then
+        echo "the origin that matches the regular expression is not allowed"
+        return 1
+    fi
+
+    # 4. the same origin with a port: the regular expression has to
+    #    match the whole origin, the port included
+    headers="$(gw_response_headers "${url}/cors-more" -X OPTIONS \
+        -H "Origin: ${regex_origin}:8443" \
+        -H "Access-Control-Request-Method: GET")"
+    if grep -qi '^access-control-allow-origin:' <<<"$headers"; then
+        echo "the origin with a port got an Access-Control-Allow-Origin header"
+        return 1
+    fi
+    echo "the credentials, the exposed headers and the origin regular expression all took effect"
+}
+
+# What happens to a request when the external authorization service
+# cannot be reached.
+#
+# `failOpen` decides whether such a request is blocked (the default)
+# or let through. The two routes differ in nothing but that setting.
+case_ext_auth_fail_open() {
+    local url endpoints closed_code open_code
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The service is up and denies the request (the credential header
+    # tells it to). `failOpen` says what happens when the service
+    # cannot be reached — not when it says no — so both routes answer
+    # 403 here.
+    gw_request "${url}/extauth-failclosed" -H "x-poc-credential: deny" || true
+    if [ "$REQ_CODE" != "403" ]; then
+        echo "expected 403 when the auth service denies the request, got ${REQ_CODE}"
+        return 1
+    fi
+    gw_request "${url}/extauth-failopen" -H "x-poc-credential: deny" || true
+    if [ "$REQ_CODE" != "403" ]; then
+        echo "expected 403 when the auth service denies the request, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # Without the credential header the request is allowed and reaches
+    # the backend — the routes work.
+    gw_request "${url}/extauth-failclosed" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 when the auth service allows the request, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # Now take the auth service away.
+    if ! kubectl -n "$POC_NAMESPACE" scale deployment/auth-service-failopen \
+        --replicas=0 >/dev/null; then
+        echo "failed to scale the auth service down"
+        return 1
+    fi
+
+    # The service is really gone when its Service has no endpoints any
+    # more. Until then Envoy can still reach it, and an answer from a
+    # service that is still there proves nothing.
+    endpoints=""
+    for i in $(seq 1 30); do
+        endpoints="$(kubectl -n "$POC_NAMESPACE" get endpoints auth-service-failopen \
+            -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)"
+        [ -z "${endpoints}" ] && break
+        sleep 2
+    done
+    if [ -n "${endpoints}" ]; then
+        echo "the auth service still has endpoints (${endpoints})"
+        kubectl -n "$POC_NAMESPACE" scale deployment/auth-service-failopen --replicas=1 >/dev/null
+        return 1
+    fi
+
+    # The fail-closed route: the request is blocked with the status of
+    # the policy (`statusOnError`). Envoy needs a moment to notice that
+    # the service is gone, so the route is asked until it is blocked.
+    closed_code="000"
+    for i in $(seq 1 15); do
+        gw_request "${url}/extauth-failclosed" -H "x-poc-credential: deny" || true
+        closed_code="$REQ_CODE"
+        case "${closed_code}" in
+            5*) break ;;
+        esac
+        sleep 2
+    done
+    # The blocked request carries a server-side error (the status of
+    # the policy, `statusOnError`), not the 403 the auth service itself
+    # answers with when it denies a request.
+    case "${closed_code}" in
+        5*) ;;
+        *)
+            echo "expected a 5xx on the fail-closed route without the auth service, got ${closed_code}"
+            kubectl -n "$POC_NAMESPACE" scale deployment/auth-service-failopen --replicas=1 >/dev/null
+            return 1
+            ;;
+    esac
+
+    # The fail-open route: the request that could not be authorized
+    # goes through to the backend.
+    open_code="000"
+    for i in $(seq 1 15); do
+        gw_request "${url}/extauth-failopen" -H "x-poc-credential: deny" || true
+        open_code="$REQ_CODE"
+        [ "${open_code}" = "200" ] && break
+        sleep 2
+    done
+    if [ "${open_code}" != "200" ]; then
+        echo "expected 200 on the fail-open route without the auth service, got ${open_code}"
+        kubectl -n "$POC_NAMESPACE" scale deployment/auth-service-failopen --replicas=1 >/dev/null
+        return 1
+    fi
+
+    # The request really reached the backend.
+    if ! grep -q "backend-v1" <<<"$REQ_BODY"; then
+        echo "the request did not reach the backend: $(printf '%s' "$REQ_BODY" | head -c 200)"
+        kubectl -n "$POC_NAMESPACE" scale deployment/auth-service-failopen --replicas=1 >/dev/null
+        return 1
+    fi
+
+    # Put the service back.
+    kubectl -n "$POC_NAMESPACE" scale deployment/auth-service-failopen --replicas=1 >/dev/null
+    echo "the fail-closed route answered ${closed_code}, the fail-open route let the request through"
+}
+
+# Policies attached by label instead of by name.
+#
+# All four policy kinds that have `targetSelectors` are tried. The
+# policies select the route with the label "poc-selector: selected";
+# the route with the label "poc-selector: other" is the control —
+# same backend, same paths, no policy.
+case_policy_target_selectors() {
+    local selected_url other_url headers
+    selected_url="$(gateway_service_url_for "$POC_SELECTOR_GATEWAY" "$POC_SELECTOR_PORT")" || {
+        echo "the service of ${POC_SELECTOR_GATEWAY} not found"
+        return 1
+    }
+    other_url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # 1. SecurityPolicy: the CORS headers of the selected route.
+    headers="$(gw_response_headers "${selected_url}/t102/selected" -X OPTIONS \
+        -H "Origin: https://selected.example.com" \
+        -H "Access-Control-Request-Method: GET")"
+    if ! grep -qi '^access-control-allow-origin: https://selected.example.com' <<<"$headers"; then
+        echo "the selected route got no CORS headers: $(head -1 <<<"$headers")"
+        return 1
+    fi
+    headers="$(gw_response_headers "${other_url}/t102/other" -X OPTIONS \
+        -H "Origin: https://selected.example.com" \
+        -H "Access-Control-Request-Method: GET")"
+    if grep -qi '^access-control-allow-origin:' <<<"$headers"; then
+        echo "the route with the other label got CORS headers"
+        return 1
+    fi
+
+    # 2. BackendTrafficPolicy: the 503 of the selected route is
+    #    replaced, the 503 of the other one is not.
+    gw_request "${selected_url}/t102/selected/fail" || true
+    if [ "$REQ_CODE" != "418" ]; then
+        echo "expected 418 on the selected route, got ${REQ_CODE}"
+        return 1
+    fi
+    if ! grep -q "try again later" <<<"$REQ_BODY"; then
+        echo "the selected route did not get the body of the override: $(printf '%s' "$REQ_BODY" | head -c 200)"
+        return 1
+    fi
+    gw_request "${other_url}/t102/other/fail" || true
+    if [ "$REQ_CODE" != "503" ]; then
+        echo "expected 503 on the route with the other label, got ${REQ_CODE}"
+        return 1
+    fi
+
+    # 3. EnvoyExtensionPolicy: the Lua filter of the selected route.
+    headers="$(gw_response_headers "${selected_url}/t102/selected")"
+    if ! grep -qi '^x-poc-selector: applied' <<<"$headers"; then
+        echo "the selected route got no header from the Lua filter"
+        return 1
+    fi
+    headers="$(gw_response_headers "${other_url}/t102/other")"
+    if grep -qi '^x-poc-selector:' <<<"$headers"; then
+        echo "the route with the other label got the header of the Lua filter"
+        return 1
+    fi
+
+    # 4. ClientTrafficPolicy: the response header of the listener of
+    #    the selected Gateway.
+    headers="$(gw_response_headers "${selected_url}/t102/selected")"
+    if ! grep -qi '^x-poc-client-policy: applied' <<<"$headers"; then
+        echo "the selected route got no header from the ClientTrafficPolicy"
+        return 1
+    fi
+    headers="$(gw_response_headers "${other_url}/t102/other")"
+    if grep -qi '^x-poc-client-policy:' <<<"$headers"; then
+        echo "the route with the other label got the header of the ClientTrafficPolicy"
+        return 1
+    fi
+    echo "the four policies took effect on the labelled route and on the other one they did not"
+}
+
+# ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
 
@@ -6682,6 +7059,10 @@ validate() {
     run_case "T96 graceful shutdown (EnvoyProxy)" case_envoyproxy_shutdown
     run_case "T97 merged Gateways (EnvoyProxy)" case_envoyproxy_merge_gateways
     run_case "T98 merged backends (EnvoyProxy)" case_envoyproxy_merge_backends
+    run_case "T99 backend SNI (Backend)" case_backend_tls_sni
+    run_case "T100 CORS credentials, exposed headers and origin regex (SecurityPolicy)" case_cors_more
+    run_case "T101 extAuth without the auth service (failOpen)" case_ext_auth_fail_open
+    run_case "T102 policies attached by label (targetSelectors)" case_policy_target_selectors
 
     echo
     echo "=========================================="
