@@ -34,6 +34,12 @@ spec:
     kubernetes:
       envoyService:
         type: ClusterIP
+      envoyDeployment:
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
   lua:
     # Strict is the default — it is written out here so that the
     # difference to the other Gateway is visible.
@@ -70,6 +76,12 @@ spec:
     kubernetes:
       envoyService:
         type: ClusterIP
+      envoyDeployment:
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
   lua:
     # Only syntax errors are caught: the script is not run by the
     # control plane, it goes to the proxy as it is.

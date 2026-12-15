@@ -30,6 +30,12 @@ spec:
     kubernetes:
       envoyService:
         type: ClusterIP
+      envoyDeployment:
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
   # The CORS filter moves in front of the fault filter. Only the
   # filters that move are listed; the router filter is always the last
   # one in the chain and cannot be reordered.

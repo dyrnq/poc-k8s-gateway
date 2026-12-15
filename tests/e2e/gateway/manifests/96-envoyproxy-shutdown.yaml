@@ -33,6 +33,11 @@ spec:
         type: ClusterIP
       envoyDeployment:
         replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
   shutdown:
     # Longer than the request the case keeps in flight (8s), so the
     # drain has time to finish it — and short enough that the request

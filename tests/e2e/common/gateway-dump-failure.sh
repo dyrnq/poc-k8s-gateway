@@ -24,6 +24,46 @@ if [[ -n "${__GATEWAY_DUMP_FAILURE_LOADED:-}" ]]; then
 fi
 __GATEWAY_DUMP_FAILURE_LOADED=1
 
+# What the node can give, and what the Pods ask for.
+#
+# The scheduler looks at the *requests* of a Pod, not at what it really
+# uses. A Pod that does not fit stays Pending — no node, and no error
+# anywhere except the event of the Pod. These two numbers (the
+# allocatable resources of the node, the sum of the requests) are what
+# tell "the scheduler ran out of room" apart from "the Pod is broken".
+_node_capacity() {
+    kubectl get nodes \
+        -o custom-columns=NAME:.metadata.name,CPU:.status.allocatable.cpu,MEMORY:.status.allocatable.memory \
+        2>/dev/null
+    echo
+    echo "=== the CPU every Pod asks the scheduler for ==="
+    kubectl get pods -A -o json 2>/dev/null | python3 -c '
+import json, sys
+
+def cpu(value):
+    if not value:
+        return 0.0
+    value = str(value)
+    if value.endswith("m"):
+        return float(value[:-1]) / 1000
+    return float(value)
+
+data = json.load(sys.stdin)
+rows = []
+total = 0.0
+for pod in data.get("items", []):
+    asked = sum(cpu(c.get("resources", {}).get("requests", {}).get("cpu"))
+                for c in pod.get("spec", {}).get("containers", []))
+    total += asked
+    name = pod["metadata"]["namespace"] + "/" + pod["metadata"]["name"]
+    rows.append((name, asked, pod.get("status", {}).get("phase", "")))
+for name, asked, phase in sorted(rows):
+    print("%7.3f  %-10s %s" % (asked, phase, name))
+print()
+print("total: %.3f CPU" % total)
+'
+}
+
 gateway_dump_failure() {
     local ns="${1:-eg-poc}"
     local gw="${2:-eg-poc}"
@@ -62,6 +102,16 @@ gateway_dump_failure() {
     _dump "eg-deployment.txt" kubectl -n "$eg_ns" get deploy,svc -o wide
     _dump "eg-controller.log" \
         kubectl -n "$eg_ns" logs deployment/envoy-gateway --tail=200
+    # The events of the namespace the proxy fleet lives in: a proxy
+    # Pod that never got a node says why in its event ("Insufficient
+    # cpu"), and that event is nowhere else.
+    _dump "eg-events.txt" kubectl -n "$eg_ns" get events --sort-by=.lastTimestamp
+    # What the node has to give, and what the pods ask for. A Pod that
+    # stays Pending without a node is a scheduler that ran out of
+    # room — the requests of the whole cluster add up against the
+    # allocatable resources of the node, and only these two numbers
+    # say whether they still fit.
+    _dump "node-capacity.txt" _node_capacity
     _dump "poc-pods.txt" kubectl -n "$ns" get pods -o wide
     # The backend logs say which ports the echo server actually
     # listens on ("listening on port 8443 (https)") — that is what tells

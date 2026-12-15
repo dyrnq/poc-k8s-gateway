@@ -1292,6 +1292,8 @@ Gateway API 而升级集群：
 | `envoy-config-dump.json` | Envoy 实际拿到的路由/集群配置（判断"配置没下发"还是"下发错了"最快的方式） |
 | `eg-controller.log` | 控制面日志 |
 | `events.txt` | 命名空间事件 |
+| `eg-events.txt` | 代理所在命名空间（`envoy-gateway-system`）的事件 —— 代理 Pod 排不上队的原因在这里 |
+| `node-capacity.txt` | 节点的 allocatable 资源和所有 Pod 的资源请求（调度器按**请求**算额度） |
 
 本地排查：
 
@@ -1535,6 +1537,16 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     只能选 Gateway（或者 ListenerSet）**。`kind` 没有默认值，省了会被 API server 拒。选中的资源一般
     是**路由**（HTTPRoute）；但 ClientTrafficPolicy 配的是 **listener**，它的选择器
     挑的是 **Gateway** —— 按标签挂它，得先给**网关**打标签（T102）。
+49. **代理 Pod 的资源请求加起来能比节点的额度还多**。调度器看的是 Pod 的**请求**，
+    不是它真正用掉的：CI 的 runner 只有 4 个核，而 Envoy Gateway 给代理容器的
+    **默认**请求是 100m CPU / 512Mi 内存 —— 30 个代理 Pod 加起来 3 个多核，加上
+    控制面和后端就顶到了节点的 allocatable。顶满了以后调度器开始**拒绝**新的 Pod：
+    它一直 Pending、没有节点，事件里只有一句 `Insufficient cpu`，而 Gateway 那边
+    说的是 `Envoy replicas unavailable` —— 看着像 Envoy 自己的问题，其实是**排在
+    最后那个** Pod 排不上队（这一批里是跟新用例毫无关系的 `eg-poc-mb-plain`）。
+    所以每个网关的代理都带一份小的请求（20m / 128Mi：请求只是预约，上限还是
+    `limits` 说了算），dump 里也会把节点的 allocatable 和所有 Pod 的请求列出来
+    （`node-capacity.txt`）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：

@@ -33,6 +33,11 @@ spec:
         type: ClusterIP
       envoyDeployment:
         replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
   telemetry:
     accessLog:
       settings:
