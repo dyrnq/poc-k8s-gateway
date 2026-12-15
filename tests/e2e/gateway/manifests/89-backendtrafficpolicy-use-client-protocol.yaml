@@ -1,0 +1,170 @@
+# Which HTTP version does the gateway use towards the backend?
+#
+# By default Envoy uses the protocol the backendRef asks for: the
+# `appProtocol: kubernetes.io/h2c` on the Service port tells it that
+# the backend speaks HTTP/2 cleartext, so the upstream connection is
+# h2c.
+#
+# `useClientProtocol: true` turns that around: the upstream connection
+# follows the protocol of the *client*. The client of this case is a
+# plain curl, so it speaks HTTP/1.1 — and the backend, which only
+# speaks h2c on that port, answers such a request with
+# "400 Expected h2c request".
+#
+# The backend is the conformance echo image: it serves HTTP/1.1 on port
+# 3000 and **h2c on port 3001**, and the h2c handler answers a
+# non-h2c request with 400 and the text "Expected h2c request". The
+# Service points at port 3001, so the backend tells Envoy (and the
+# test) exactly which protocol it saw.
+#
+# Two routes, one backend, one policy: the route with the policy has
+# to end up on HTTP/1.1, the route without it on HTTP/2.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-h2c
+  namespace: eg-poc
+  labels:
+    app: echo-h2c
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-h2c
+  template:
+    metadata:
+      labels:
+        app: echo-h2c
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            # The h2c port of the echo image (the plain HTTP port is
+            # 3000, the HTTPS port 8443).
+            - name: h2c
+              containerPort: 3001
+          readinessProbe:
+            tcpSocket:
+              port: 3001
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-h2c
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-h2c
+  ports:
+    - name: h2c
+      port: 3001
+      targetPort: 3001
+      # This is what tells Envoy Gateway that the backend speaks
+      # HTTP/2 cleartext.
+      appProtocol: kubernetes.io/h2c
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-clientproto-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-clientproto
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-clientproto-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8099
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-clientproto-h2c
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-clientproto
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /clientproto-h2c
+      backendRefs:
+        - name: echo-h2c
+          port: 3001
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-clientproto-client
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-clientproto
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /clientproto-client
+      backendRefs:
+        - name: echo-h2c
+          port: 3001
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-clientproto
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-clientproto-client
+  # The upstream connection uses the protocol of the client instead of
+  # the one the backendRef asks for.
+  useClientProtocol: true

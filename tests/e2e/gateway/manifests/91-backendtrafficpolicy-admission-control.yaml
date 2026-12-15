@@ -1,0 +1,110 @@
+# Admission control: the gateway sheds load itself when the backend
+# starts failing.
+#
+# The filter watches the success rate of the requests it forwarded in
+# the last `samplingWindow` seconds. When that rate drops below
+# `minSuccessRate`, it rejects the next requests itself — with 503 —
+# with a probability that grows the worse the backend behaves. The
+# probability is capped at `maxRejectionPercent`.
+#
+# The formula Envoy uses:
+#
+#     P(reject) = ((n_total - s) / (n_total + 1)) ^ (1 / aggression)
+#
+# with s = n_success / threshold, n_total = the requests in the
+# window. With every request failing (s = 0) the probability is
+# n_total / (n_total + 1): half after the first failure, 90% after
+# nine.
+#
+# The backend is the one that always answers 503 (`echo-5xx` from the
+# passive health check case) — and it marks its answer with the body
+# "backend-5xx". That mark is what tells the two kinds of 503 apart:
+# the one the backend wrote and the one the gateway wrote by itself.
+#
+# The proxy fleet has **one worker thread** (`concurrency: 1`): the
+# filter counts the successes and failures *per thread*, so with one
+# thread every request lands in the same history — with more threads
+# the first requests of every thread would start a fresh history and
+# the rejection would take much longer to show up.
+#
+# The settings are written out explicitly: the defaults are
+# conservative (95% success rate, 80% rejection probability) and say
+# nothing about the interesting part of the filter.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-admission-proxy
+  namespace: eg-poc
+spec:
+  # One worker thread: the filter counts the successes and the
+  # failures per thread.
+  concurrency: 1
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-admission
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-admission-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8101
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-admission
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-admission
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /admission
+      backendRefs:
+        - name: echo-5xx
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-admission
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-admission
+  admissionControl:
+    # A short window: the failures have to be able to fill it up
+    # before the case gives up.
+    samplingWindow: 10s
+    # Below 50% of successful requests the filter starts to shed.
+    minSuccessRate: 50
+    # A linear curve: the lower the success rate, the higher the
+    # probability of a rejection.
+    rejectionAggression: 1
+    # No cap below 100%: the whole point is to shed the load.
+    maxRejectionPercent: 100

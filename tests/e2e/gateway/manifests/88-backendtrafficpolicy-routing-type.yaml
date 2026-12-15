@@ -1,0 +1,177 @@
+# The two ways a gateway can reach a backend.
+#
+# `routingType` says whether Envoy talks to the **Pod** behind the
+# Service or to the **ClusterIP** of the Service itself:
+#
+#   Endpoint (the default)  Envoy resolves the Service to its Pods and
+#                           balances the requests over them itself. The
+#                           upstream address is the Pod IP.
+#   Service                 Envoy talks to the ClusterIP and lets
+#                           kube-proxy pick the Pod. The upstream
+#                           address is the ClusterIP.
+#
+# Both routes here point at the *same* Service, so the only difference
+# between the two is the policy. The address Envoy ended up using is
+# in its access log (`upstream_host`).
+#
+# The default is not written down anywhere in the CRD — it is the
+# EnvoyProxy-level setting (`EnvoyProxy.spec.routingType`), and that
+# one defaults to "Endpoint". So the Endpoint route gets a policy with
+# `routingType: Endpoint` written out explicitly: the case then
+# compares two explicit settings instead of relying on a default.
+#
+# The Gateway brings a proxy fleet of its own with a single replica:
+# the access log of the request has to be found in one place, and one
+# replica keeps it there.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-routing
+  namespace: eg-poc
+  labels:
+    app: echo-routing
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-routing
+  template:
+    metadata:
+      labels:
+        app: echo-routing
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-routing"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-routing
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-routing
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-routing-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-routing
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-routing-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8098
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-routing-endpoint
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-routing
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /routing-endpoint
+      backendRefs:
+        - name: echo-routing
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-routing-service
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-routing
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /routing-service
+      backendRefs:
+        - name: echo-routing
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-routing-endpoint
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-routing-endpoint
+  # Envoy resolves the Service to its Pods and talks to them directly.
+  routingType: Endpoint
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-routing-service
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-routing-service
+  # Envoy talks to the ClusterIP and leaves the choice of the Pod to
+  # kube-proxy.
+  routingType: Service

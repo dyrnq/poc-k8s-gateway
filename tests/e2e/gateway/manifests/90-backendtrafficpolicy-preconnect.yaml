@@ -1,0 +1,119 @@
+# Preconnecting: connections to the backend that are opened before
+# they are needed.
+#
+# `connection.preconnect.perEndpointPercent` says how many connections
+# Envoy keeps ready per upstream endpoint, as a percentage of the
+# connections the traffic in flight needs. `100` is "no preconnect at
+# all" (that is the default), `300` means: for every stream in flight
+# three connections are open — one for the stream, two waiting for
+# the next one.
+#
+# The Envoy documentation puts it this way: a ratio of 2 means that
+# for an incoming HTTP/1.1 stream two connections are established, one
+# for the stream itself and one for a presumed follow-up stream. The
+# ratio is capped at 3.
+#
+# The backend is the slow one (`echo-delay` from the timeout case): a
+# request that takes eight seconds keeps its stream in flight, and the
+# preconnect ratio is calculated from the streams in flight — so the
+# counters have to be read *while* the request is running.
+#
+# The proxy fleet has **one worker thread** (`concurrency: 1`):
+# Envoy keeps a connection pool per worker thread, so with the default
+# (one thread per CPU) the pools would be spread over all of them and
+# the numbers would depend on the machine.
+#
+# Two routes, one backend, one policy: the route without the policy is
+# the control group — it has exactly the one connection its request
+# needs.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-preconnect-proxy
+  namespace: eg-poc
+spec:
+  # One worker thread: one connection pool, so the counters mean the
+  # same thing on every machine.
+  concurrency: 1
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-preconnect
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-preconnect-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8100
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-preconnect
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-preconnect
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /preconnect-with-policy
+      backendRefs:
+        - name: echo-delay
+          port: 3000
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-preconnect-plain
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-preconnect
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /preconnect-plain
+      backendRefs:
+        - name: echo-delay
+          port: 3000
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-preconnect
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-preconnect
+  connection:
+    preconnect:
+      # Three connections per stream in flight: one for the stream and
+      # two waiting for the next one. 100 would mean "no preconnect".
+      perEndpointPercent: 300

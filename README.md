@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 87 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 91 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 87 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 91 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -221,6 +221,10 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T85 | adjacent slashes (ClientTrafficPolicy) | 相邻斜杠的归一化：默认 `/headers//x` 会被并成 `/headers/x`（路由匹配和后端看到的都是合并后的）；`disableMergeSlashes: true` 之后原样送到后端 |
 | T86 | request scheme (ClientTrafficPolicy) | `:scheme` 伪头：`Preserve`（默认）把客户端的 scheme 原样传下去，`MatchBackend` 改成**上游传输协议**（后端走 TLS 就是 `https`）。上游是 HTTP/1.1、没有伪头，所以看的是代理的访问日志里那个 scheme |
 | T87 | x-forwarded-client-cert (ClientTrafficPolicy) | 客户端证书信息往下游带（`headers.xForwardedClientCert`）：`SanitizeSet` 把头换成证书的 Subject/Issuer；没有客户端证书的 listener（同一个网关的另一个监听器）这个头就是空的 |
+| T88 | routing type (BackendTrafficPolicy) | 上游地址是 Service 的 **ClusterIP** 还是 **Pod IP**：`routingType: Endpoint`（默认）Envoy 直接找 Pod，`routingType: Service` 则连 ClusterIP、把挑 Pod 的活儿交给 kube-proxy。地址在代理的访问日志里（`upstream_host`） |
+| T89 | upstream protocol (BackendTrafficPolicy) | 往上游用哪个 HTTP 版本：默认按 backendRef 走（Service 上的 `appProtocol: kubernetes.io/h2c` → 上游说 h2c）；`useClientProtocol: true` 则**跟着客户端**说 —— 客户端是 HTTP/1.1，后端的 h2c 端口就回一句 `400 Expected h2c request` |
+| T90 | preconnect (BackendTrafficPolicy) | 预连接（`connection.preconnect.perEndpointPercent: 300`）：每条在途的流对应三条到后端的连接（一条在用、两条等着）。对照组那条路由只有一个连接。计数器得**在请求还在飞的时候**读 —— 比例是按在途的流算的 |
+| T91 | admission control (BackendTrafficPolicy) | 按成功率概率拒：后端连续返 5xx 之后，网关自己开始拒（503）。两种 503 靠后端那个 `backend-5xx` 的响应体区分开，再加上过滤器自己的计数器 `admission_control.rq_rejected` |
 
 ---
 
@@ -454,6 +458,79 @@ Gateway 的代理池是 1 副本；同一个 Gateway 上的多个 HTTP listener 
 一个是普通 HTTP（没有证书）—— 同一份策略，没有证书的那个 listener 这个头
 就是空的（Envoy 在连接不是 mTLS 时直接把头删掉）。
 
+### 后端侧的路由方式、协议、预连接与准入控制
+
+`BackendTrafficPolicy` 里还有四个设置是"网关跟后端之间"的：往哪个地址发、
+用哪个 HTTP 版本、要不要提前把连接建好、后端开始报错时要不要自己拒。
+这一组（T88–T91）每个用例都自带一个 Gateway —— 这四个设置都作用在
+**cluster** 上（准入控制是网关这一侧的 HTTP 过滤器），一个 Gateway 只挂得下一份策略。
+
+| 用例 | 设置 | Gateway | 端口 |
+|---|---|---|---|
+| T88 | `routingType` | `eg-poc-routing` | 8098 |
+| T89 | `useClientProtocol` | `eg-poc-clientproto` | 8099 |
+| T90 | `connection.preconnect` | `eg-poc-preconnect` | 8100 |
+| T91 | `admissionControl` | `eg-poc-admission` | 8101 |
+
+**T88 路由方式**。`spec.routingType` 有两个值：`Endpoint`（默认）和 `Service`。
+前者 Envoy 自己把 Service 解析成 Pod，在 Pod 之间做负载均衡；后者 Envoy 连的是
+**ClusterIP**，挑哪个 Pod 由 kube-proxy 决定。
+
+默认值的来处值得说一句：CRD 里没写默认值，默认值在 **EnvoyProxy 层面**
+（`EnvoyProxy.spec.routingType`，默认 `Endpoint`），而 `BackendTrafficPolicy`
+上的这个字段是**覆盖**它。所以这个用例把两个值都**显式写出来**，比的是两份
+明确的设置，而不是"默认 vs 明确"。
+
+地址在代理的**访问日志**里：`upstream_host` 就是 Envoy 这次连的地址。
+用例不靠网段区分（k3s 里 ClusterIP 是 `10.43.x.x`、Pod IP 是 `10.42.x.x`），
+而是拿 `kubectl` 查出来的 ClusterIP 和 Pod IP 逐字比对。
+
+**T89 上游协议**。默认往上游用哪个 HTTP 版本，是 backendRef 说了算：Service
+端口上的 `appProtocol: kubernetes.io/h2c` 就是告诉 Envoy Gateway "这个后端说
+h2c"。`useClientProtocol: true` 反过来：**跟着客户端**说。
+
+后端用的是 conformance 的 echo 镜像：它在 3000 端口说 HTTP/1.1，在 **3001 端口
+说 h2c**，而且 h2c 那个端口遇到不是 h2c 的请求会回一句
+`400 Expected h2c request` —— 于是两条路由的差别一眼看得出来：没策略的那条
+后端回 200（响应体里写着它看到的是 `HTTP/2.0`），有策略的那条后端回 400。
+
+方向要注意：这里的客户端是**普通 curl**（HTTP/1.1）。客户端要是说 h2，
+上下游就都是 h2，两条路由看不出差别了。
+
+**T90 预连接**。`connection.preconnect.perEndpointPercent` 说"每条在途的流，
+在每个 endpoint 上留几条连接等着"。`100` 是"不预连接"（默认值），`300` 就是
+每条流对应三条连接：一条在用，两条等着。Envoy 自己的说法是"比例 2 的话，一条
+进来的 HTTP/1.1 流会建两条连接：一条给它自己，一条给 presumed follow-up"。
+
+两处容易写废：
+
+- **比例是按在途的流算的**。请求答完了流就没了，比例回到 0，多出来的连接被
+  回收。所以计数器得**在请求还在飞的时候**读 —— 这个用例的后端故意慢
+  （`?delay=8s`），用例在请求进行当中就去读计数器。
+- **连接池是每个工作线程一个**。默认的工作线程数是 CPU 数，同一条策略在不同
+  机器上开的连接数就不一样。所以这个 Gateway 的代理池是 1 副本、1 工作线程
+  （`concurrency: 1`）。
+
+对照组的路由（没有策略的那条）只有一条连接 —— 这正是两条路由唯一的差别。
+
+**T91 准入控制**。过滤器看的是**滑动窗口**里的成功率：低于 `minSuccessRate`
+就开始按概率拒（503），概率上限是 `maxRejectionPercent`。Envoy 的公式：
+
+```
+P(拒绝) = ((n_total - s) / (n_total + 1)) ^ (1 / aggression)
+```
+
+`s = n_success / threshold`，`n_total` 是窗口里的请求数。全都失败时 `s = 0`，
+概率就是 `n_total / (n_total + 1)`：第一次失败之后是 50%，九次之后是 90%。
+
+难的是**怎么证明这个 503 是网关自己写的**：后端也在返 503。所以这个用例的后端
+给自己的答复做了个记号（响应体 `backend-5xx`），网关自己拒的那些答复里没有
+这个记号 —— 两类 503 就分开了。再加上过滤器自己的计数器
+`admission_control.rq_rejected` 作证。
+
+还有一处：**成功率和失败是按工作线程分别算的**。线程越多，每个线程的历史越
+浅，拒绝来得越慢。所以这个 Gateway 也是 1 工作线程。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -568,7 +645,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | Kind | 干什么 | 用例 | 清单 | 默认是否生效 |
 |------|--------|------|------|--------------|
 | `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护 | T36、T37、T41、T42、T82 | 36、37、41、42 | 否，要开 `enableBackend` |
-| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77、78、79 | 是 |
+| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议、**路由方式**（ClusterIP 还是 Pod）、**上游协议**、**预连接**、**准入控制** | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79、T88、T89、T90、T91 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77、78、79、88、89、90、91 | 是 |
 | `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化（转义斜杠、相邻斜杠）、下游 PROXY 协议、请求头处理、客户端证书头、**客户端侧超时**、连接数上限、`:scheme` | T51、T52、T73、T74、T83、T84、T85、T86、T87 | 51、73、74、83、84、85、86、87 | 是 |
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
@@ -1135,9 +1212,28 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     这些 listener 也各有一套。取的时候不点名，第一个匹配上的往往是 **admin
     listener** 的那个 —— 它永远是 0，于是"计数器涨了"和"计数器没动"读出来
     一模一样（T83）。
+26. **"跟客户端一样"是相对的**。`useClientProtocol` 里的"客户端"是**当前这条
+    请求的客户端**，不是后端声明的协议。客户端说的是 h2 的话，上下游就都是
+    h2，两条路由看不出差别 —— 这个用例的客户端必须是 HTTP/1.1 的普通 curl，
+    而后端必须是只说 h2c 的（T89）。
+27. **预连接的比例是按在途的流算的**。请求答完，流就没了，比例回到 0，多出来
+    的连接被回收。计数器得**在请求还在飞的时候**读：后端得故意慢，用例还得在
+    请求进行当中就去查（T90）。
+28. **连接池和成功率都是按工作线程算的**。Envoy 每个工作线程一套连接池，准入
+    控制过滤器的成功/失败统计也按线程分开。默认的工作线程数是 CPU 数，所以同一
+    条策略在不同机器上数字不一样：预连接开几条连接、准入控制多久开始拒，都得
+    看线程数（T90、T91）。
+29. **后端也返 503 时，怎么知道这个 503 是谁写的**。准入控制拒掉的请求和后端
+    自己的 503 在状态码上分不开 —— 得靠后端响应体里的记号，再加上过滤器自己
+    的计数器 `admission_control.rq_rejected`（T91）。
+30. **策略没被接受的话，什么都不会发生**。`BackendTrafficPolicy` 被拒
+    （`Accepted=False`）时它根本进不了数据面，两条路由的行为就一模一样，看起来
+    像"这个设置没用"。所以这四个用例都先查策略的状态（T88–T91）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
-集群搭好。
+集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
+`tests/unit/test_backend_traffic_policy_helpers.sh` 守着它们 —— 读错字段的话，
+两条路由会拿对方的地址和对方的计数器来比，用例照样"通过"。
 
 ---
 

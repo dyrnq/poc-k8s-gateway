@@ -126,6 +126,25 @@ POC_SCHEME_PRESERVE_PORT="${POC_SCHEME_PRESERVE_PORT:-8095}"
 POC_XFCC_GATEWAY="${POC_XFCC_GATEWAY:-eg-poc-xfcc}"
 POC_XFCC_PORT="${POC_XFCC_PORT:-8096}"
 POC_XFCC_HTTPS_PORT="${POC_XFCC_HTTPS_PORT:-8097}"
+# The routing type (Service or Endpoint): a property of the cluster,
+# so it needs a Gateway of its own.
+POC_ROUTING_GATEWAY="${POC_ROUTING_GATEWAY:-eg-poc-routing}"
+POC_ROUTING_PORT="${POC_ROUTING_PORT:-8098}"
+# The protocol towards the backend: also a property of the cluster.
+POC_CLIENTPROTO_GATEWAY="${POC_CLIENTPROTO_GATEWAY:-eg-poc-clientproto}"
+POC_CLIENTPROTO_PORT="${POC_CLIENTPROTO_PORT:-8099}"
+# The preconnect policy: the counters have to be read while a request
+# is in flight, so this Gateway runs Envoy with a single worker thread.
+POC_PRECONNECT_GATEWAY="${POC_PRECONNECT_GATEWAY:-eg-poc-preconnect}"
+POC_PRECONNECT_PORT="${POC_PRECONNECT_PORT:-8100}"
+# The admission control: the filter counts the successes and the
+# failures per worker thread, one thread again.
+POC_ADMISSION_GATEWAY="${POC_ADMISSION_GATEWAY:-eg-poc-admission}"
+POC_ADMISSION_PORT="${POC_ADMISSION_PORT:-8101}"
+# How often the access-log helper looks for the entry of a request
+# before it gives up. The log of the proxy is buffered, so the entry
+# may take a moment to show up.
+POC_ACCESS_LOG_TRIES="${POC_ACCESS_LOG_TRIES:-10}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -455,6 +474,76 @@ envoy_extension_policy_accepted() {
     kubectl -n "$POC_NAMESPACE" get envoyextensionpolicy "${name}" \
         -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].${field}}" \
         2>/dev/null
+}
+
+# A field of the Accepted condition of a BackendTrafficPolicy: the
+# status, the reason or the message.
+#
+# A policy that was not accepted is worth knowing about: it never
+# reaches the data plane, and the case would then compare two routes
+# that behave the same for a reason that has nothing to do with the
+# setting under test.
+#
+# Usage: backend_traffic_policy_accepted <policy> [status|reason|message]
+backend_traffic_policy_accepted() {
+    local name="$1" field="${2:-status}"
+    kubectl -n "$POC_NAMESPACE" get backendtrafficpolicy "${name}" \
+        -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].${field}}" \
+        2>/dev/null
+}
+
+# The upstream address of a request, taken from the access log of a
+# Gateway.
+#
+# The access log is written to the proxy's stdout as JSON. The field
+# `upstream_host` is the address Envoy connected to for that request
+# — the Pod IP with the Endpoint routing, the ClusterIP with the
+# Service routing.
+#
+# The log is buffered, so the entry may take a moment to show up: the
+# helper waits for it.
+#
+# Usage: envoy_access_log_upstream_host <gateway> <path>
+envoy_access_log_upstream_host() {
+    local gw="$1" path="$2" ns pod i value
+    ns="$(envoy_proxy_namespace "$gw")" || return 1
+    for i in $(seq 1 "${POC_ACCESS_LOG_TRIES}"); do
+        for pod in $(kubectl -n "$ns" get pods \
+            -l "gateway.envoyproxy.io/owning-gateway-name=${gw}" \
+            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            # `fromjson?` skips the lines that are not JSON — the
+            # proxy writes warnings to the same stream.
+            value="$(kubectl -n "$ns" logs "$pod" -c envoy --tail=200 2>/dev/null |
+                jq -Rr --arg p "${path}" \
+                'fromjson? | select((.["x-envoy-origin-path"] // "") == $p) | .upstream_host // empty' \
+                2>/dev/null | tail -1)"
+            if [ -n "${value}" ]; then
+                printf '%s' "${value}"
+                return 0
+            fi
+        done
+        sleep 1
+    done
+    return 1
+}
+
+# A counter of the cluster that belongs to a route, taken from a
+# stats output.
+#
+# The name of a cluster follows the route it belongs to
+# ("httproute/<namespace>/<route>/rule/<index>"), but the index is
+# not something the test should depend on — the cluster is found by
+# the name of the route instead. The name of the route has to appear
+# in the path of the cluster: "eg-poc-preconnect" does not match the
+# cluster of "eg-poc-preconnect-plain" that way.
+#
+# Usage: route_cluster_stat <stats-output> <route-name> <counter>
+route_cluster_stat() {
+    local out="$1" route="$2" name="$3" value
+    value="$(printf '%s\n' "${out}" |
+        grep -E "^cluster\..*/${route}/.*\.${name}:" | head -1 |
+        awk -F': ' '{print $NF}')"
+    printf '%s' "${value:-0}"
 }
 
 # Read a path from the admin endpoint of *every* proxy pod.
@@ -972,7 +1061,8 @@ wait_for_workloads() {
         deployment/echo-delay \
         deployment/auth-service deployment/echo-mtls \
         deployment/lookup-service deployment/grpc-ext-proc \
-        deployment/echo-proxy deployment/echo-5xx \
+        deployment/echo-proxy deployment/echo-5xx deployment/echo-h2c \
+        deployment/echo-routing \
         deployment/echo-conflict deployment/echo-conflict-once \
         deployment/redis \
         --timeout=180s || rc=1
@@ -1185,6 +1275,26 @@ setup() {
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_XFCC_GATEWAY}" 300 || return 1
     wait_for_envoy_proxy_ready "${POC_XFCC_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-xfcc" 180 || return 1
+
+    # The BackendTrafficPolicy cases of this batch have Gateways of
+    # their own: the routing type, the protocol towards the backend,
+    # the preconnect policy and the admission control are all
+    # properties of the cluster or of the listener.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_ROUTING_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_ROUTING_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-routing-endpoint" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-routing-service" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_CLIENTPROTO_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_CLIENTPROTO_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-clientproto-h2c" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-clientproto-client" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_PRECONNECT_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_PRECONNECT_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-preconnect" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-preconnect-plain" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_ADMISSION_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_ADMISSION_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-admission" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -2504,6 +2614,275 @@ case_client_traffic_policy_xfcc() {
     fi
 
     echo "the client certificate reached the backend as a header, and only where there was one"
+}
+
+# Which address does the gateway send the request to: the Pod behind
+# the Service, or the ClusterIP of the Service itself?
+#
+# `routingType: Service` makes Envoy talk to the ClusterIP and leaves
+# the choice of the Pod to kube-proxy; `Endpoint` (the default) makes
+# Envoy talk to the Pod directly and balance the requests over the
+# Pods itself.
+#
+# The address is in the access log: `upstream_host` is the address
+# Envoy connected to for that request.
+case_backend_traffic_policy_routing_type() {
+    local url svc_ip pod_ip endpoint_host service_host status
+
+    url="$(gateway_service_url_for "${POC_ROUTING_GATEWAY}" "${POC_ROUTING_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+
+    # The policy has to be accepted: a policy that was not accepted
+    # never reaches the data plane, and the two routes would then
+    # behave the same for a reason that has nothing to do with the
+    # routing type.
+    status="$(backend_traffic_policy_accepted eg-poc-routing-service status)"
+    if [ "${status}" != "True" ]; then
+        echo "the policy was not accepted: $(backend_traffic_policy_accepted eg-poc-routing-service reason) — $(backend_traffic_policy_accepted eg-poc-routing-service message)"
+        return 1
+    fi
+
+    svc_ip="$(kubectl -n "$POC_NAMESPACE" get svc echo-routing \
+        -o jsonpath='{.spec.clusterIP}' 2>/dev/null)"
+    pod_ip="$(kubectl -n "$POC_NAMESPACE" get endpointslice \
+        -l kubernetes.io/service-name=echo-routing \
+        -o jsonpath='{.items[0].endpoints[0].addresses[0]}' 2>/dev/null)"
+    if [ -z "${svc_ip}" ] || [ -z "${pod_ip}" ]; then
+        echo "cannot read the addresses: ClusterIP='${svc_ip}' PodIP='${pod_ip}'"
+        return 1
+    fi
+    echo "Service ClusterIP: ${svc_ip}   Pod IP: ${pod_ip}"
+
+    gw_request "${url}/routing-endpoint" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    gw_request "${url}/routing-service" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    endpoint_host="$(envoy_access_log_upstream_host "${POC_ROUTING_GATEWAY}" "/routing-endpoint")" || {
+        echo "no access log entry found for /routing-endpoint"
+        return 1
+    }
+    service_host="$(envoy_access_log_upstream_host "${POC_ROUTING_GATEWAY}" "/routing-service")" || {
+        echo "no access log entry found for /routing-service"
+        return 1
+    }
+    echo "Endpoint routing used: ${endpoint_host}"
+    echo "Service routing used:  ${service_host}"
+
+    case "${endpoint_host}" in
+        "${pod_ip}:"*) ;;
+        *)
+            echo "the Endpoint route did not go to the Pod (${pod_ip}): ${endpoint_host}"
+            return 1
+            ;;
+    esac
+    case "${service_host}" in
+        "${svc_ip}:"*) ;;
+        *)
+            echo "the Service route did not go to the ClusterIP (${svc_ip}): ${service_host}"
+            return 1
+            ;;
+    esac
+
+    echo "Endpoint routing talks to the Pod, Service routing to the ClusterIP"
+}
+
+# Which HTTP version does the gateway use towards the backend?
+#
+# By default the upstream connection uses the protocol the backendRef
+# asks for: the Service port says `kubernetes.io/h2c`, so Envoy speaks
+# HTTP/2 cleartext. With `useClientProtocol: true` the upstream
+# follows the protocol of the *client* instead — and the client of
+# this case is a plain curl, which speaks HTTP/1.1.
+#
+# The backend tells which protocol it saw: the echo image reports the
+# protocol in its answer, and its h2c port answers a request that is
+# not h2c with "400 Expected h2c request".
+case_backend_traffic_policy_use_client_protocol() {
+    local url status
+
+    url="$(gateway_service_url_for "${POC_CLIENTPROTO_GATEWAY}" "${POC_CLIENTPROTO_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+
+    status="$(backend_traffic_policy_accepted eg-poc-clientproto status)"
+    if [ "${status}" != "True" ]; then
+        echo "the policy was not accepted: $(backend_traffic_policy_accepted eg-poc-clientproto reason) — $(backend_traffic_policy_accepted eg-poc-clientproto message)"
+        return 1
+    fi
+
+    # Without the policy: the backend speaks h2c and says so.
+    gw_request "${url}/clientproto-h2c" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the h2c backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "HTTP/2.0" <<<"${REQ_BODY}"; then
+        echo "the backend did not see an HTTP/2 request: ${REQ_BODY}"
+        return 1
+    fi
+
+    # With the policy: the upstream follows the client, which speaks
+    # HTTP/1.1 — and the h2c port of the backend answers such a
+    # request with 400.
+    gw_request "${url}/clientproto-client" || true
+    if [ "${REQ_CODE}" != "400" ]; then
+        echo "expected 400 from the h2c backend (the upstream spoke HTTP/1.1), got ${REQ_CODE}"
+        return 1
+    fi
+    if ! grep -q "Expected h2c request" <<<"${REQ_BODY}"; then
+        echo "unexpected answer from the backend: ${REQ_BODY}"
+        return 1
+    fi
+
+    echo "the upstream spoke h2c by default and HTTP/1.1 with useClientProtocol"
+}
+
+# Connections that are opened before they are needed.
+#
+# `connection.preconnect.perEndpointPercent` says how many connections
+# Envoy keeps ready per endpoint, as a percentage of what the traffic
+# in flight needs: 300 means three connections per stream in flight —
+# one for the stream itself, two waiting for the next one. The
+# Envoy documentation puts it the same way: a ratio of 2 means that
+# for an incoming HTTP/1.1 stream two connections are established,
+# one for the stream and one for a presumed follow-up stream.
+#
+# The ratio is calculated from the streams *in flight*, so the
+# counters have to be read while a request is running — the backend
+# of this case takes eight seconds per request.
+case_backend_traffic_policy_preconnect() {
+    local url pid i status stats
+    local preconnect_total plain_total preconnect_active plain_active
+
+    url="$(gateway_service_url_for "${POC_PRECONNECT_GATEWAY}" "${POC_PRECONNECT_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+
+    status="$(backend_traffic_policy_accepted eg-poc-preconnect status)"
+    if [ "${status}" != "True" ]; then
+        echo "the policy was not accepted: $(backend_traffic_policy_accepted eg-poc-preconnect reason) — $(backend_traffic_policy_accepted eg-poc-preconnect message)"
+        return 1
+    fi
+
+    # Both requests run at the same time and stay in flight for eight
+    # seconds: one to the route with the policy, one to the control
+    # group without it.
+    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- sh -c "
+        curl -sS --max-time 30 -o /dev/null '${url}/preconnect-with-policy?delay=8s' &
+        curl -sS --max-time 30 -o /dev/null '${url}/preconnect-plain?delay=8s' &
+        wait
+    " >/dev/null 2>&1 &
+    pid=$!
+
+    # Read the counters while the requests are in flight.
+    preconnect_total=0
+    plain_total=0
+    preconnect_active=0
+    plain_active=0
+    stats=""
+    for i in $(seq 1 12); do
+        sleep 1
+        stats="$(envoy_admin_all_pods "/stats?filter=eg-poc-preconnect" \
+            "cluster\..*\.upstream_cx_" "${POC_PRECONNECT_GATEWAY}")"
+        preconnect_total="$(route_cluster_stat "${stats}" "eg-poc-preconnect" "upstream_cx_total")"
+        plain_total="$(route_cluster_stat "${stats}" "eg-poc-preconnect-plain" "upstream_cx_total")"
+        preconnect_active="$(route_cluster_stat "${stats}" "eg-poc-preconnect" "upstream_cx_active")"
+        plain_active="$(route_cluster_stat "${stats}" "eg-poc-preconnect-plain" "upstream_cx_active")"
+        # The preconnected connections are there as soon as the request
+        # is on its way — no need to wait for the whole burst.
+        [ "${preconnect_total}" -ge 2 ] && break
+    done
+    wait "${pid}" 2>/dev/null || true
+
+    echo "connections to the backend: with the policy ${preconnect_total} (${preconnect_active} open), without it ${plain_total} (${plain_active} open)"
+
+    if [ "${preconnect_total}" -lt 2 ]; then
+        echo "the preconnect policy did not open a second connection to the backend"
+        printf '%s\n' "${stats}" | sed 's/^/    /'
+        return 1
+    fi
+    if [ "${plain_total}" != "1" ]; then
+        echo "the route without the policy should have exactly one connection, got ${plain_total}"
+        printf '%s\n' "${stats}" | sed 's/^/    /'
+        return 1
+    fi
+
+    echo "the policy opened the connections before they were needed"
+}
+
+# The gateway sheds load itself when the backend starts failing.
+#
+# The admission control filter watches the success rate of the
+# requests it forwarded in the last `samplingWindow` seconds. When
+# that rate drops below `minSuccessRate`, it answers the next
+# requests itself — with 503 — with a probability that grows the
+# worse the backend behaves.
+#
+# The backend of this case always answers 503 and marks its answer
+# with the body "backend-5xx". That mark tells the two kinds of 503
+# apart: the one the backend wrote and the one the gateway wrote.
+case_backend_traffic_policy_admission_control() {
+    local url out status total_503 backend_503 rejected rq_rejected
+
+    url="$(gateway_service_url_for "${POC_ADMISSION_GATEWAY}" "${POC_ADMISSION_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+
+    status="$(backend_traffic_policy_accepted eg-poc-admission status)"
+    if [ "${status}" != "True" ]; then
+        echo "the policy was not accepted: $(backend_traffic_policy_accepted eg-poc-admission reason) — $(backend_traffic_policy_accepted eg-poc-admission message)"
+        return 1
+    fi
+
+    # Twenty requests to a backend that always fails. The first ones
+    # reach the backend; the more failures the filter sees, the more
+    # likely it is to answer the next request itself.
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- sh -c "
+        i=0
+        while [ \$i -lt 20 ]; do
+            curl -sS --max-time 5 -w ' %{http_code}\n' '${url}/admission'
+            i=\$((i + 1))
+        done
+    " 2>&1)" || {
+        echo "the client pod could not run the requests"
+        return 1
+    }
+
+    total_503="$(printf '%s\n' "${out}" | grep -c ' 503$' || true)"
+    backend_503="$(printf '%s\n' "${out}" | grep -c 'backend-5xx 503$' || true)"
+    rejected=$((total_503 - backend_503))
+    echo "requests: ${total_503} answered with 503 — ${backend_503} of them by the backend, ${rejected} by the gateway"
+
+    if [ "${rejected}" -lt 1 ]; then
+        echo "the gateway did not reject a single request — the filter never started shedding"
+        return 1
+    fi
+
+    # The filter's own counter is the proof.
+    rq_rejected="$(stat_value_of_listener \
+        "$(envoy_admin_all_pods "/stats?filter=admission_control" \
+            "admission_control\." "${POC_ADMISSION_GATEWAY}")" \
+        "${POC_ADMISSION_PORT}" "admission_control.rq_rejected")"
+    if [ "${rq_rejected}" -lt 1 ]; then
+        echo "the admission control filter did not count a single rejection"
+        envoy_admin_all_pods "/stats?filter=admission_control" \
+            "admission_control\." "${POC_ADMISSION_GATEWAY}" | sed 's/^/    /'
+        return 1
+    fi
+
+    echo "the gateway shed ${rejected} of the 20 requests itself (rq_rejected=${rq_rejected})"
 }
 
 # CORS, enforced by an Envoy Gateway SecurityPolicy.
@@ -5313,6 +5692,10 @@ validate() {
     run_case "T85 adjacent slashes (ClientTrafficPolicy)" case_client_traffic_policy_merge_slashes
     run_case "T86 request scheme (ClientTrafficPolicy)" case_client_traffic_policy_scheme
     run_case "T87 x-forwarded-client-cert (ClientTrafficPolicy)" case_client_traffic_policy_xfcc
+    run_case "T88 routing type (BackendTrafficPolicy)" case_backend_traffic_policy_routing_type
+    run_case "T89 upstream protocol (BackendTrafficPolicy)" case_backend_traffic_policy_use_client_protocol
+    run_case "T90 preconnect (BackendTrafficPolicy)" case_backend_traffic_policy_preconnect
+    run_case "T91 admission control (BackendTrafficPolicy)" case_backend_traffic_policy_admission_control
 
     echo
     echo "=========================================="
