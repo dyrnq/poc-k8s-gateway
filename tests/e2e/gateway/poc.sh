@@ -141,6 +141,29 @@ POC_PRECONNECT_PORT="${POC_PRECONNECT_PORT:-8100}"
 # failures per worker thread, one thread again.
 POC_ADMISSION_GATEWAY="${POC_ADMISSION_GATEWAY:-eg-poc-admission}"
 POC_ADMISSION_PORT="${POC_ADMISSION_PORT:-8101}"
+# The graceful shutdown: a Gateway of its own, so that its proxy Pod
+# can be deleted while a request is in flight.
+POC_SHUTDOWN_GATEWAY="${POC_SHUTDOWN_GATEWAY:-eg-poc-shutdown}"
+POC_SHUTDOWN_PORT="${POC_SHUTDOWN_PORT:-8102}"
+# The merged Gateways: two Gateways of one class share one proxy
+# fleet. The pair at the end breaks the rule on purpose — both of its
+# listeners use the same port.
+POC_MERGED_CLASS="${POC_MERGED_CLASS:-eg-poc-merged}"
+POC_MERGED_GATEWAY_A="${POC_MERGED_GATEWAY_A:-eg-poc-merge-a}"
+POC_MERGED_GATEWAY_B="${POC_MERGED_GATEWAY_B:-eg-poc-merge-b}"
+POC_MERGED_DUP_GATEWAY_A="${POC_MERGED_DUP_GATEWAY_A:-eg-poc-merge-dup-a}"
+POC_MERGED_DUP_GATEWAY_B="${POC_MERGED_DUP_GATEWAY_B:-eg-poc-merge-dup-b}"
+POC_MERGED_PORT_A="${POC_MERGED_PORT_A:-8103}"
+POC_MERGED_PORT_B="${POC_MERGED_PORT_B:-8104}"
+POC_MERGED_DUP_PORT="${POC_MERGED_DUP_PORT:-8105}"
+# The merged backends: two classes with the same two routes to the
+# same backend — one with the setting, one without.
+POC_MB_CLASS="${POC_MB_CLASS:-eg-poc-mb}"
+POC_MB_GATEWAY="${POC_MB_GATEWAY:-eg-poc-mb}"
+POC_MB_PORT="${POC_MB_PORT:-8106}"
+POC_MB_PLAIN_CLASS="${POC_MB_PLAIN_CLASS:-eg-poc-mb-plain}"
+POC_MB_PLAIN_GATEWAY="${POC_MB_PLAIN_GATEWAY:-eg-poc-mb-plain}"
+POC_MB_PLAIN_PORT="${POC_MB_PLAIN_PORT:-8107}"
 # How often the access-log helper looks for the entry of a request
 # before it gives up. The log of the proxy is buffered, so the entry
 # may take a moment to show up.
@@ -1115,6 +1138,7 @@ wait_for_workloads() {
         deployment/echo-conflict deployment/echo-conflict-once \
         deployment/redis \
         deployment/echo-priority-primary deployment/echo-priority-secondary \
+        deployment/echo-drain deployment/echo-dedup \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -1193,6 +1217,97 @@ gateway_service_url_for() {
     else
         echo "http://${ref#*/}.${ref%%/*}.svc.cluster.local"
     fi
+}
+
+# The URL of the Service of a *merged* GatewayClass.
+#
+# A merged class has one fleet for all of its Gateways, so the Service
+# is found by the class and not by a Gateway.
+#
+# Usage: gatewayclass_service_url_for <class> [port]
+gatewayclass_service_url_for() {
+    local cls="$1" port="${2:-}" ref
+    ref="$(envoy_class_service_ref "${cls}")" || return 1
+    if [ -n "${port}" ]; then
+        echo "http://${ref#*/}.${ref%%/*}.svc.cluster.local:${port}"
+    else
+        echo "http://${ref#*/}.${ref%%/*}.svc.cluster.local"
+    fi
+}
+
+# The state of a listener: "True", "False" or "unknown".
+#
+# The condition sits on the listener in the Gateway's status. A Gateway
+# that has no listener status at all falls back to its own Accepted
+# condition — that is what a Gateway that is rejected as a whole looks
+# like. A listener that has a status but no Accepted condition of its
+# own stays "unknown": the state of the Gateway says nothing about the
+# state of the listener.
+#
+# Usage: gateway_listener_accepted <gateway> <listener>
+gateway_listener_accepted() {
+    local gw="$1" listener="$2" value
+    value="$(kubectl -n "$POC_NAMESPACE" get gateway "${gw}" -o json 2>/dev/null |
+        jq -r --arg l "${listener}" '
+            ( [ .status.listeners[]? | select(.name == $l) ] | length ) as $n
+            | if $n == 0 then "no-listener"
+              else ( [ .status.listeners[] | select(.name == $l)
+                       | .conditions[]? | select(.type == "Accepted") | .status ]
+                     | first // "unknown" )
+              end' 2>/dev/null)"
+    if [ "${value}" = "no-listener" ]; then
+        value="$(kubectl -n "$POC_NAMESPACE" get gateway "${gw}" -o json 2>/dev/null |
+            jq -r '[ .status.conditions[]?
+                     | select(.type == "Accepted") | .status ]
+                   | first // "unknown"' 2>/dev/null)"
+    fi
+    printf '%s' "${value:-unknown}"
+}
+
+# The number of clusters that send their traffic to an address.
+#
+# The clusters of a route are EDS clusters: their endpoints live in the
+# endpoint section of the config dump, not in the cluster itself. The
+# address of a backend's Pod therefore identifies the clusters that
+# point at that backend — and the name of the cluster says nothing
+# about the backend it belongs to.
+#
+# Usage: cluster_count_for_address <config-dump> <address>
+cluster_count_for_address() {
+    local dump="$1" address="$2"
+    printf '%s' "${dump}" | jq -r --arg a "${address}" '
+        [ .configs[]
+          | select(."@type" | test("EndpointsConfigDump"))
+          | .dynamic_endpoint_configs[]?.endpoint_config
+          | select([ .endpoints[]?.lb_endpoints[]? | .endpoint.address.socket_address.address ]
+                   | index($a) != null)
+          | .cluster_name ] | length' 2>/dev/null
+}
+
+# Do the shutdown settings of the EnvoyProxy reach the proxy?
+#
+# Envoy Gateway writes them into the Deployment of the proxy — where
+# exactly depends on its version, so the whole object is searched for
+# the name of the setting and its value. The name is written in
+# different ways ("drain-timeout", "drainTimeout"), so only the name
+# and the value have to be there — close to each other.
+#
+# Usage: shutdown_settings_present <deployment-json> <drain-timeout> <min-drain-duration> <health-check-failure-delay>
+shutdown_settings_present() {
+    local manifest="$1" drain="$2" minimum="$3" delay="$4"
+    if ! grep -Eq "drain[-_]?[Tt]imeout[^0-9]{0,6}${drain}s?" <<<"${manifest}"; then
+        echo "the Deployment does not carry the drain timeout of ${drain}"
+        return 1
+    fi
+    if ! grep -Eq "min[-_]?[Dd]rain[-_]?[Dd]uration[^0-9]{0,6}${minimum}s?" <<<"${manifest}"; then
+        echo "the Deployment does not carry the minimum drain duration of ${minimum}"
+        return 1
+    fi
+    if ! grep -Eq "health[-_]?[Cc]heck[-_]?[Ff]ailure[-_]?[Dd]elay[^0-9]{0,6}${delay}s?" <<<"${manifest}"; then
+        echo "the Deployment does not carry the health check failure delay of ${delay}"
+        return 1
+    fi
+    return 0
 }
 
 setup() {
@@ -1356,6 +1471,35 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-priority-control" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-lua-ctx" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-extproc-shadow" 180 || return 1
+
+    # The graceful shutdown: a Gateway of its own, so that its proxy
+    # Pod can be deleted while a request is in flight.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_SHUTDOWN_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_SHUTDOWN_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-shutdown" 180 || return 1
+
+    # The merged Gateways: two Gateways of one class share one proxy
+    # fleet. The class brings its own EnvoyProxy — that is where the
+    # setting belongs.
+    wait_for_gatewayclass_accepted "${POC_NAMESPACE}" "${POC_MERGED_CLASS}" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_MERGED_GATEWAY_A}" 300 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_MERGED_GATEWAY_B}" 300 || return 1
+    wait_for_envoy_proxy_class_ready "${POC_MERGED_CLASS}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-a" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-b" 180 || return 1
+
+    # The merged backends: two classes with the same two routes to the
+    # same backend — one with the setting, one without.
+    wait_for_gatewayclass_accepted "${POC_NAMESPACE}" "${POC_MB_CLASS}" 180 || return 1
+    wait_for_gatewayclass_accepted "${POC_NAMESPACE}" "${POC_MB_PLAIN_CLASS}" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_MB_GATEWAY}" 300 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_MB_PLAIN_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_MB_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_MB_PLAIN_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-mb-a" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-mb-b" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-mb-plain-a" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-mb-plain-b" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -3770,6 +3914,279 @@ case_envoyextensionpolicy_extproc_shadow() {
 }
 
 # ---------------------------------------------------------------------------
+# EnvoyProxy: the infrastructure of the data plane
+# ---------------------------------------------------------------------------
+
+# Graceful shutdown (EnvoyProxy.spec.shutdown).
+#
+# The three settings are handed to the shutdown manager that runs next
+# to Envoy in the proxy Pod:
+#
+#   drainTimeout             how long the drain may take at most
+#   minDrainDuration        how long it takes at least — the endpoints
+#                           have to be deprogrammed first
+#   healthCheckFailureDelay how long the readiness probe keeps
+#                           answering before it fails: the traffic is
+#                           taken away first, the connections are
+#                           drained afterwards
+#
+# The Pod of this Gateway is deleted twice:
+#
+#   * while a request is in flight — the drain empties the connection
+#     instead of cutting it off, so the request still gets its answer.
+#     That is what tells "the connection was drained" from "the
+#     connection was killed".
+#   * while a request is in flight that outlives the drain timeout —
+#     that one is cut off, and the cut comes at the timeout and not
+#     before it. This is what proves that the configured timeout is
+#     the one that is in use and not the default of a minute.
+#
+# Envoy Gateway deploys a new Pod for the Gateway in between.
+case_envoyproxy_shutdown() {
+    local ns deploy manifest url pod tmp err rc code i start elapsed
+    local err_text ready old_pod new_pod
+    ns="$(envoy_proxy_namespace "${POC_SHUTDOWN_GATEWAY}")" || {
+        echo "no Envoy proxy for ${POC_SHUTDOWN_GATEWAY}"
+        return 1
+    }
+    deploy="$(kubectl -n "$ns" get deploy \
+        -l "gateway.envoyproxy.io/owning-gateway-name=${POC_SHUTDOWN_GATEWAY}" \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    [ -n "${deploy}" ] || { echo "no Envoy Deployment for ${POC_SHUTDOWN_GATEWAY}"; return 1; }
+
+    # The settings have to reach the proxy. Envoy Gateway writes them
+    # into the Deployment of the proxy — where exactly depends on its
+    # version, so the whole object is searched for the name of the
+    # setting and its value.
+    manifest="$(kubectl -n "$ns" get deploy "${deploy}" -o json 2>/dev/null)"
+    if ! shutdown_settings_present "${manifest}" "20s" "5s" "2s"; then
+        echo "the shutdown settings of ${POC_SHUTDOWN_GATEWAY} did not reach the proxy"
+        return 1
+    fi
+
+    url="$(gateway_service_url_for "${POC_SHUTDOWN_GATEWAY}" "${POC_SHUTDOWN_PORT}")" || {
+        echo "no Service for ${POC_SHUTDOWN_GATEWAY}"
+        return 1
+    }
+    pod="$(envoy_pod_ref "${POC_SHUTDOWN_GATEWAY}")" || {
+        echo "no Envoy Pod for ${POC_SHUTDOWN_GATEWAY}"
+        return 1
+    }
+    pod="${pod#*/}"
+
+    # The request that is in flight when the Pod goes away. The
+    # backend holds it for eight seconds — and it writes a log line
+    # the moment the request arrives, which is how the case knows that
+    # the request is in flight and not still on its way.
+    tmp="$(mktemp)"
+    err="$(mktemp)"
+    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 40 -o /dev/null -w '%{http_code}' \
+        "${url}/shutdown-drain?delay=8s" >"${tmp}" 2>"${err}" &
+    local pid=$!
+    for i in $(seq 1 20); do
+        if kubectl -n "$POC_NAMESPACE" logs deployment/echo-drain --tail=5 2>/dev/null |
+            grep -q "shutdown-drain"; then
+            break
+        fi
+        sleep 1
+    done
+    kubectl -n "$ns" delete pod "${pod}" --wait=false >/dev/null 2>&1
+    wait "${pid}"
+    rc=$?
+    code="$(cat "${tmp}")"
+    err_text="$(cat "${err}")"
+    rm -f "${tmp}" "${err}"
+    if [ "${rc}" -ne 0 ] || [ "${code}" != "200" ]; then
+        echo "the request in flight did not survive the deletion of the proxy Pod: curl rc=${rc}, code=${code}, ${err_text}"
+        return 1
+    fi
+
+    # The proxy comes back — Envoy Gateway deploys a new Pod for the
+    # Gateway.
+    old_pod="${pod}"
+    new_pod=""
+    ready=""
+    for i in $(seq 1 60); do
+        new_pod="$(kubectl -n "$ns" get pods \
+            -l "gateway.envoyproxy.io/owning-gateway-name=${POC_SHUTDOWN_GATEWAY}" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null |
+            grep -v "^${old_pod}$" | head -1)"
+        if [ -n "${new_pod}" ]; then
+            ready="$(kubectl -n "$ns" get pod "${new_pod}" \
+                -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)"
+            [ "${ready}" = "True" ] && break
+        fi
+        sleep 2
+    done
+    [ "${ready}" = "True" ] || {
+        echo "the proxy Pod of ${POC_SHUTDOWN_GATEWAY} did not come back ready"
+        return 1
+    }
+
+    # The drain has a limit. This request is held by the backend for a
+    # minute, so it is still in flight when the drain timeout of twenty
+    # seconds is over — and then it is cut off. The client gives up
+    # after forty-five seconds: the drain has to be the one that cuts
+    # the connection, so the cut has to come before that.
+    tmp="$(mktemp)"
+    err="$(mktemp)"
+    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 45 -o /dev/null -w '%{http_code}' \
+        "${url}/shutdown-timeout?delay=60s" >"${tmp}" 2>"${err}" &
+    pid=$!
+    for i in $(seq 1 20); do
+        if kubectl -n "$POC_NAMESPACE" logs deployment/echo-drain --tail=5 2>/dev/null |
+            grep -q "shutdown-timeout"; then
+            break
+        fi
+        sleep 1
+    done
+    start="$(date +%s)"
+    kubectl -n "$ns" delete pod "${new_pod}" --wait=false >/dev/null 2>&1
+    wait "${pid}"
+    rc=$?
+    elapsed=$(( $(date +%s) - start ))
+    code="$(cat "${tmp}")"
+    err_text="$(cat "${err}")"
+    rm -f "${tmp}" "${err}"
+    if [ "${rc}" -eq 0 ] && [ "${code}" = "200" ]; then
+        echo "the request outlived the drain timeout and still got its answer"
+        return 1
+    fi
+    if [ "${elapsed}" -ge 40 ]; then
+        echo "the connection was not cut by the drain timeout: the client gave up after ${elapsed}s"
+        return 1
+    fi
+    if [ "${elapsed}" -lt 10 ]; then
+        echo "the connection was cut after ${elapsed}s — the drain timeout of 20s did not apply"
+        return 1
+    fi
+    echo "the proxy drained the connection instead of cutting it off, and cut it at the drain timeout"
+}
+
+# Two Gateways on one proxy fleet (EnvoyProxy.spec.mergeGateways).
+#
+# The setting belongs to the EnvoyProxy of the GatewayClass: every
+# Gateway of the class shares one fleet — one Deployment, one Service,
+# and the Service exposes the listeners of all of them.
+#
+# The last two Gateways of the class use the same port: the tuple
+# (port, protocol, hostname) has to be unique, so one of the two
+# listeners has to be rejected. Which one is decided by the timestamp
+# of its creation, so the case asks that the tuple is not accepted
+# twice — and that the rejection is reported.
+case_envoyproxy_merge_gateways() {
+    local ns count svc url_a url_b accepted rejected gw state i
+    ns="$(envoy_class_proxy_namespace "${POC_MERGED_CLASS}")" || {
+        echo "no Envoy proxy for the merged class ${POC_MERGED_CLASS}"
+        return 1
+    }
+
+    # Four Gateways, one fleet.
+    count="$(envoy_class_deployment_count "${POC_MERGED_CLASS}")"
+    if [ "${count}" != "1" ]; then
+        echo "the merged class has ${count} Envoy Deployments, expected one"
+        kubectl -n "$ns" get deploy -o wide 2>/dev/null | sed 's/^/    /'
+        return 1
+    fi
+
+    # The Service of the fleet exposes the ports of both Gateways.
+    svc="$(envoy_class_service_ref "${POC_MERGED_CLASS}")" || {
+        echo "no Service for the merged class ${POC_MERGED_CLASS}"
+        return 1
+    }
+    for i in "${POC_MERGED_PORT_A}" "${POC_MERGED_PORT_B}"; do
+        if ! kubectl -n "${ns}" get svc "${svc#*/}" -o json 2>/dev/null |
+            jq -e --argjson p "${i}" '[.spec.ports[]? | select(.port == $p)] | length > 0' \
+            >/dev/null 2>&1; then
+            echo "the Service of the merged fleet has no port ${i}"
+            kubectl -n "${ns}" get svc "${svc#*/}" -o json 2>/dev/null |
+                jq -c '.spec.ports' | sed 's/^/    /'
+            return 1
+        fi
+    done
+
+    # Both routes answer — through that one fleet.
+    url_a="$(gatewayclass_service_url_for "${POC_MERGED_CLASS}" "${POC_MERGED_PORT_A}")"
+    url_b="$(gatewayclass_service_url_for "${POC_MERGED_CLASS}" "${POC_MERGED_PORT_B}")"
+    gw_request "${url_a}/merge-a" || true
+    if [ "$REQ_CODE" != "200" ] || ! grep -q "backend-v1" <<<"$REQ_BODY"; then
+        echo "the route of the first Gateway did not answer: ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    gw_request "${url_b}/merge-b" || true
+    if [ "$REQ_CODE" != "200" ] || ! grep -q "backend-v2" <<<"$REQ_BODY"; then
+        echo "the route of the second Gateway did not answer: ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # The status of the listeners settles a moment after the Gateways
+    # are created.
+    for i in $(seq 1 15); do
+        state="$(gateway_listener_accepted "${POC_MERGED_DUP_GATEWAY_A}" http)"
+        [ "${state}" != "unknown" ] &&
+            [ "$(gateway_listener_accepted "${POC_MERGED_DUP_GATEWAY_B}" http)" != "unknown" ] && break
+        sleep 2
+    done
+
+    accepted=0
+    rejected=0
+    for gw in "${POC_MERGED_DUP_GATEWAY_A}" "${POC_MERGED_DUP_GATEWAY_B}"; do
+        case "$(gateway_listener_accepted "${gw}" http)" in
+            True)  accepted=$((accepted + 1)) ;;
+            False) rejected=$((rejected + 1)) ;;
+        esac
+    done
+    if [ "${accepted}" -ne 1 ] || [ "${rejected}" -ne 1 ]; then
+        echo "the duplicated listener tuple was not rejected: ${accepted} accepted, ${rejected} rejected"
+        for gw in "${POC_MERGED_DUP_GATEWAY_A}" "${POC_MERGED_DUP_GATEWAY_B}"; do
+            echo "    ${gw}: $(gateway_listener_accepted "${gw}" http)"
+        done
+        return 1
+    fi
+    echo "two Gateways on one fleet, the duplicated listener rejected"
+}
+
+# One cluster for two routes (EnvoyProxy.spec.mergeBackends).
+#
+# Envoy Gateway builds one Envoy cluster per route rule; with the
+# setting the routes that use the same backend share one cluster. The
+# case counts the clusters of the config dump that point at the
+# backend — the address of the backend's Pod is what identifies them,
+# because the name of a cluster says nothing about its backend.
+#
+# The control group is the same two routes on a Gateway of a class
+# without the setting: there the backend has two clusters.
+case_envoyproxy_merge_backends() {
+    local address dump merged plain
+    address="$(kubectl -n "$POC_NAMESPACE" get pods -l app=echo-dedup \
+        -o jsonpath='{.items[0].status.podIP}' 2>/dev/null)"
+    [ -n "${address}" ] || { echo "the backend echo-dedup has no Pod"; return 1; }
+
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_MB_GATEWAY}")" || {
+        echo "no config dump for ${POC_MB_GATEWAY}"
+        return 1
+    }
+    merged="$(cluster_count_for_address "${dump}" "${address}")"
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_MB_PLAIN_GATEWAY}")" || {
+        echo "no config dump for ${POC_MB_PLAIN_GATEWAY}"
+        return 1
+    }
+    plain="$(cluster_count_for_address "${dump}" "${address}")"
+
+    if [ "${merged}" != "1" ]; then
+        echo "the fleet with mergeBackends has ${merged} clusters for the backend, expected one"
+        return 1
+    fi
+    if [ "${plain}" != "2" ]; then
+        echo "the fleet without mergeBackends has ${plain} clusters for the backend, expected two"
+        return 1
+    fi
+    echo "one cluster for two routes, two without the setting"
+}
+
+# ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
 
@@ -6028,6 +6445,9 @@ validate() {
     run_case "T93 backend priority (HTTPRouteFilter)" case_httproutefilter_backend_priority
     run_case "T94 Lua filter context (EnvoyExtensionPolicy)" case_envoyextensionpolicy_lua_filter_context
     run_case "T95 extProc shadow mode (EnvoyExtensionPolicy)" case_envoyextensionpolicy_extproc_shadow
+    run_case "T96 graceful shutdown (EnvoyProxy)" case_envoyproxy_shutdown
+    run_case "T97 merged Gateways (EnvoyProxy)" case_envoyproxy_merge_gateways
+    run_case "T98 merged backends (EnvoyProxy)" case_envoyproxy_merge_backends
 
     echo
     echo "=========================================="

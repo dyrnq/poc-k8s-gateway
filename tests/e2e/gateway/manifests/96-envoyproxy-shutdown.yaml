@@ -1,0 +1,144 @@
+# Graceful shutdown — EnvoyProxy.spec.shutdown.
+#
+# The three settings are handed to the shutdown manager that runs next
+# to Envoy in the proxy Pod:
+#
+#   drainTimeout             how long the drain may take at most
+#   minDrainDuration        how long it takes at least — the endpoints
+#                            have to be deprogrammed first
+#   healthCheckFailureDelay how long the readiness probe keeps
+#                            answering before it fails: the traffic is
+#                            taken away first, the connections are
+#                            drained afterwards
+#
+# The Pod of this Gateway runs with one replica: the case deletes it
+# while a request is in flight and watches that request. The backend
+# holds the request for a while (`?delay=8s`), so the deletion really
+# happens *during* the request and not before it.
+#
+# The case deletes the Pod twice: once for a request that the drain
+# has time to finish, and once for a request that outlives the drain
+# timeout — that one is cut off.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-shutdown-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+  shutdown:
+    # Longer than the request the case keeps in flight (8s), so the
+    # drain has time to finish it — and short enough that the request
+    # that outlives it is cut off while the case is watching.
+    drainTimeout: 20s
+    # The shortest drain: the endpoints have to be deprogrammed.
+    minDrainDuration: 5s
+    # The readiness probe keeps answering for two more seconds, so the
+    # traffic is taken away before the connections are drained.
+    healthCheckFailureDelay: 2s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-shutdown
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-shutdown-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8102
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-shutdown
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-shutdown
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            # Both requests of the case — the one the drain finishes
+            # and the one that outlives the drain timeout.
+            value: /shutdown
+      backendRefs:
+        - name: echo-drain
+          port: 8080
+---
+# The backend that holds a request for a while: the conformance echo
+# server answers `?delay=8s` after eight seconds — and it writes a log
+# line the moment the request arrives, which is how the case knows
+# that the request is in flight.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-drain
+  namespace: eg-poc
+  labels:
+    app: echo-drain
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-drain
+  template:
+    metadata:
+      labels:
+        app: echo-drain
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-drain
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-drain
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 3000

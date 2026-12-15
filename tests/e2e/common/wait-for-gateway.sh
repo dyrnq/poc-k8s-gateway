@@ -13,6 +13,7 @@
 #   wait_for_gateway_programmed    <namespace> <name> [timeout]
 #   wait_for_httproute_accepted    <namespace> <name> [timeout]
 #   wait_for_envoy_proxy_ready     <namespace> <gateway-name> [timeout]
+#   wait_for_envoy_proxy_class_ready <gatewayclass-name> [timeout]
 #   wait_for_envoypatchpolicy_programmed <namespace> <name> [timeout]
 #   wait_for_loadbalancer_address  <namespace> <service-name> [timeout]
 #   wait_for_ratelimit_service     [timeout]
@@ -205,6 +206,26 @@ _envoy_proxy_ready() {
     echo "Deployment/${ns}/${deploy} readyReplicas=${ready}"
 }
 
+# The proxy fleet of a *merged* GatewayClass: one Deployment for all
+# the Gateways of the class, so it is found by the class and not by a
+# Gateway.
+_envoy_class_proxy_ready() {
+    local cls="$1"
+    local ns deploy
+    ns="$(envoy_class_proxy_namespace "${cls}")" || {
+        echo "no Envoy proxy found for the merged GatewayClass ${cls}"
+        return 1
+    }
+    deploy="$(envoy_class_deployment_ref "${cls}")" || {
+        echo "no Envoy proxy Deployment for the merged GatewayClass ${cls}"
+        return 1
+    }
+    local ready
+    ready="$(kubectl -n "$ns" get deploy "$deploy" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)"
+    [ "${ready:-0}" -ge 1 ] || { echo "Deployment/${ns}/${deploy} readyReplicas=${ready:-0}"; return 1; }
+    echo "Deployment/${ns}/${deploy} readyReplicas=${ready}"
+}
+
 # LoadBalancer address assigned to a Service (k3s ServiceLB fills this in
 # once the svclb DaemonSet is scheduled on the node).
 _loadbalancer_address() {
@@ -248,6 +269,12 @@ wait_for_xroute_accepted() {
 wait_for_envoy_proxy_ready() {
     local gw="$1" timeout="${2:-300}"
     wait_until "$timeout" "Envoy proxy fleet for gateway/${gw} ready" _envoy_proxy_ready "$gw"
+}
+
+wait_for_envoy_proxy_class_ready() {
+    local cls="$1" timeout="${2:-300}"
+    wait_until "$timeout" "Envoy proxy fleet for the merged class/${cls} ready" \
+        _envoy_class_proxy_ready "$cls"
 }
 
 wait_for_envoypatchpolicy_programmed() {
@@ -339,6 +366,66 @@ envoy_service_name() {
     local ref
     ref="$(envoy_service_ref "$gw")" || return 1
     echo "${ref#*/}"
+}
+
+# ---------------------------------------------------------------------------
+# Merged GatewayClasses
+#
+# With `EnvoyProxy.spec.mergeGateways` all the Gateways of a
+# GatewayClass share one proxy fleet. The resources of that fleet carry
+# the *class* and not a single Gateway, so they are found by the class
+# label — and, if that label is missing, by the name they get:
+# envoy-<class>-<hash>.
+# ---------------------------------------------------------------------------
+
+# "<namespace>/<name>" of the Service of a merged GatewayClass.
+envoy_class_service_ref() {
+    local cls="$1" ns name
+    for ns in "$POC_NAMESPACE" "$EG_NAMESPACE"; do
+        name="$(kubectl -n "$ns" get svc \
+            -l "gateway.envoyproxy.io/owning-gatewayclass=${cls}" \
+            -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+        [ -n "${name}" ] && { echo "${ns}/${name}"; return 0; }
+        name="$(kubectl -n "$ns" get svc -o name 2>/dev/null |
+            grep -E "/envoy-${cls}-[0-9a-zA-Z]{6,}$" | head -1 | cut -d/ -f2)"
+        [ -n "${name}" ] && { echo "${ns}/${name}"; return 0; }
+    done
+    return 1
+}
+
+# Namespace of the proxy fleet of a merged GatewayClass.
+envoy_class_proxy_namespace() {
+    local ref
+    ref="$(envoy_class_service_ref "$1")" || return 1
+    echo "${ref%%/*}"
+}
+
+# "<namespace>/<name>" of the Deployment of a merged GatewayClass.
+envoy_class_deployment_ref() {
+    local cls="$1" ns name
+    ns="$(envoy_class_proxy_namespace "${cls}")" || return 1
+    name="$(kubectl -n "$ns" get deploy \
+        -l "gateway.envoyproxy.io/owning-gatewayclass=${cls}" \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    [ -n "${name}" ] || name="$(kubectl -n "$ns" get deploy -o name 2>/dev/null |
+        grep -E "/envoy-${cls}-[0-9a-zA-Z]{6,}$" | head -1 | cut -d/ -f2)"
+    [ -n "${name}" ] || return 1
+    echo "${ns}/${name}"
+}
+
+# How many Envoy Deployments belong to a merged GatewayClass. One, if
+# the Gateways really share a fleet.
+envoy_class_deployment_count() {
+    local cls="$1" ns count
+    ns="$(envoy_class_proxy_namespace "${cls}")" || { echo 0; return 1; }
+    count="$(kubectl -n "$ns" get deploy \
+        -l "gateway.envoyproxy.io/owning-gatewayclass=${cls}" \
+        -o name 2>/dev/null | grep -c .)"
+    if [ "${count}" -eq 0 ]; then
+        count="$(kubectl -n "$ns" get deploy -o name 2>/dev/null |
+            grep -cE "/envoy-${cls}-[0-9a-zA-Z]{6,}$")"
+    fi
+    echo "${count}"
 }
 
 # Address clients outside the cluster should use.

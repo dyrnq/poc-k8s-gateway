@@ -1,0 +1,148 @@
+# Two Gateways on one proxy fleet — EnvoyProxy.spec.mergeGateways.
+#
+# By default every Gateway gets a proxy fleet of its own. With
+# `mergeGateways: true` all the Gateways of a GatewayClass share one
+# fleet: one Deployment, one Service, and the Service exposes the
+# listeners of every merged Gateway.
+#
+# The setting belongs to the EnvoyProxy of the **GatewayClass** — the
+# Gateways themselves say nothing about it. That is why this file
+# brings a GatewayClass of its own: the class of the POC is used by
+# twenty Gateways already, and merging them all would be a different
+# case.
+#
+# The listeners of the merged Gateways have to differ in the tuple
+# (port, protocol, hostname) — the first two Gateways listen on 8103
+# and 8104. The last two Gateways of the file break that rule on
+# purpose: they use the same port, so one of them has to be rejected
+# (the newer one, by the timestamp of its creation).
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg-poc-merged
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: eg-poc-merged-proxy
+    namespace: eg-poc
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-merged-proxy
+  namespace: eg-poc
+spec:
+  mergeGateways: true
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-merge-a
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc-merged
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8103
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-merge-b
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc-merged
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8104
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+# The pair that breaks the rule: both listeners use port 8105, so the
+# tuple (port, protocol, hostname) is not unique any more.
+#
+# Neither of them carries a route — a rejected listener must not take
+# the traffic of the other Gateways with it.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-merge-dup-a
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc-merged
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8105
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-merge-dup-b
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc-merged
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8105
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-merge-a
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-merge-a
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /merge-a
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-merge-b
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-merge-b
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /merge-b
+      backendRefs:
+        - name: echo-v2
+          port: 8080

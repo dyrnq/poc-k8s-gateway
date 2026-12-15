@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 95 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 98 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 95 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 98 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -229,6 +229,9 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T93 | backend priority (HTTPRouteFilter) | 同一条规则的两个 backendRef 靠优先级做故障转移（`backendPriority`）：0 是最高优先级，Envoy 先往**数字小的**发，健康度掉了才轮到数字大的。优先级只在高优先级的后端**不健康**时才有用，所以这条路由还挂了主动健康检查；没挂检查的对照路由永远走优先级 0 那个 |
 | T94 | Lua filter context (EnvoyExtensionPolicy) | 控制面把一段 JSON 塞进 Lua 过滤器的 filter context，脚本用 `filterContext():get("greeting")` 取值 —— filter context 是个**包装对象**，用下标取值只会得到 nil |
 | T95 | extProc shadow mode (EnvoyExtensionPolicy) | 影子模式（`shadowMode`）：外部处理器照样收到请求和响应，但它的答复**不生效** —— 它加的请求头后端看不到，它加的响应头客户端也看不到。处理器自己的日志证明它确实跑了 |
+| T96 | graceful shutdown (EnvoyProxy) | 优雅退出（`EnvoyProxy.spec.shutdown`）：Pod 被删的时候，shutdown manager 把 listener 排空 —— **在飞的请求照样拿到 200**（连接是被排空的，不是被砍断的）；比排空超时还长的请求则被砍断，而且砍断的时间落在超时（20 秒）附近 |
+| T97 | merged Gateways (EnvoyProxy) | 合网关（`EnvoyProxy.spec.mergeGateways`）：同一个 GatewayClass 下的所有 Gateway 共用**一份**代理资源（一个 Deployment、一个 Service），Service 把每个网关的 listener 都开出来。listener 的（端口, 协议, 主机名）三元组必须唯一 —— 清单里故意放了两个同端口的网关，**较新的那个被拒**（`Accepted=False`） |
+| T98 | merged backends (EnvoyProxy) | 合后端（`EnvoyProxy.spec.mergeBackends`）：默认**一条路由规则一个 cluster**，两条路由指向同一个后端就是两个 cluster；开了这个设置之后它们共用一个。对照组是同样两条路由、但没有这个设置的另一个网关类 |
 
 ---
 
@@ -601,6 +604,61 @@ filters 上会被 Envoy Gateway 拒掉：一条 rule 的过滤器对每个 backe
 响应阶段日志带着路由名）。对照组那条没有影子模式的路由则照常带着
 `x-request-ext-processed`。
 
+### 优雅退出、合网关与合后端
+
+`EnvoyProxy` 是数据面的"地基"：它决定代理怎么部署、怎么退、几个网关怎么共用一份
+资源。这一组（T96–T98）三个用例分别看这三件事。
+
+**T96 优雅退出**。`EnvoyProxy.spec.shutdown` 有三个旋钮：
+
+| 设置 | 默认 | 作用 |
+|---|---|---|
+| `drainTimeout` | 60s | 排空（drain）最多花多久 |
+| `minDrainDuration` | 10s | 排空至少花多久（端点要先下线） |
+| `healthCheckFailureDelay` | 0s | 排空开始之后，就绪探针还要答多久 |
+
+Envoy Gateway 在代理 Pod 旁边跑一个 **shutdown manager**：Pod 被删的时候，它让
+Envoy 把 listener 排空 —— 已经建立的连接**服务到底**，新的连接不再收，就绪探针
+失败让 Pod 退出 Service 的轮转，连接归零或者排空超时了才退出。
+
+所以用例删了两次 Pod：
+
+- 一次是在**请求还在飞**的时候（后端故意慢 8 秒）：请求照样拿到 200 —— 这才是
+  "连接被排空"和"连接被砍断"的区别
+- 一次是在**请求比排空超时还长**的时候（后端慢 60 秒）：这次连接被砍断了，而且
+  砍断的时间落在排空超时（20 秒）附近。客户端 45 秒才放弃，所以"被网关砍断"和
+  "客户端自己超时"分得开
+
+三个设置值本身也要能在代理的 Deployment 里找到（`--drain-timeout=20s` 之类），
+否则"排空超时是 20 秒"就只是用例自己的一句话。
+
+**T97 合网关**。`mergeGateways: true` 让同一个 GatewayClass 下的所有 Gateway
+共用**一份**代理资源（一个 Deployment、一个 Service），Service 把每个 Gateway 的
+listener 都开出来。
+
+这个设置挂在 **GatewayClass 级别的 EnvoyProxy** 上（不是 Gateway 上），所以这个
+用例得自带一个 GatewayClass —— POC 主网关那个类已经有二十来个网关了，把它们全
+合起来是另一回事。
+
+合并之后 listener 的 **(端口, 协议, 主机名)** 三元组必须唯一。清单里故意放了
+两个都用 8105 端口的 Gateway：**较新的那个**（按创建时间）被拒，状态变成
+`Accepted=False`。用例断言的是"两个里恰好一个被接受、一个被拒"，而不是指定是
+哪一个 —— 创建时间只有秒级精度，钉死赢家反而脆。
+
+**T98 合后端**。Envoy Gateway 默认**一条路由规则一个 cluster**：两条路由指向同一
+个后端，就是两个 cluster、两套连接池、两套统计、两份健康检查。
+`mergeBackends` 让指向同一个后端的路由共用一个 cluster。
+
+跟合网关一样，这个设置挂在 **GatewayClass 级别的 EnvoyProxy** 上，而且只要
+**写出这个字段**就算打开（空对象 `{}` 就够）。它只管路由自己的 backendRef：镜像
+路由（RequestMirror）、SecurityPolicy / EnvoyExtensionPolicy 里的外部服务一律
+不合并。
+
+数 cluster 有个坑：**cluster 的名字里没有后端的名字**，只有
+`httproute/<ns>/<route>/rule/<n>`。所以用例不去数名字，而是去 config_dump 的
+**端点段**里数"指向这个后端 Pod 地址的 cluster 有几个"。对照组是同样两条路由、
+但网关类上没有这个设置的另一个网关类 —— 唯一的差别就是那个设置。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -719,7 +777,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化（转义斜杠、相邻斜杠）、下游 PROXY 协议、请求头处理、客户端证书头、**客户端侧超时**、连接数上限、`:scheme` | T51、T52、T73、T74、T83、T84、T85、T86、T87 | 51、73、74、83、84、85、86、87 | 是 |
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua（含 filter context）、Wasm、extProc（含影子模式） | T44、T45、T46、T60、T68、T94、T95 | 44、45、46、60、68、94、95 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
-| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）和 **Lua 校验级别**（`lua.validationType`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81 | 20、21、76、80、81 | 是 |
+| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）、**Lua 校验级别**（`lua.validationType`）、**优雅退出**（`shutdown`）、**合网关**（`mergeGateways`）、**合后端**（`mergeBackends`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81、T96、T97、T98 | 20、21、76、80、81、96、97、98 | 是 |
 | `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径、**改写 Host**、**按优先级做故障转移** | T30、T54、T55、T61、T62、T63、T65、T92、T93 | 30、54、55、61、62、63、65、92、93 | 是 |
 | `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证、API key、JWT、授权规则、CSRF 防护 | T28、T29、T40、T69、T70、T71、T72 | 28、29、40、69、70、71、72 | 是 |
 
@@ -1326,13 +1384,37 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 35. **改写 Host 之后，原始 Host 去哪儿了**。默认追加到 `X-Forwarded-Host`；
     `appendXForwardedHost: false` 之后那个头**根本不发** —— 后端那边看到的是
     "什么都没有"，不是"空字符串"（T92）。
+36. **优雅退出的三个设置是写进代理的 Deployment 的**。`drainTimeout` /
+    `minDrainDuration` / `healthCheckFailureDelay` 是给 shutdown manager 的参数，
+    在代理的 Deployment 里能看到（`--drain-timeout=20s` 之类）。光看 EnvoyProxy
+    的 spec 什么也证明不了 —— 设置没到数据面的话，行为跟默认值（60 秒）一模一样
+    （T96）。
+37. **排空超时到了，连接是被砍断的**。排空的意思是"在飞的请求服务到底"，但这只
+    有在它**比排空超时短**的时候成立：超时的请求等不到答案，连接直接断掉。测这个
+    用例得让后端慢过排空超时，而且客户端自己放弃的时间要留得比超时长，否则分不清
+    "被网关砍断"和"客户端自己超时"（T96）。
+38. **合网关和合后端挂在 GatewayClass 级别的 EnvoyProxy 上**。写在 Gateway 的
+    `infrastructure.parametersRef` 里不管用 —— 合并是"这个类里的所有网关"的性质，
+    不是单个网关的（T97、T98）。
+39. **合并之后 listener 的三元组必须唯一，被拒的是较新的那个**。同一个端口被两个
+    网关用了，Envoy Gateway 按**创建时间**挑一个留下，另一个的 listener 状态变成
+    `Accepted=False`。创建时间只有秒级精度，所以别去指定"谁赢"，断言"恰好一个被
+    接受、一个被拒"就够（T97）。
+40. **cluster 的名字里没有后端的名字**。Envoy Gateway 给一条路由规则生成一个
+    cluster，名字是 `httproute/<ns>/<route>/rule/<n>` —— 两个路由指向同一个后端，
+    名字上一点都看不出来。数 cluster 得去 config_dump 的**端点段**里数"指向这个
+    后端 Pod 地址的 cluster"（T98）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
 `tests/unit/test_backend_traffic_policy_helpers.sh` 守着它们 —— 读错字段的话，
 两条路由会拿对方的地址和对方的计数器来比，用例照样"通过"。读后端答复里某个
 字段的助手（`echo_hdr_field`）也归 `tests/unit/test_request_helpers.sh` 管：
-解析错了的话，"Host 没被改"和"Host 被改成了另一个值"读出来是一样的。
+解析错了的话，"Host 没被改"和"Host 被改成了另一个值"读出来是一样的。这一组
+（T96–T98）的解析助手归 `tests/unit/test_envoyproxy_helpers.sh` 管：合网关的
+代理资源是按**类**找的（不是按网关），listener 的状态和 cluster 的数量都靠
+config_dump 解析 —— 读错的话，"两个网关共用一份资源"和"两个网关各有一份"读出来
+是一样的。
 
 ---
 
