@@ -706,8 +706,10 @@ Gateway 让 Envoy 用**下游的 Host 头**当 SNI —— 也就是客户端访�
 **整个** Origin，**端口也在里头**：`https://preview-123.example.com` 匹配，
 `https://preview-123.example.com:8443` 不匹配。`allowCredentials: true` 和
 来源 `"*"` 也不能一起用（规范如此），所以来源列表里写的是具体域名。
-`exposeHeaders` 落在**实际请求**的响应上（`access-control-expose-headers`），
-预检响应里也有这一条 —— 预检和实际请求用的是同一份 CORS 配置。
+`exposeHeaders` 只落在**实际请求**的响应上（`access-control-expose-headers`）——
+**预检响应里没有这一条**：Envoy 的 CORS 过滤器在预检那一段只写
+allow-origin / allow-credentials / allow-methods / allow-headers / max-age，
+`exposeHeaders` 是走 `encodeHeaders` 那条路才写上去的。
 
 **`failOpen` 管的是"服务没了"，不是"服务说不"**（T101）。认证服务还在、它拒绝
 这个请求的时候，两条路由**都是 403** —— `failOpen` 对此没有意见。它管的是
@@ -1517,14 +1519,19 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     匹配上了，`https://preview-123.example.com:8443` 匹配不上 —— 正则是拿整个
     Origin 头去比的。另外 `allowCredentials: true` 不能跟来源 `"*"` 一起用
     （规范如此）（T100）。
-46. **`failOpen` 说的是"服务调不通"，不是"服务拒绝"**。两个字段同名、默认值也相同
+46. **CORS 的 `exposeHeaders` 只在实际请求的响应上，预检响应里没有**。Envoy 的
+    CORS 过滤器处理预检时自己写响应头，只写 allow-origin / allow-credentials /
+    allow-methods / allow-headers / max-age；`access-control-expose-headers` 是
+    走 `encodeHeaders`（也就是实际请求那条路）才写上去的。拿预检响应去断
+    `exposeHeaders` 会断不到（T100）。
+47. **`failOpen` 说的是"服务调不通"，不是"服务拒绝"**。两个字段同名、默认值也相同
     （false），但一个是扩展处理器（extProc，T68），一个是认证服务（extAuth，
     T101）。认证服务还在、它拒绝的时候，两条路由**都是** 403 —— `failOpen` 对此
     没有意见；服务没了的时候，`failOpen: false` 才用 `statusOnError` 拦下、
     `failOpen: true` 才放行。`statusOnError` 的**默认值是 403**，跟"服务自己拒绝"
     的 403 长得一模一样 —— 想把这两种情况分开，要么把 `statusOnError` 改成别的
     码，要么**先确认服务真的没了**（看它的 Service 还有没有端点）（T101）。
-47. **`targetSelectors` 的 `group` / `kind` 都是必填的，而且 ClientTrafficPolicy
+48. **`targetSelectors` 的 `group` / `kind` 都是必填的，而且 ClientTrafficPolicy
     只能选 Gateway（或者 ListenerSet）**。`kind` 没有默认值，省了会被 API server 拒。选中的资源一般
     是**路由**（HTTPRoute）；但 ClientTrafficPolicy 配的是 **listener**，它的选择器
     挑的是 **Gateway** —— 按标签挂它，得先给**网关**打标签（T102）。
