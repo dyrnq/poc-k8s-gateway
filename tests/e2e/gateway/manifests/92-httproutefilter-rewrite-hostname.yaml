@@ -1,0 +1,131 @@
+# Rewriting the Host header on the way to the backend.
+#
+# This is nginx's `proxy_set_header Host ...`: the gateway sends a
+# *different* Host to the backend than the client used. It is the
+# counterpart of the Host *routing* case (T24) — there the Host header
+# decides which route is picked, here it is rewritten on the way out.
+#
+# `HTTPRouteFilter.spec.urlRewrite.hostname` computes the new Host in
+# three ways, two of which are used here:
+#
+#   Header    — the value of a request header (nginx's
+#                `proxy_set_header Host $http_x_custom_host`)
+#   PathRegex — a regular expression over the request path
+#
+# The third one (`Backend` — "use the name of the backend") is not
+# used here: with the default routing type (Endpoint) the upstream has
+# no DNS name, so the Host would become the address of the endpoint
+# (the pod IP) — a fact about the addressing, not about the rewrite.
+#
+# `appendXForwardedHost` decides what happens to the original Host: by
+# default it is appended to the X-Forwarded-Host header, so the backend
+# still learns what the client asked for; with `false` the header is
+# not sent at all.
+#
+# The backend is the nginx that reflects the request: its answer
+# contains `host=` (the Host it saw) and `xfh=` (the
+# X-Forwarded-Host it saw).
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-rewrite-host
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # The Host becomes the value of the x-poc-host request header.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /rewrite-host-header
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: eg-poc-rewrite-host-header
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+    # The same rewrite, but the original Host is not forwarded.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /rewrite-host-no-xfh
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: eg-poc-rewrite-host-no-xfh
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-rewrite-host-regex
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # The Host is computed from the path: /tenant/<name>/... becomes
+    # <name>.example.internal.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /tenant
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: eg-poc-rewrite-host-regex
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-rewrite-host-header
+  namespace: eg-poc
+spec:
+  urlRewrite:
+    hostname:
+      type: Header
+      header: x-poc-host
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-rewrite-host-no-xfh
+  namespace: eg-poc
+spec:
+  urlRewrite:
+    hostname:
+      type: Header
+      header: x-poc-host
+    # Do not tell the backend what the client asked for.
+    appendXForwardedHost: false
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-rewrite-host-regex
+  namespace: eg-poc
+spec:
+  urlRewrite:
+    hostname:
+      type: PathRegex
+      pathRegex:
+        pattern: "^/tenant/([a-z0-9-]+)/.*"
+        substitution: '\1.example.internal'

@@ -137,6 +137,32 @@ else
     fail=$((fail + 1))
 fi
 
+echo "== one field of the echo backend's answer =="
+# The backend answers "key=value key=value ..." on one line. A field
+# that the backend did not get is empty — that is an answer too, and
+# several cases assert that a header did *not* arrive.
+answer="backend=echo-hdr method=GET path=/lua-ctx host=rewritten.example.com xfh= luactx=hello-from-the-control-plane"
+check "a field with a value" "rewritten.example.com" "$(echo_hdr_field "${answer}" "host")"
+check "a field that is empty" "" "$(echo_hdr_field "${answer}" "xfh")"
+check "the field after the empty one" "hello-from-the-control-plane" "$(echo_hdr_field "${answer}" "luactx")"
+check "a field that is not in the answer" "" "$(echo_hdr_field "${answer}" "nothing")"
+check "the first field" "echo-hdr" "$(echo_hdr_field "${answer}" "backend")"
+
+echo "== a value that contains an equal sign =="
+# Everything after the *first* "=" belongs to the value.
+check "the value keeps its own equal signs" "a=b" \
+    "$(echo_hdr_field "key=a=b other=2" "key")"
+
+echo "== a field name must not match a longer one =="
+# Asking for "host" must not pick up the value of "hostname=".
+check "the shorter name has its own value" "first.example.com" \
+    "$(echo_hdr_field "hostname=other.example.com host=first.example.com" "host")"
+check "the longer name is found" "other.example.com" \
+    "$(echo_hdr_field "hostname=other.example.com host=first.example.com" "hostname")"
+
+echo "== an empty answer =="
+check "no field in an empty body" "" "$(echo_hdr_field "" "host")"
+
 echo
 if [ "$fail" -eq 0 ]; then
     echo "poc.sh request helpers: ALL TESTS PASSED"

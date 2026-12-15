@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 91 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 95 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 91 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 95 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -225,6 +225,10 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T89 | upstream protocol (BackendTrafficPolicy) | 往上游用哪个 HTTP 版本：默认按 backendRef 走（Service 上的 `appProtocol: kubernetes.io/h2c` → 上游说 h2c）；`useClientProtocol: true` 则**跟着客户端**说 —— 客户端是 HTTP/1.1，后端的 h2c 端口就回一句 `400 Expected h2c request` |
 | T90 | preconnect (BackendTrafficPolicy) | 预连接（`connection.preconnect.perEndpointPercent: 300`）：每条在途的流对应三条到后端的连接（一条在用、两条等着）。对照组那条路由只有一个连接。计数器得**在请求还在飞的时候**读 —— 比例是按在途的流算的 |
 | T91 | admission control (BackendTrafficPolicy) | 按成功率概率拒：后端连续返 5xx 之后，网关自己开始拒（503）。两种 503 靠后端那个 `backend-5xx` 的响应体区分开，再加上过滤器自己的计数器 `admission_control.rq_rejected` |
+| T92 | rewrite hostname (HTTPRouteFilter) | 往上游改写 Host（`urlRewrite.hostname`）：`Header` 型取请求头 `x-poc-host` 的值，`PathRegex` 型用正则从路径里算出来（`/tenant/acme/api` → `acme.example.internal`）。原始 Host 默认追加进 `X-Forwarded-Host`，`appendXForwardedHost: false` 之后那个头就没有了。跟 T24 区分：那是拿 Host **匹配**路由，这是把 Host **改掉** |
+| T93 | backend priority (HTTPRouteFilter) | 同一条规则的两个 backendRef 靠优先级做故障转移（`backendPriority`）：0 是最高优先级，Envoy 先往**数字小的**发，健康度掉了才轮到数字大的。优先级只在高优先级的后端**不健康**时才有用，所以这条路由还挂了主动健康检查；没挂检查的对照路由永远走优先级 0 那个 |
+| T94 | Lua filter context (EnvoyExtensionPolicy) | 控制面把一段 JSON 塞进 Lua 过滤器的 filter context，脚本用 `filterContext():get("greeting")` 取值 —— filter context 是个**包装对象**，用下标取值只会得到 nil |
+| T95 | extProc shadow mode (EnvoyExtensionPolicy) | 影子模式（`shadowMode`）：外部处理器照样收到请求和响应，但它的答复**不生效** —— 它加的请求头后端看不到，它加的响应头客户端也看不到。处理器自己的日志证明它确实跑了 |
 
 ---
 
@@ -536,6 +540,67 @@ cluster 的名字**（`cluster.httproute/<ns>/<route>/rule/<i>.admission_control
 还有一处：**成功率和失败是按工作线程分别算的**。线程越多，每个线程的历史越
 浅，拒绝来得越慢。所以这个 Gateway 也是 1 工作线程。
 
+### 改 Host、按优先级转移、参数化的脚本、影子模式
+
+`HTTPRouteFilter` 和 `EnvoyExtensionPolicy` 这两个 CRD 还剩几块没碰过的地方：
+一个能把 Host 改掉的过滤器（nginx 的 `proxy_set_header Host ...`）、一个按优先级
+做故障转移的过滤器、给 Lua 脚本传参数的 filter context，还有外部处理器的影子
+模式。这一组（T92–T95）四个用例都挂在主网关上。
+
+**T92 改写 Host**。`urlRewrite.hostname` 有三种算法，`Header` 和 `PathRegex` 各
+用一个用例：
+
+| 类型 | 怎么算 | 用例里的请求 | 后端看到的 Host |
+|---|---|---|---|
+| `Header` | 取某个请求头的值 | `x-poc-host: rewritten.example.com` | `rewritten.example.com` |
+| `PathRegex` | 用正则匹配请求路径，把匹配到的部分换成替换串（`\1` 是第一个捕获组） | `/tenant/acme/api` | `acme.example.internal` |
+
+第三种 `Backend`（"用后端的名字"）没有用例：默认的路由方式是 Endpoint，上游只有
+Pod 地址、没有 DNS 名，这个类型算出来的就是 endpoint 的地址 —— 那是寻址的事实，
+不是改写的性质。
+
+原始 Host 默认追加到 `X-Forwarded-Host`（`appendXForwardedHost`，默认 true），所以
+后端仍然知道客户端要的是什么；设成 false 之后那个头根本不发出去。用例因此断言
+的是**两件事**：Host 确实改了，而原始 Host 要么在 `X-Forwarded-Host` 里，要么
+哪儿都没有。
+
+跟 T24 区分清楚：那是拿 Host **匹配**路由（Host 决定走哪条规则），这是把 Host
+**改掉**（规则决定往上游发什么）。
+
+**T93 优先级**。`backendPriority` 挂在 **backendRef** 的 filters 上（挂在 rule 的
+filters 上会被 Envoy Gateway 拒掉：一条 rule 的过滤器对每个 backendRef 都一样，
+统一的优先级说明不了任何事）。0 是最高优先级，Envoy 往**数字最小的**那个发，
+只有它的健康度掉了才轮到下一个。
+
+优先级本身**不挪流量** —— 只有高优先级的后端不健康时它才有用。所以这条路由挂了
+主动健康检查，探的是一个 primary 答 503 的路径；对照那条路由同样的两个后端、
+同样的优先级，但没有健康检查，于是流量一直走优先级 0 那个。两个后端答的不一样
+（一个是 conformance 的 echo，答复里有 Pod 名；一个是固定文本的 http-echo），
+所以"现在是谁在服务"一眼看得出来。
+
+前提是**两个后端在同一个 cluster 里**：Envoy 只在**一个 cluster 的各个优先级**
+之间做故障转移。Envoy Gateway 把一条规则的每个 backendRef 放进同一个 cluster
+的一个 locality，优先级就写在这个 locality 上；要是它们被分到了不同的 cluster，
+优先级就白设了 —— 路由上会多一条 `BackendPriorityIneffective` 的条件。用例先查
+那条条件，免得把"没生效"读成"没配对"。
+
+**T94 filter context**。控制面把 `filterContext` 里那段 JSON 塞进路由的
+`LuaPerRoute.filter_context`，脚本用
+`request_handle:filterContext():get("greeting")` 取值。注意 filter context 是个
+**包装对象**，不是普通的 Lua 表：用下标取值（`ctx["greeting"]`）拿到的是 nil，
+得用 `get()`，遍历用 `pairs()`。请求和响应两个方向读到的是同一份。
+
+脚本写成"取不到就自己答 500"的样子 —— 接线错了的时候要吵，不能安静地什么也不做。
+
+**T95 影子模式**。`shadowMode` 对应 Envoy 的 `observability_mode`：请求和响应照样
+发给处理器，但它的答复一律不采纳（"发完就走"）。于是处理器加的请求头后端看不到，
+它加的响应头客户端也看不到。
+
+同一个处理器、同样的策略，只有这一个 flag 不同 —— 这正是"处理器的答复没生效"和
+"处理器压根没跑"能分开的原因：处理器自己的日志里有那条影子路由的记录（它的
+响应阶段日志带着路由名）。对照组那条没有影子模式的路由则照常带着
+`x-request-ext-processed`。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -652,10 +717,10 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护 | T36、T37、T41、T42、T82 | 36、37、41、42 | 否，要开 `enableBackend` |
 | `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议、**路由方式**（ClusterIP 还是 Pod）、**上游协议**、**预连接**、**准入控制** | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79、T88、T89、T90、T91 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77、78、79、88、89、90、91 | 是 |
 | `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化（转义斜杠、相邻斜杠）、下游 PROXY 协议、请求头处理、客户端证书头、**客户端侧超时**、连接数上限、`:scheme` | T51、T52、T73、T74、T83、T84、T85、T86、T87 | 51、73、74、83、84、85、86、87 | 是 |
-| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
+| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua（含 filter context）、Wasm、extProc（含影子模式） | T44、T45、T46、T60、T68、T94、T95 | 44、45、46、60、68、94、95 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
 | `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）和 **Lua 校验级别**（`lua.validationType`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81 | 20、21、76、80、81 | 是 |
-| `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径 | T30、T54、T55、T61、T62、T63、T65 | 30、54、55、61、62、63、65 | 是 |
+| `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径、**改写 Host**、**按优先级做故障转移** | T30、T54、T55、T61、T62、T63、T65、T92、T93 | 30、54、55、61、62、63、65、92、93 | 是 |
 | `SecurityPolicy` | 认证与授权：basicAuth、CORS、外部认证、API key、JWT、授权规则、CSRF 防护 | T28、T29、T40、T69、T70、T71、T72 | 28、29、40、69、70、71、72 | 是 |
 
 "清单"列是 `tests/e2e/gateway/manifests/` 下的文件名前缀。
@@ -693,7 +758,8 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 - `Backend` 和 `BackendTrafficPolicy` 经常一起出现（T37 的故障转移就是
   `Backend.fallback` 配 `BackendTrafficPolicy.healthCheck`）。
 - `HTTPRouteFilter` 只覆盖标准 API 装不下的那部分：直接应答、gRPC 转码、
-  注入凭据、正则改路径。响应头改写（T31）和整条路径替换（T64）走的是标准
+  注入凭据、正则改路径、**改写 Host**（T92）、**按优先级做故障转移**（T93）。
+  响应头改写（T31）和整条路径替换（T64）走的是标准
   `ResponseHeaderModifier` / `ReplaceFullPath`，**不是**这个 CRD。
 
 ### 认证和授权是两回事
@@ -775,6 +841,14 @@ T46 是 **extProc**：请求和响应被交给一个外部 gRPC 服务，它能�
 按被测的 EG 版本从官方仓库拉（`go.mod` / `go.sum` / `main.go`），编成
 二进制后打成镜像导入 k3s 的 containerd。在 job 里编译而不是在 pod 里
 `go run`，是为了不让 Go 工具链进集群，pod 也能秒起。
+
+T94 给 Lua 加了**参数**：控制面把一段 JSON（`spec.lua[].filterContext`）塞进
+路由的 `LuaPerRoute.filter_context`，脚本用 `filterContext():get("greeting")`
+读它 —— 同一个脚本因此可以给好几条路由用，各自带各的参数。
+
+T95 是 extProc 的**影子模式**（`shadowMode`）：处理器照样收到请求和响应，但它
+的答复一律不采纳（Envoy 的 `observability_mode`，"发完就走"）。想先看看一条
+新授权规则会拦下哪些流量、又不想真的改流量，就用这个模式。
 
 T44/T45 是 **Lua**（T45 还演示了脚本回调另一个服务），T60 是 **Wasm**
 （扩展 API 里唯一有沙箱的那种：插件跑在自己的沙箱里，可以用任何能编译
@@ -1236,11 +1310,29 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 30. **策略没被接受的话，什么都不会发生**。`BackendTrafficPolicy` 被拒
     （`Accepted=False`）时它根本进不了数据面，两条路由的行为就一模一样，看起来
     像"这个设置没用"。所以这四个用例都先查策略的状态（T88–T91）。
+31. **`backendPriority` 只能挂在 backendRef 上**。挂在 rule 的 filters 上会被
+    Envoy Gateway 拒掉 —— 一条 rule 的过滤器对每个 backendRef 都一样，统一的
+    优先级说明不了任何事。路由直接变成 `Accepted=False`（T93）。
+32. **优先级本身不挪流量**。Envoy 往优先级**数字最小**的那一级发，只有它不健康
+    了才轮到下一个 —— 0 是**最高**优先级。所以光配优先级没用，必须配主动健康
+    检查，否则低优先级的后端永远轮不上（T93）。
+33. **filter context 是包装对象，不是普通的 Lua 表**。`ctx["key"]` 拿到的是 nil，
+    得用 `ctx:get("key")`，遍历用 `pairs()`。控制面把它放进路由的
+    `LuaPerRoute.filter_context`，请求和响应两个方向读的是同一份（T94）。
+34. **影子模式下处理器的答复一律不采纳**。`shadowMode` 对应 Envoy 的
+    `observability_mode`：请求和响应照样发过去（处理器的日志里有记录），但它加
+    的请求头、响应头都不生效。"答复没生效"和"处理器压根没跑"长得一模一样 ——
+    只能靠处理器自己的日志分开（T95）。
+35. **改写 Host 之后，原始 Host 去哪儿了**。默认追加到 `X-Forwarded-Host`；
+    `appendXForwardedHost: false` 之后那个头**根本不发** —— 后端那边看到的是
+    "什么都没有"，不是"空字符串"（T92）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
 `tests/unit/test_backend_traffic_policy_helpers.sh` 守着它们 —— 读错字段的话，
-两条路由会拿对方的地址和对方的计数器来比，用例照样"通过"。
+两条路由会拿对方的地址和对方的计数器来比，用例照样"通过"。读后端答复里某个
+字段的助手（`echo_hdr_field`）也归 `tests/unit/test_request_helpers.sh` 管：
+解析错了的话，"Host 没被改"和"Host 被改成了另一个值"读出来是一样的。
 
 ---
 

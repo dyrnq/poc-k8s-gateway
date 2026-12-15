@@ -1,0 +1,83 @@
+# The external processor in shadow mode: it runs, but its answer does
+# not count.
+#
+# `EnvoyExtensionPolicy.spec.extProc[].shadowMode` maps to Envoy's
+# `observability_mode`: the request and the response are still sent to
+# the processor ("send and go"), but nothing it answers is applied.
+# The processor can watch the traffic without being able to change it
+# — the shadow mode of a new authorisation rule.
+#
+# The processor is the same one the extProc case (T46) uses: on the
+# request it sets "x-request-ext-processed: true", on the response
+# "x-response-ext-processed: true". On the shadow route neither of the
+# two may show up — while the route without the shadow mode still
+# shows both. Same processor, same policy, the only difference is the
+# one flag.
+#
+# That the processor really ran is proven by its own log: it logs every
+# response it processes, and the log line carries the name of the route
+# the request belonged to. Without that, "the processor had no effect"
+# and "the processor never ran" would look the same.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-extproc-shadow
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /extproc-shadow
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-extproc-shadow
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-extproc-shadow
+  extProc:
+    - backendRefs:
+        - name: grpc-ext-proc
+          port: 9002
+      backendSettings:
+        healthCheck:
+          active:
+            type: GRPC
+            grpc:
+              service: envoy.service.ext_proc.v3.ExternalProcessor
+            interval: 5s
+            timeout: 1s
+            unhealthyThreshold: 3
+            healthyThreshold: 1
+      processingMode:
+        request:
+          attributes:
+            - xds.route_name
+        response:
+          attributes:
+            - xds.route_name
+            - request.path
+      # Send and go: the processor sees the traffic, but its answer is
+      # ignored — the request goes on unchanged and the response comes
+      # back unchanged.
+      shadowMode: true
+      # The example emits dynamic metadata; without these namespaces
+      # Envoy would reject what it sends back.
+      metadata:
+        accessibleNamespaces:
+          - io.envoyproxy.gateway.e2e
+        writableNamespaces:
+          - io.envoyproxy.gateway.e2e

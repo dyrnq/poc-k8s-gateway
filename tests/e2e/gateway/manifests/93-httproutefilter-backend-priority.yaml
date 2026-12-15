@@ -1,0 +1,250 @@
+# Priority-based failover between the backendRefs of one rule.
+#
+# `HTTPRouteFilter.spec.backendPriority` sets the Envoy priority of the
+# endpoints of the backendRef the filter is attached to: 0 is the
+# highest priority. Envoy sends the traffic to the *lowest* priority
+# number that still has enough healthy endpoints and only spills over
+# to the next one as that health degrades.
+#
+# The filter may only be attached to a backendRef — a rule-level filter
+# applies to every backendRef of the rule, and a uniform priority would
+# not mean anything. Envoy Gateway rejects such a reference
+# ("backendPriority HTTPRouteFilter can only be referenced from a
+# backendRef's filters").
+#
+# The two backends are told apart by their answer:
+#
+#   echo-priority-primary    — the conformance echo server (its answer
+#                               is a JSON document that carries the
+#                               pod name)
+#   echo-priority-secondary  — a plain HTTP echo (its answer is a
+#                               fixed text)
+#
+# The priority alone does not move any traffic: the priority only
+# matters once the higher priority backend is *unhealthy*. So the
+# failover route carries an active health check that probes a path the
+# primary answers with 503 — the primary is therefore unhealthy and the
+# traffic moves to the secondary. The control route has no health
+# check: both backends are healthy there and the priority 0 backend
+# serves everything.
+#
+# The two routes differ in exactly one thing — the health check — and
+# use the same two backends with the same priorities.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-priority-primary
+  namespace: eg-poc
+  labels:
+    app: echo-priority-primary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-priority-primary
+  template:
+    metadata:
+      labels:
+        app: echo-priority-primary
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-priority-primary
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-priority-primary
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-priority-secondary
+  namespace: eg-poc
+  labels:
+    app: echo-priority-secondary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-priority-secondary
+  template:
+    metadata:
+      labels:
+        app: echo-priority-secondary
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-priority-secondary"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-priority-secondary
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-priority-secondary
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-priority
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /priority-failover
+      backendRefs:
+        - name: echo-priority-primary
+          port: 8080
+          filters:
+            - type: ExtensionRef
+              extensionRef:
+                group: gateway.envoyproxy.io
+                kind: HTTPRouteFilter
+                name: eg-poc-priority-primary
+        - name: echo-priority-secondary
+          port: 8080
+          filters:
+            - type: ExtensionRef
+              extensionRef:
+                group: gateway.envoyproxy.io
+                kind: HTTPRouteFilter
+                name: eg-poc-priority-secondary
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-priority-control
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # The same two backends with the same priorities — but no health
+    # check, so both of them are healthy and the priority 0 backend
+    # serves everything.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /priority-control
+      backendRefs:
+        - name: echo-priority-primary
+          port: 8080
+          filters:
+            - type: ExtensionRef
+              extensionRef:
+                group: gateway.envoyproxy.io
+                kind: HTTPRouteFilter
+                name: eg-poc-priority-primary
+        - name: echo-priority-secondary
+          port: 8080
+          filters:
+            - type: ExtensionRef
+              extensionRef:
+                group: gateway.envoyproxy.io
+                kind: HTTPRouteFilter
+                name: eg-poc-priority-secondary
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-priority-primary
+  namespace: eg-poc
+spec:
+  # The highest priority.
+  backendPriority: 0
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-priority-secondary
+  namespace: eg-poc
+spec:
+  # The next one: it takes over once the primary is unhealthy.
+  backendPriority: 1
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-priority-health
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-priority
+  healthCheck:
+    active:
+      type: HTTP
+      http:
+        # The primary answers this path with 503, the secondary with
+        # 200 — so the health check tells them apart.
+        path: /status/503
+        expectedStatuses:
+          - 200
+      interval: 1s
+      timeout: 1s
+      unhealthyThreshold: 1
+      healthyThreshold: 1

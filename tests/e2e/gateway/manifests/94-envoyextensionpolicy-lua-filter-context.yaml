@@ -1,0 +1,81 @@
+# The Lua filter reads its parameters from the filter context.
+#
+# `EnvoyExtensionPolicy.spec.lua[].filterContext` is a JSON object the
+# control plane hands to the data plane; the script reads it with
+# `request_handle:filterContext():get("key")`. That way one script can
+# be shared by several policies, each with its own parameters — the
+# script does not have to be generated per policy.
+#
+# Envoy Gateway puts the object into the *route's* Lua configuration
+# (`LuaPerRoute.filter_context`), so the script finds it in both
+# directions: on the request it writes the value into a header the
+# backend reflects, on the response it writes it into a response
+# header.
+#
+# The script is written so that a missing filter context is loud: it
+# answers 500 instead of quietly doing nothing. Otherwise a broken
+# wiring would look like a policy that has no effect.
+#
+# The filter context is a wrapper, not a plain Lua table: a key is
+# read with `get("key")` — indexing it (`ctx["key"]`) returns nil.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-lua-ctx
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lua-ctx
+      backendRefs:
+        - name: echo-hdr
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: eg-poc-lua-ctx
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-lua-ctx
+  lua:
+    - type: Inline
+      inline: |
+        function envoy_on_request(request_handle)
+          local ctx = request_handle:filterContext()
+          if ctx == nil then
+            request_handle:respond({[":status"] = "500"}, "no filter context")
+            return
+          end
+          local value = ctx:get("greeting")
+          if value == nil then
+            request_handle:respond({[":status"] = "500"}, "the filter context has no greeting")
+            return
+          end
+          request_handle:headers():add("x-poc-lua-ctx", value)
+        end
+
+        function envoy_on_response(response_handle)
+          local ctx = response_handle:filterContext()
+          if ctx == nil then
+            return
+          end
+          local value = ctx:get("greeting")
+          if value ~= nil then
+            response_handle:headers():add("x-poc-lua-ctx", value)
+          end
+        end
+      # The parameters of the script: the control plane puts them into
+      # the filter context of the Lua filter.
+      filterContext:
+        greeting: hello-from-the-control-plane

@@ -160,8 +160,14 @@ data:
             # (74-client-traffic-policy-headers.yaml). xfcc= is the
             # x-forwarded-client-cert header, which carries the
             # details of the client certificate (the XFCC case,
-            # 87-client-traffic-policy-xfcc.yaml).
-            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for xfcc=$http_x_forwarded_client_cert injected=$http_x_poc_injected client=$http_x_api_client jwt=$http_x_jwt_sub under=$http_x_poc_under reqid=$http_x_request_id\n";
+            # 87-client-traffic-policy-xfcc.yaml). xfh= is the
+            # X-Forwarded-Host header, which the gateway fills with
+            # the original Host when it rewrites the Host (the
+            # hostname rewrite case, 92-httproutefilter-rewrite-hostname.yaml).
+            # luactx= is the header the Lua script writes the value of
+            # its filter context into (the filter context case,
+            # 94-envoyextensionpolicy-lua-filter-context.yaml).
+            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for xfcc=$http_x_forwarded_client_cert injected=$http_x_poc_injected client=$http_x_api_client jwt=$http_x_jwt_sub under=$http_x_poc_under reqid=$http_x_request_id xfh=$http_x_forwarded_host luactx=$http_x_poc_lua_ctx\n";
         }
     }
 ---

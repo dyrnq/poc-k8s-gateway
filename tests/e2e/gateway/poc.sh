@@ -282,6 +282,22 @@ gw_response_headers() {
         curl -sS --max-time 15 -D - -o /dev/null "$@" "$url" 2>/dev/null
 }
 
+# One field of the echo backend's answer.
+#
+# The backend answers "key=value key=value ..." on a single line, so a
+# field is read by splitting the line on spaces. A value may contain
+# "=", so everything after the *first* "=" is the value.
+#
+# A field that the backend did not get is empty — that is the answer
+# as well, and the caller decides whether it is the expected one.
+#
+# Usage: echo_hdr_field <body> <name>
+echo_hdr_field() {
+    local body="$1" name="$2" value
+    value="$(printf '%s\n' "${body}" | tr ' ' '\n' | grep -E "^${name}=" | head -1 | cut -d= -f2-)" || true
+    printf '%s' "${value}"
+}
+
 # A raw HTTP request, written by hand.
 #
 # curl always sends a request in one go. To make the gateway wait for
@@ -490,6 +506,22 @@ backend_traffic_policy_accepted() {
     kubectl -n "$POC_NAMESPACE" get backendtrafficpolicy "${name}" \
         -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].${field}}" \
         2>/dev/null
+}
+
+# Is there a condition of an HTTPRoute that is true?
+#
+# The conditions of a route live under its parents — one entry per
+# Gateway the route hangs on. The type is matched as a substring, so
+# "BackendPriority" finds "BackendPriorityIneffective" as well.
+#
+# Usage: httproute_condition_true <route> <condition type>
+httproute_condition_true() {
+    local name="$1" type="$2"
+    kubectl -n "$POC_NAMESPACE" get httproute "${name}" -o json 2>/dev/null |
+        jq -e --arg t "${type}" \
+        '[.status.parents[]?.conditions[]?
+          | select((.type | test($t)) and .status == "True")] | length > 0' \
+        >/dev/null 2>&1
 }
 
 # The upstream address of a request, taken from the access log of a
@@ -1082,6 +1114,7 @@ wait_for_workloads() {
         deployment/echo-routing \
         deployment/echo-conflict deployment/echo-conflict-once \
         deployment/redis \
+        deployment/echo-priority-primary deployment/echo-priority-secondary \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -1312,6 +1345,17 @@ setup() {
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_ADMISSION_GATEWAY}" 300 || return 1
     wait_for_envoy_proxy_ready "${POC_ADMISSION_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-admission" 180 || return 1
+
+    # The HTTPRouteFilter and EnvoyExtensionPolicy cases hang on the
+    # main gateway: they only add routes and policies to it, so there
+    # is no Gateway to wait for — but their routes have to be accepted
+    # before the cases run.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-rewrite-host" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-rewrite-host-regex" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-priority" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-priority-control" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-lua-ctx" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-extproc-shadow" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -3454,6 +3498,275 @@ mtls_diagnose() {
             "https://echo-mtls.${POC_NAMESPACE}.svc.cluster.local:8443/" 2>&1 |
             grep -iE "SSL connection|subject:|issuer:|verify|error|refused|alert|HTTP/" | head -10
     fi
+}
+
+# Rewriting the Host header on the way to the backend
+# (HTTPRouteFilter.spec.urlRewrite.hostname).
+#
+# The gateway sends a different Host to the backend than the client
+# used — nginx's `proxy_set_header Host ...`. The backend reflects
+# both the Host it saw and the X-Forwarded-Host it saw, so the rewrite
+# and the `appendXForwardedHost` switch are visible.
+case_httproutefilter_rewrite_hostname() {
+    local url body host xfh
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The Host becomes the value of the x-poc-host request header.
+    gw_request "${url}/rewrite-host-header" \
+        -H "Host: original.example.com" \
+        -H "x-poc-host: rewritten.example.com" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /rewrite-host-header, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    host="$(echo_hdr_field "${body}" "host")"
+    if [ "${host}" != "rewritten.example.com" ]; then
+        echo "the backend saw the Host '${host}', expected 'rewritten.example.com'"
+        return 1
+    fi
+    # The original Host is not lost: it is in the X-Forwarded-Host.
+    xfh="$(echo_hdr_field "${body}" "xfh")"
+    if [ "${xfh}" != "original.example.com" ]; then
+        echo "the X-Forwarded-Host is '${xfh}', expected 'original.example.com'"
+        return 1
+    fi
+
+    # The same rewrite, but the original Host is not forwarded at all.
+    gw_request "${url}/rewrite-host-no-xfh" \
+        -H "Host: original.example.com" \
+        -H "x-poc-host: rewritten.example.com" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /rewrite-host-no-xfh, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    host="$(echo_hdr_field "${body}" "host")"
+    if [ "${host}" != "rewritten.example.com" ]; then
+        echo "the backend saw the Host '${host}', expected 'rewritten.example.com'"
+        return 1
+    fi
+    xfh="$(echo_hdr_field "${body}" "xfh")"
+    if [ -n "${xfh}" ]; then
+        echo "the X-Forwarded-Host is '${xfh}', expected it to be absent"
+        return 1
+    fi
+
+    # The Host is computed from the path: /tenant/acme/... becomes
+    # acme.example.internal.
+    gw_request "${url}/tenant/acme/api" -H "Host: original.example.com" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /tenant/acme/api, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    host="$(echo_hdr_field "${body}" "host")"
+    if [ "${host}" != "acme.example.internal" ]; then
+        echo "the backend saw the Host '${host}', expected 'acme.example.internal'"
+        return 1
+    fi
+    echo "the Host was rewritten (by header and by path), the original Host went into the X-Forwarded-Host"
+}
+
+# Priority-based failover between the backendRefs of one rule
+# (HTTPRouteFilter.spec.backendPriority).
+#
+# 0 is the highest priority: as long as that backend is healthy it
+# gets all the traffic; when the health check marks it unhealthy the
+# traffic moves to the backend with the next priority number.
+#
+# Two routes, the same two backends, the same priorities: the control
+# route has no health check (both are healthy → the priority 0 backend
+# serves), the other one has one (the priority 0 backend fails it →
+# the priority 1 backend serves).
+case_httproutefilter_backend_priority() {
+    local url body primary_pod i served status
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The health check is what makes the priority matter — a policy
+    # that was not accepted would leave both backends healthy and the
+    # traffic would never move.
+    status="$(backend_traffic_policy_accepted eg-poc-priority-health status)"
+    if [ "${status}" != "True" ]; then
+        echo "the policy was not accepted: $(backend_traffic_policy_accepted eg-poc-priority-health reason) — $(backend_traffic_policy_accepted eg-poc-priority-health message)"
+        return 1
+    fi
+
+    # The priority has no effect if the backends of the rule ended up
+    # in separate clusters — Envoy only fails over between the
+    # priorities of one cluster. The route says so in a condition.
+    if httproute_condition_true eg-poc-priority BackendPriority; then
+        echo "the route says the backend priority has no effect — the backends are in separate clusters"
+        return 1
+    fi
+
+    primary_pod="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-priority-primary \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+    if [ -z "${primary_pod}" ]; then
+        echo "the priority backends are not running"
+        return 1
+    fi
+
+    # Control: both backends are healthy, so the one with the lower
+    # priority number serves every request. The cluster of a new route
+    # needs a moment, so the first request is repeated.
+    for i in $(seq 1 15); do
+        gw_request "${url}/priority-control" || true
+        if [ "$REQ_CODE" = "200" ] && grep -q "${primary_pod}" <<<"$REQ_BODY"; then
+            break
+        fi
+        sleep 2
+    done
+    for i in $(seq 1 8); do
+        gw_request "${url}/priority-control" || true
+        if [ "$REQ_CODE" != "200" ]; then
+            echo "expected 200 for /priority-control, got ${REQ_CODE} ${REQ_ERROR}"
+            return 1
+        fi
+        body="$REQ_BODY"
+        if ! grep -q "${primary_pod}" <<<"${body}"; then
+            echo "the request was not served by the priority 0 backend ${primary_pod}: $(printf '%s' "${body}" | head -c 200)"
+            return 1
+        fi
+        if grep -q "backend-priority-secondary" <<<"${body}"; then
+            echo "the request went to the priority 1 backend although the priority 0 backend was healthy: $(printf '%s' "${body}" | head -c 200)"
+            return 1
+        fi
+    done
+
+    # The health check marks the priority 0 backend unhealthy — the
+    # traffic has to move to the priority 1 backend.
+    served="no"
+    body=""
+    for i in $(seq 1 30); do
+        gw_request "${url}/priority-failover" || true
+        body="$REQ_BODY"
+        if grep -q "backend-priority-secondary" <<<"${body}"; then
+            served="yes"
+            break
+        fi
+        sleep 2
+    done
+    if [ "${served}" != "yes" ]; then
+        echo "the traffic never moved to the priority 1 backend (last response: $(printf '%s' "${body}" | head -c 200))"
+        return 1
+    fi
+    if grep -q "${primary_pod}" <<<"${body}"; then
+        echo "the response mentions the unhealthy priority 0 backend too: $(printf '%s' "${body}" | head -c 200)"
+        return 1
+    fi
+    echo "the priority 0 backend served while it was healthy, the priority 1 backend took over when it was not"
+}
+
+# The Lua filter reads its parameters from the filter context
+# (EnvoyExtensionPolicy.spec.lua[].filterContext).
+#
+# The control plane puts a JSON object into the filter context of the
+# Lua filter; the script reads it with
+# `request_handle:filterContext():get("greeting")` and writes the
+# value into a header — on the request (the backend reflects it) and
+# on the response.
+case_envoyextensionpolicy_lua_filter_context() {
+    local url body headers value status
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    status="$(envoy_extension_policy_accepted eg-poc-lua-ctx status)"
+    if [ "${status}" != "True" ]; then
+        echo "the policy was not accepted: $(envoy_extension_policy_accepted eg-poc-lua-ctx reason) — $(envoy_extension_policy_accepted eg-poc-lua-ctx message)"
+        return 1
+    fi
+
+    gw_request "${url}/lua-ctx" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /lua-ctx, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    value="$(echo_hdr_field "${body}" "luactx")"
+    if [ "${value}" != "hello-from-the-control-plane" ]; then
+        echo "the backend saw '${value}', expected the value from the filter context 'hello-from-the-control-plane'"
+        return 1
+    fi
+
+    # The same value on the way out — the filter context is the same
+    # object in both directions.
+    headers="$(gw_response_headers "${url}/lua-ctx")"
+    if ! grep -qi "^x-poc-lua-ctx: hello-from-the-control-plane" <<<"${headers}"; then
+        echo "the response carries no value of the filter context: $(printf '%s' "${headers}" | head -5)"
+        return 1
+    fi
+    echo "the Lua script took its parameter from the filter context"
+}
+
+# The external processor in shadow mode
+# (EnvoyExtensionPolicy.spec.extProc[].shadowMode).
+#
+# The processor runs and sees the traffic, but its answer is ignored:
+# the header it sets on the request never reaches the backend and the
+# one it sets on the response never reaches the client.
+#
+# The route without the shadow mode uses the same processor and the
+# same policy — only the flag differs. That is what tells "the
+# processor had no effect" and "the processor never ran" apart: the
+# processor's own log has an entry for the shadow route as well.
+case_envoyextensionpolicy_extproc_shadow() {
+    local url body headers logs processed i status
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    status="$(envoy_extension_policy_accepted eg-poc-extproc-shadow status)"
+    if [ "${status}" != "True" ]; then
+        echo "the policy was not accepted: $(envoy_extension_policy_accepted eg-poc-extproc-shadow reason) — $(envoy_extension_policy_accepted eg-poc-extproc-shadow message)"
+        return 1
+    fi
+
+    # Without the shadow mode the processor's answer counts. The
+    # processor may still be recovering from the outage the fail-open
+    # case caused, so the request is repeated for a while.
+    processed="no"
+    for i in $(seq 1 15); do
+        gw_request "${url}/extproc" || true
+        if [ "$REQ_CODE" = "200" ] && grep -q "extproc=true" <<<"$REQ_BODY"; then
+            processed="yes"
+            break
+        fi
+        sleep 2
+    done
+    if [ "${processed}" != "yes" ]; then
+        echo "the external processor did not touch the request on the normal route: $(printf '%s' "$REQ_BODY" | head -1)"
+        return 1
+    fi
+
+    # In shadow mode the request is answered normally ...
+    gw_request "${url}/extproc-shadow" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for /extproc-shadow, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "backend=echo-hdr" <<<"${body}"; then
+        echo "the request did not reach the backend: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+    # ... but the processor's answer is ignored.
+    if grep -q "extproc=true" <<<"${body}"; then
+        echo "the processor's answer took effect although the route is in shadow mode: $(printf '%s' "${body}" | head -1)"
+        return 1
+    fi
+    headers="$(gw_response_headers "${url}/extproc-shadow")"
+    if grep -qi "^x-response-ext-processed" <<<"${headers}"; then
+        echo "the processor's response header reached the client although the route is in shadow mode: $(printf '%s' "${headers}" | head -5)"
+        return 1
+    fi
+
+    # The processor really ran: it logs every response it processes,
+    # and the log line carries the name of the route.
+    logs="$(kubectl -n "$POC_NAMESPACE" logs deployment/grpc-ext-proc --tail=200 2>/dev/null)"
+    if ! grep -q "eg-poc-extproc-shadow" <<<"${logs}"; then
+        echo "the processor did not log the request of the shadow route — the filter did not run"
+        printf '%s\n' "${logs}" | tail -3 | sed 's/^/    /'
+        return 1
+    fi
+    echo "the processor saw the request in shadow mode, but its answer did not take effect"
 }
 
 # ---------------------------------------------------------------------------
@@ -5711,6 +6024,10 @@ validate() {
     run_case "T89 upstream protocol (BackendTrafficPolicy)" case_backend_traffic_policy_use_client_protocol
     run_case "T90 preconnect (BackendTrafficPolicy)" case_backend_traffic_policy_preconnect
     run_case "T91 admission control (BackendTrafficPolicy)" case_backend_traffic_policy_admission_control
+    run_case "T92 rewrite hostname (HTTPRouteFilter)" case_httproutefilter_rewrite_hostname
+    run_case "T93 backend priority (HTTPRouteFilter)" case_httproutefilter_backend_priority
+    run_case "T94 Lua filter context (EnvoyExtensionPolicy)" case_envoyextensionpolicy_lua_filter_context
+    run_case "T95 extProc shadow mode (EnvoyExtensionPolicy)" case_envoyextensionpolicy_extproc_shadow
 
     echo
     echo "=========================================="
