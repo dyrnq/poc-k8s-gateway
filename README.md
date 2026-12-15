@@ -528,6 +528,11 @@ P(拒绝) = ((n_total - s) / (n_total + 1)) ^ (1 / aggression)
 这个记号 —— 两类 503 就分开了。再加上过滤器自己的计数器
 `admission_control.rq_rejected` 作证。
 
+这个过滤器的计数器**前缀跟别的过滤器不一样**：Envoy Gateway 给它的是**策略所在
+cluster 的名字**（`cluster.httproute/<ns>/<route>/rule/<i>.admission_control.*`），
+而不是别的过滤器用的 listener 名（`http.<listener>.`）—— 按 listener 的名字去找
+这个计数器，永远是 0。
+
 还有一处：**成功率和失败是按工作线程分别算的**。线程越多，每个线程的历史越
 浅，拒绝来得越慢。所以这个 Gateway 也是 1 工作线程。
 
@@ -1225,7 +1230,9 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     看线程数（T90、T91）。
 29. **后端也返 503 时，怎么知道这个 503 是谁写的**。准入控制拒掉的请求和后端
     自己的 503 在状态码上分不开 —— 得靠后端响应体里的记号，再加上过滤器自己
-    的计数器 `admission_control.rq_rejected`（T91）。
+    的计数器 `admission_control.rq_rejected`。注意这个计数器的 stat prefix 是
+    **cluster 的名字**，不是 listener 的名字 —— 按 listener 去找，读出来永远是 0
+    （T91）。
 30. **策略没被接受的话，什么都不会发生**。`BackendTrafficPolicy` 被拒
     （`Accepted=False`）时它根本进不了数据面，两条路由的行为就一模一样，看起来
     像"这个设置没用"。所以这四个用例都先查策略的状态（T88–T91）。

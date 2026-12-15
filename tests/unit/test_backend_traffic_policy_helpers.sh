@@ -98,6 +98,22 @@ echo "Accepted" > "${FAKE_DIR}/btp_value"
 check "the reason of an accepted policy" "Accepted" \
     "$(backend_traffic_policy_accepted eg-poc-routing-service reason)"
 
+echo "== the counter of the admission control filter =="
+# The filter does not use the listener as its stat prefix: Envoy
+# Gateway gives it the name of the cluster the policy belongs to.
+adm="cluster.httproute/eg-poc/eg-poc-admission/rule/0.admission_control.rq_failure: 5
+cluster.httproute/eg-poc/eg-poc-admission/rule/0.admission_control.rq_rejected: 15
+cluster.httproute/eg-poc/eg-poc-admission/rule/0.admission_control.rq_success: 0"
+
+check "the rejections the filter counted" "15" \
+    "$(admission_control_stat "${adm}" "eg-poc-admission" "rq_rejected")"
+check "the failures the filter counted" "5" \
+    "$(admission_control_stat "${adm}" "eg-poc-admission" "rq_failure")"
+check "the successes the filter counted" "0" \
+    "$(admission_control_stat "${adm}" "eg-poc-admission" "rq_success")"
+check "a route without the filter reports zero" "0" \
+    "$(admission_control_stat "${adm}" "eg-poc-nothing" "rq_rejected")"
+
 echo
 if [ "$fail" -eq 0 ]; then
     echo "BackendTrafficPolicy helpers: ALL TESTS PASSED"

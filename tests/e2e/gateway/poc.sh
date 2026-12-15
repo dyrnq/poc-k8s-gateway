@@ -546,6 +546,23 @@ route_cluster_stat() {
     printf '%s' "${value:-0}"
 }
 
+# A counter of the admission control filter, taken from a stats
+# output.
+#
+# Envoy Gateway gives the filter a stat prefix of its own: the name of
+# the cluster the policy belongs to. The counters therefore look like
+# "cluster.httproute/<namespace>/<route>/rule/<index>.admission_control.*"
+# — not like the "http.<listener>." prefix the other filters use.
+#
+# Usage: admission_control_stat <stats-output> <route-name> <counter>
+admission_control_stat() {
+    local out="$1" route="$2" name="$3" value
+    value="$(printf '%s\n' "${out}" |
+        grep -E "^cluster\..*/${route}/.*\.admission_control\.${name}:" |
+        head -1 | awk -F': ' '{print $NF}')"
+    printf '%s' "${value:-0}"
+}
+
 # Read a path from the admin endpoint of *every* proxy pod.
 #
 # The proxy fleet has more than one replica and a request is served by
@@ -2833,7 +2850,7 @@ case_backend_traffic_policy_preconnect() {
 # with the body "backend-5xx". That mark tells the two kinds of 503
 # apart: the one the backend wrote and the one the gateway wrote.
 case_backend_traffic_policy_admission_control() {
-    local url out status total_503 backend_503 rejected rq_rejected
+    local url out status stats total_503 backend_503 rejected rq_rejected
 
     url="$(gateway_service_url_for "${POC_ADMISSION_GATEWAY}" "${POC_ADMISSION_PORT}")" || {
         echo "gateway service not found"
@@ -2871,14 +2888,12 @@ case_backend_traffic_policy_admission_control() {
     fi
 
     # The filter's own counter is the proof.
-    rq_rejected="$(stat_value_of_listener \
-        "$(envoy_admin_all_pods "/stats?filter=admission_control" \
-            "admission_control\." "${POC_ADMISSION_GATEWAY}")" \
-        "${POC_ADMISSION_PORT}" "admission_control.rq_rejected")"
+    stats="$(envoy_admin_all_pods "/stats?filter=admission_control" \
+        "admission_control\." "${POC_ADMISSION_GATEWAY}")"
+    rq_rejected="$(admission_control_stat "${stats}" "eg-poc-admission" "rq_rejected")"
     if [ "${rq_rejected}" -lt 1 ]; then
         echo "the admission control filter did not count a single rejection"
-        envoy_admin_all_pods "/stats?filter=admission_control" \
-            "admission_control\." "${POC_ADMISSION_GATEWAY}" | sed 's/^/    /'
+        printf '%s\n' "${stats}" | sed 's/^/    /'
         return 1
     fi
 
