@@ -163,6 +163,21 @@ check "the longer name is found" "other.example.com" \
 echo "== an empty answer =="
 check "no field in an empty body" "" "$(echo_hdr_field "" "host")"
 
+echo "== the host of a URL =="
+# The Host header of the request is the host of the URL — without the
+# port, and without the path. Envoy's automatic SNI (the SNI of a
+# backend that has no SNI of its own) is that host.
+check "a URL without a port" "eg-poc-abc.eg-poc.svc.cluster.local" \
+    "$(url_host "http://eg-poc-abc.eg-poc.svc.cluster.local")"
+check "a URL with a port" "eg-poc-abc.eg-poc.svc.cluster.local" \
+    "$(url_host "http://eg-poc-abc.eg-poc.svc.cluster.local:8109")"
+check "a URL with a path" "eg-poc-abc.eg-poc.svc.cluster.local" \
+    "$(url_host "http://eg-poc-abc.eg-poc.svc.cluster.local/k8ssvc")"
+check "a URL with a port and a path" "eg-poc-abc.eg-poc.svc.cluster.local" \
+    "$(url_host "http://eg-poc-abc.eg-poc.svc.cluster.local:8109/k8ssvc")"
+check "an https URL" "eg-poc-abc.eg-poc.svc.cluster.local" \
+    "$(url_host "https://eg-poc-abc.eg-poc.svc.cluster.local")"
+
 echo
 if [ "$fail" -eq 0 ]; then
     echo "poc.sh request helpers: ALL TESTS PASSED"

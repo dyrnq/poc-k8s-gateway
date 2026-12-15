@@ -438,6 +438,71 @@ check "no cluster for an address that is not there" "0" \
 check "no cluster in an empty dump" "0" \
     "$(cluster_count_for_address '{"configs":[]}' "10.42.0.5")"
 
+echo "== the endpoints of the clusters that point at a backend =="
+# The hostname of an endpoint is what the automatic SNI follows. It is
+# empty for an endpoint that is only an IP address — the endpoint of a
+# Service is a Pod IP — and set for an endpoint that has one.
+cat > "${FAKE_DIR}/endpoints.json" <<'JSON'
+{
+  "configs": [
+    {
+      "@type": "type.googleapis.com/envoy.admin.v3.EndpointsConfigDump",
+      "dynamic_endpoint_configs": [
+        {
+          "endpoint_config": {
+            "cluster_name": "httproute/eg-poc/eg-poc-k8ssvc/rule/0",
+            "endpoints": [
+              {
+                "lb_endpoints": [
+                  {
+                    "endpoint": {
+                      "address": {
+                        "socket_address": {"address": "10.42.0.5", "port_value": 8443}
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "endpoint_config": {
+            "cluster_name": "httproute/eg-poc/eg-poc-dns/rule/0",
+            "endpoints": [
+              {
+                "lb_endpoints": [
+                  {
+                    "endpoint": {
+                      "hostname": "echo-sni.eg-poc.svc.cluster.local",
+                      "address": {
+                        "socket_address": {"address": "10.42.0.9", "port_value": 8443}
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
+JSON
+
+endpoints="$(cat "${FAKE_DIR}/endpoints.json")"
+check "the endpoint of a Pod IP has no hostname" \
+    "httproute/eg-poc/eg-poc-k8ssvc/rule/0 10.42.0.5:8443 hostname=" \
+    "$(cluster_endpoints_for_address "${endpoints}" "10.42.0.5")"
+check "the endpoint with a hostname reports it" \
+    "httproute/eg-poc/eg-poc-dns/rule/0 10.42.0.9:8443 hostname=echo-sni.eg-poc.svc.cluster.local" \
+    "$(cluster_endpoints_for_address "${endpoints}" "10.42.0.9")"
+check "no endpoint for an address that is not there" "" \
+    "$(cluster_endpoints_for_address "${endpoints}" "10.42.0.99")"
+check "no endpoint in an empty dump" "" \
+    "$(cluster_endpoints_for_address '{"configs":[]}' "10.42.0.5")"
+
 echo "== the route configurations in the data plane =="
 # Envoy Gateway names a route configuration after the Gateway and the
 # listener it belongs to ("<namespace>/<gateway>/<listener>"), while

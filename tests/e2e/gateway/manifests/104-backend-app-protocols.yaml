@@ -1,0 +1,154 @@
+# The protocol the gateway speaks to the backend.
+#
+# `Backend.spec.appProtocols` says which application protocol the
+# backend speaks. The values are the ones of the Backend CRD:
+#
+#   gateway.envoyproxy.io/h2c   HTTP/2 cleartext
+#   gateway.envoyproxy.io/ws    WebSocket over HTTP/1.1
+#   gateway.envoyproxy.io/wss   WebSocket over TLS
+#
+# The Kubernetes convention ("kubernetes.io/h2c", "kubernetes.io/ws")
+# is understood as well — but on a **Service port**, not on a Backend.
+#
+# The rule from the manual: *the `appProtocols` of the Backend take
+# precedence over the `appProtocol` of the Service port*. So the two
+# have to be told apart, and this case does that with three routes
+# over two Services:
+#
+#   /appproto-h2c       a Backend that says h2c, on a Service whose
+#                       port says "ws" → the Backend wins → the
+#                       backend sees an HTTP/2 request
+#   /appproto-ws        a Backend that says nothing, on the same
+#                       Service → the Service wins → the backend sees
+#                       an HTTP/1.1 request
+#   /appproto-service   a Backend that says nothing, on a Service
+#                       whose port says "h2c" → the Service wins → the
+#                       backend sees an HTTP/2 request
+#
+# The backend is the conformance echo image of the client-protocol
+# case (T89): it serves HTTP/1.1 on port 3000 and **h2c on port
+# 3001**, and the h2c handler answers a request that is not h2c with
+# "400 Expected h2c request". So the protocol it saw is not a guess:
+# the h2c port answers 200 and reports the protocol, and an HTTP/1.1
+# request to the same port is turned away.
+#
+# The Deployment of that case is reused (no second copy of it): the
+# Services below select its Pods.
+---
+# The Service of the routes that use the h2c port, but says that the
+# backend is a WebSocket one — that is, that the upstream connection
+# is HTTP/1.1. The Backend's own appProtocols have to win over it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-appproto
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-h2c
+  ports:
+    - name: h2c
+      port: 3001
+      targetPort: 3001
+      # "This backend speaks WebSocket" — Envoy Gateway reads that as
+      # "the upstream connection is HTTP/1.1".
+      appProtocol: kubernetes.io/ws
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-appproto-h2c
+  namespace: eg-poc
+spec:
+  type: KubernetesService
+  kubernetesService:
+    name: echo-appproto
+    port: 3001
+  # The protocol of the backend — it wins over the appProtocol of the
+  # Service port.
+  appProtocols:
+    - gateway.envoyproxy.io/h2c
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-appproto-plain
+  namespace: eg-poc
+spec:
+  type: KubernetesService
+  kubernetesService:
+    name: echo-appproto
+    port: 3001
+  # Nothing here: the appProtocol of the Service port decides.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-appproto-service
+  namespace: eg-poc
+spec:
+  type: KubernetesService
+  kubernetesService:
+    name: echo-h2c
+    port: 3001
+  # Nothing here either: the Service of this one says "h2c".
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-appproto-h2c
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /appproto-h2c
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-appproto-h2c
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-appproto-ws
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /appproto-ws
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-appproto-plain
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-appproto-service
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /appproto-service
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-appproto-service

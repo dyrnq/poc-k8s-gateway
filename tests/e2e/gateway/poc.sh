@@ -175,6 +175,11 @@ POC_SNI_NAME="${POC_SNI_NAME:-poc-sni.example.com}"
 # label the policy selects by.
 POC_SELECTOR_GATEWAY="${POC_SELECTOR_GATEWAY:-eg-poc-selector}"
 POC_SELECTOR_PORT="${POC_SELECTOR_PORT:-8108}"
+# The policy merge case: a policy that hangs on a Gateway reaches
+# every route of that Gateway, so it needs a Gateway of its own —
+# otherwise it would change the answers of all the other cases.
+POC_MERGE_GATEWAY="${POC_MERGE_GATEWAY:-eg-poc-merge}"
+POC_MERGE_PORT="${POC_MERGE_PORT:-8109}"
 # How often the access-log helper looks for the entry of a request
 # before it gives up. The log of the proxy is buffered, so the entry
 # may take a moment to show up.
@@ -1342,6 +1347,21 @@ gatewayclass_service_url_for() {
     fi
 }
 
+# The host of a URL: what the client puts in its Host header.
+#
+# The port is not part of it — a URL without a port sends no port in
+# the Host header, and Envoy takes the host of the authority
+# ("<host>:<port>") for the SNI it derives from that header.
+#
+# Usage: url_host <url>
+url_host() {
+    local url="$1" host
+    host="${url#*://}"
+    host="${host%%/*}"
+    host="${host%%:*}"
+    printf '%s' "${host}"
+}
+
 # The state of a listener: "accepted", "rejected", "pending" or
 # "unknown".
 #
@@ -1404,6 +1424,69 @@ cluster_count_for_address() {
           | select([ .endpoints[]?.lb_endpoints[]? | .endpoint.address.socket_address.address ]
                    | index($a) != null)
           | .cluster_name ] | length' 2>/dev/null
+}
+
+# The endpoints of the clusters that send their traffic to an address,
+# with the hostname of every one of them.
+#
+# The hostname of an endpoint is what the automatic SNI follows
+# (`auto_host_sni`): it is the hostname of the DNS name of a DNS
+# cluster, and the hostname of the endpoint of an EDS cluster — which
+# is empty for an endpoint that is only an IP address.
+#
+# Every line is "<cluster> <address>:<port> hostname=<hostname>".
+#
+# Usage: cluster_endpoints_for_address <config-dump> <address>
+cluster_endpoints_for_address() {
+    local dump="$1" address="$2"
+    printf '%s' "${dump}" | jq -r --arg a "${address}" '
+        [ .configs[]
+          | select(."@type" | test("EndpointsConfigDump"))
+          | .dynamic_endpoint_configs[]?.endpoint_config
+          | select([ .endpoints[]?.lb_endpoints[]? | .endpoint.address.socket_address.address ]
+                   | index($a) != null)
+          | .cluster_name as $c
+          | .endpoints[]?.lb_endpoints[]?
+          | select(.endpoint.address.socket_address.address == $a)
+          | "\($c) \(.endpoint.address.socket_address.address):\(.endpoint.address.socket_address.port_value) hostname=\(.endpoint.hostname // "")" ]
+        | .[]' 2>/dev/null
+}
+
+# The status of a condition of a SecurityPolicy.
+#
+# The conditions of a policy live under its ancestors — one entry per
+# Gateway (or route) the policy hangs on. The condition that is asked
+# for is the one of the first ancestor.
+#
+# Usage: security_policy_condition <policy> <type> [status|reason|message]
+security_policy_condition() {
+    local name="$1" type="$2" field="${3:-status}"
+    kubectl -n "$POC_NAMESPACE" get securitypolicy "${name}" \
+        -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"${type}\")].${field}}" \
+        2>/dev/null
+}
+
+# Wait until a SecurityPolicy carries a condition of the given type.
+#
+# The status of a policy is written in the same pass as the status of
+# the routes, but in a write of its own — so the condition of a policy
+# can be a moment behind the route that carries it. The wait takes
+# that race out of the cases that read the status.
+#
+# Usage: wait_for_policy_condition <policy> <type> <status> [timeout]
+wait_for_policy_condition() {
+    local name="$1" type="$2" want="$3" timeout="${4:-60}"
+    wait_until "$timeout" "SecurityPolicy/${name} ${type}=${want}" \
+        _policy_condition_is "$name" "$type" "$want"
+}
+
+# The condition of a policy has the wanted status.
+#
+# Usage: _policy_condition_is <policy> <type> <status>
+_policy_condition_is() {
+    local name="$1" type="$2" want="$3" got
+    got="$(security_policy_condition "$name" "$type" status)"
+    [ "${got}" = "${want}" ]
 }
 
 # Do the shutdown settings of the EnvoyProxy reach the proxy?
@@ -1703,6 +1786,21 @@ setup() {
     wait_for_envoy_proxy_ready "${POC_SELECTOR_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-selector-selected" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-selector-other" 180 || return 1
+
+    # The Backend and the policy merge cases: the routes of the
+    # Backend cases hang on the main gateway, the merge case has a
+    # Gateway of its own (its policy reaches every route of it).
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-k8ssvc" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-fqdn-endpoint" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-appproto-h2c" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-appproto-ws" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-appproto-service" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_MERGE_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_MERGE_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-parent" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-strategic" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-json" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-plain" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -4751,6 +4849,337 @@ case_policy_target_selectors() {
     echo "the four policies took effect on the labelled route and on the other one they did not"
 }
 
+# The endpoints of a Backend that points at a Service, and the SNI
+# that follows the endpoint's hostname.
+#
+# A Backend of the type "KubernetesService" takes its endpoints from
+# the EndpointSlices of the Service: they are the **Pod IPs**, and they
+# carry **no hostname** — the hostname of the EndpointSlice (the name
+# of the Pod) is not passed on. The SNI that follows the endpoint's
+# hostname therefore has no name to follow.
+#
+# The API server knows that and refuses the combination outright
+# ("KubernetesService type cannot use autoSNIFromEndpointHostname") —
+# the case asks it about that.
+#
+# What is left is Envoy's own automatic SNI: with a TLS backend that
+# has no SNI of its own, Envoy Gateway sets `auto_sni` on the cluster,
+# and Envoy then uses the **Host header of the request** — the name
+# the client used to reach the gateway — as the SNI. So the name in
+# the handshake is neither the Service's DNS name nor the Pod's name,
+# but the name of the gateway.
+#
+# The counterpart is the FQDN endpoint: its hostname is the Service's
+# DNS name, and that is what the SNI becomes.
+#
+# The two routes differ in nothing but the kind of the endpoint, and
+# the backend reports the SNI it was given.
+case_backend_kubernetes_service() {
+    local url sni endpoint pod_ip dump endpoints line host refusal
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    endpoint="echo-sni.${POC_NAMESPACE}.svc.cluster.local"
+    # The Host of the request: what Envoy's automatic SNI uses.
+    host="$(url_host "${url}")"
+
+    # 1. the route over the Service: the request works, and the name in
+    #    the handshake is the Host of the request
+    gw_request "${url}/k8ssvc" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 from the backend behind the Service, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    sni="$(echo_hdr_field "$REQ_BODY" sni)"
+    if [ "$sni" = "$endpoint" ]; then
+        echo "the backend saw the SNI '${sni}' — the Service's DNS name is not the endpoint's hostname"
+        return 1
+    fi
+    if [ "$sni" != "$host" ]; then
+        echo "the backend saw the SNI '${sni}', expected the Host of the request '${host}'"
+        return 1
+    fi
+
+    # 2. the route over the FQDN: the SNI is the Service's DNS name
+    gw_request "${url}/fqdn-endpoint" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 from the backend behind the FQDN, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    sni="$(echo_hdr_field "$REQ_BODY" sni)"
+    if [ "$sni" != "$endpoint" ]; then
+        echo "the backend saw the SNI '${sni}', expected the endpoint's hostname '${endpoint}'"
+        return 1
+    fi
+
+    # 3. the config dump says the same thing: the endpoint of the
+    #    Service is the Pod IP, and it has no hostname
+    pod_ip="$(kubectl -n "$POC_NAMESPACE" get pod -l app=echo-sni \
+        -o jsonpath='{.items[0].status.podIP}' 2>/dev/null)"
+    if [ -z "$pod_ip" ]; then
+        echo "the Pod of the backend was not found"
+        return 1
+    fi
+    dump="$(envoy_admin_fetch "/config_dump?include_eds" "${POC_GATEWAY}")" || {
+        echo "no config dump for ${POC_GATEWAY}"
+        return 1
+    }
+    endpoints="$(cluster_endpoints_for_address "${dump}" "${pod_ip}")"
+    if [ -z "${endpoints}" ]; then
+        echo "the Pod ${pod_ip} is not an endpoint of any cluster"
+        return 1
+    fi
+    while read -r line; do
+        [ -n "$line" ] || continue
+        # The cluster of the FQDN route is a DNS cluster: its endpoints
+        # are resolved by Envoy, so they are not in the dump at all.
+        case "$line" in
+            *eg-poc-k8ssvc*) ;;
+            *)
+                echo "the endpoint ${pod_ip} belongs to an unexpected cluster: ${line}"
+                return 1
+                ;;
+        esac
+        # The hostname of the endpoint is empty — that is what leaves
+        # the automatic SNI without a name to follow.
+        if [ -n "${line##*hostname=}" ]; then
+            echo "the endpoint ${pod_ip} has a hostname: ${line}"
+            return 1
+        fi
+    done <<<"${endpoints}"
+
+    # 4. and the API server refuses the combination that would have
+    #    asked for it: a Backend of the type KubernetesService cannot
+    #    use autoSNIFromEndpointHostname
+    refusal="$(kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-k8ssvc-autosni
+  namespace: ${POC_NAMESPACE}
+spec:
+  type: KubernetesService
+  kubernetesService:
+    name: echo-sni
+    port: 8443
+  tls:
+    autoSNIFromEndpointHostname: true
+    insecureSkipVerify: true
+EOF
+)"
+    if [ "$?" -eq 0 ]; then
+        echo "the API server accepted a Backend that asks for the automatic SNI"
+        return 1
+    fi
+    if ! grep -q "KubernetesService type cannot use autoSNIFromEndpointHostname" <<<"${refusal}"; then
+        echo "the API server refused the Backend for another reason: ${refusal}"
+        return 1
+    fi
+    echo "the endpoint of the Service is the Pod IP without a hostname, the SNI was the Host of the request"
+}
+
+# The protocol the gateway speaks to the backend.
+#
+# `Backend.spec.appProtocols` declares the protocol of the backend —
+# and it wins over the appProtocol of the Service port. The backend
+# (the conformance echo image) reports the protocol it saw, and its
+# h2c port turns away a request that is not h2c.
+case_backend_app_protocols() {
+    local url
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # 1. the Backend says h2c, the Service port says ws → the Backend
+    #    wins → the upstream connection is HTTP/2
+    gw_request "${url}/appproto-h2c" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 from the h2c backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "HTTP/2.0" <<<"${REQ_BODY}"; then
+        echo "the backend did not see an HTTP/2 request: ${REQ_BODY}"
+        return 1
+    fi
+
+    # 2. the Backend says nothing, the Service port says ws → the
+    #    Service wins → the upstream connection is HTTP/1.1 — and the
+    #    h2c port of the backend turns such a request away
+    gw_request "${url}/appproto-ws" || true
+    if [ "$REQ_CODE" != "400" ]; then
+        echo "expected 400 from the h2c backend (the upstream spoke HTTP/1.1), got ${REQ_CODE}"
+        return 1
+    fi
+    if ! grep -q "Expected h2c request" <<<"${REQ_BODY}"; then
+        echo "unexpected answer from the backend: ${REQ_BODY}"
+        return 1
+    fi
+
+    # 3. the Backend says nothing, the Service port says h2c → the
+    #    Service wins → the upstream connection is HTTP/2
+    gw_request "${url}/appproto-service" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 from the h2c backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "HTTP/2.0" <<<"${REQ_BODY}"; then
+        echo "the backend did not see an HTTP/2 request: ${REQ_BODY}"
+        return 1
+    fi
+    echo "the Backend's appProtocols won over the appProtocol of the Service port"
+}
+
+# Merging a route's SecurityPolicy into the one of its Gateway.
+#
+# The policy of the Gateway has an origin, the policies of the routes
+# have the methods. A merged route has both of them; a route whose
+# policy has no mergeType has only its own — the policy of the Gateway
+# is simply not applied to it.
+#
+# The merge is done field by field: what the route's policy does not
+# mention is taken from the parent's policy, and what it does mention
+# wins. A *list* is not merged but replaced — the CRD has no merge
+# strategy for the lists of the policy — so the methods of the route's
+# policy replace the methods of the parent's policy.
+case_securitypolicy_merge_type() {
+    local url headers merge origin replace_out gateway_out parent_message
+    url="$(gateway_service_url_for "${POC_MERGE_GATEWAY}" "${POC_MERGE_PORT}")" || {
+        echo "the service of ${POC_MERGE_GATEWAY} not found"
+        return 1
+    }
+    origin="https://parent.example.com"
+
+    # 1. the route without a policy of its own: the policy of the
+    #    Gateway alone — its origin and its methods
+    headers="$(gw_response_headers "${url}/t105/parent" -X OPTIONS \
+        -H "Origin: ${origin}" \
+        -H "Access-Control-Request-Method: GET")"
+    if ! grep -qi "^access-control-allow-origin: ${origin}" <<<"$headers"; then
+        echo "the route of the Gateway's policy got no CORS headers: $(head -1 <<<"$headers")"
+        return 1
+    fi
+    if grep -qi '^access-control-allow-methods:.*POST' <<<"$headers"; then
+        echo "the route of the Gateway's policy allows POST — the methods of a route's policy leaked into it"
+        return 1
+    fi
+
+    # 2. the routes whose policy is merged into the one of the Gateway:
+    #    the origin of the parent **and** the methods of the child
+    for merge in strategic json; do
+        headers="$(gw_response_headers "${url}/t105/${merge}" -X OPTIONS \
+            -H "Origin: ${origin}" \
+            -H "Access-Control-Request-Method: POST")"
+        if ! grep -qi "^access-control-allow-origin: ${origin}" <<<"$headers"; then
+            echo "the ${merge} route got no origin of the parent's policy: $(head -1 <<<"$headers")"
+            return 1
+        fi
+        if ! grep -qi '^access-control-allow-methods:.*POST' <<<"$headers"; then
+            echo "the ${merge} route got no methods of its own policy"
+            return 1
+        fi
+    done
+
+    # 3. the route whose policy has no mergeType: it *replaces* the
+    #    policy of the Gateway, so the origin of the parent is gone —
+    #    and no origin matches the request any more, so the CORS
+    #    filter answers the preflight without an allowed origin (it
+    #    still answers it: the methods are the ones of the route's own
+    #    policy)
+    headers="$(gw_response_headers "${url}/t105/plain" -X OPTIONS \
+        -H "Origin: ${origin}" \
+        -H "Access-Control-Request-Method: POST")"
+    if grep -qi '^access-control-allow-origin:' <<<"$headers"; then
+        echo "the route without a mergeType got the origin of the Gateway's policy"
+        return 1
+    fi
+    if ! grep -qi '^access-control-allow-methods:.*POST' <<<"$headers"; then
+        echo "the route without a mergeType got no methods of its own policy"
+        return 1
+    fi
+
+    # 4. the statuses say the same: the policies that were merged say
+    #    so, the one that was not does not
+    for merge in strategic json; do
+        if ! wait_for_policy_condition "eg-poc-merge-${merge}" Merged True 60; then
+            echo "the ${merge} policy was not reported as merged"
+            return 1
+        fi
+        if ! grep -q "eg-poc-merge-parent" \
+            <<<"$(security_policy_condition "eg-poc-merge-${merge}" Merged message)"; then
+            echo "the ${merge} policy does not name the policy it was merged into"
+            return 1
+        fi
+    done
+    if ! wait_for_policy_condition eg-poc-merge-parent Merged True 60; then
+        echo "the Gateway's policy was not reported as merged into"
+        return 1
+    fi
+    parent_message="$(security_policy_condition eg-poc-merge-parent Merged message)"
+    for merge in strategic json; do
+        if ! grep -q "eg-poc-merge-${merge}" <<<"${parent_message}"; then
+            echo "the Gateway's policy does not name the ${merge} route: ${parent_message}"
+            return 1
+        fi
+    done
+    if [ -n "$(security_policy_condition eg-poc-merge-plain Merged status)" ]; then
+        echo "the policy without a mergeType was reported as merged"
+        return 1
+    fi
+
+    # 5. `Replace` is not a valid merge type: the API server says so
+    replace_out="$(kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-merge-replace
+  namespace: ${POC_NAMESPACE}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-merge-plain
+  mergeType: Replace
+  cors:
+    allowMethods:
+      - GET
+EOF
+)"
+    if [ "$?" -eq 0 ]; then
+        echo "the API server accepted a SecurityPolicy with mergeType: Replace"
+        return 1
+    fi
+    if ! grep -q "Replace is not a valid MergeType" <<<"${replace_out}"; then
+        echo "the API server refused the policy for another reason: ${replace_out}"
+        return 1
+    fi
+
+    # 6. and `mergeType` may only be written on a policy that targets a
+    #    route — the one that targets the Gateway is the *parent*, and
+    #    it is merged *into*
+    gateway_out="$(kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-merge-gateway-merge
+  namespace: ${POC_NAMESPACE}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-merge
+  mergeType: StrategicMerge
+  cors:
+    allowMethods:
+      - GET
+EOF
+)"
+    if [ "$?" -eq 0 ]; then
+        echo "the API server accepted a mergeType on a policy that targets a Gateway"
+        return 1
+    fi
+    if ! grep -q "mergeType can only be used with xRoute targets" <<<"${gateway_out}"; then
+        echo "the API server refused the policy for another reason: ${gateway_out}"
+        return 1
+    fi
+    echo "the two policies were merged field by field, the one without a mergeType replaced the other"
+}
+
 # ---------------------------------------------------------------------------
 # L4 (TCP) cases
 # ---------------------------------------------------------------------------
@@ -7063,6 +7492,9 @@ validate() {
     run_case "T100 CORS credentials, exposed headers and origin regex (SecurityPolicy)" case_cors_more
     run_case "T101 extAuth without the auth service (failOpen)" case_ext_auth_fail_open
     run_case "T102 policies attached by label (targetSelectors)" case_policy_target_selectors
+    run_case "T103 a Backend that points at a Service (KubernetesService)" case_backend_kubernetes_service
+    run_case "T104 the protocol of the backend (appProtocols)" case_backend_app_protocols
+    run_case "T105 merging a route's policy into the one of its Gateway (mergeType)" case_securitypolicy_merge_type
 
     echo
     echo "=========================================="
