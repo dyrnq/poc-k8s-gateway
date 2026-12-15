@@ -309,6 +309,23 @@ stat_value() {
     printf '%s' "${value:-0}"
 }
 
+# The value of a counter of the HTTP listener on a port.
+#
+# Envoy keeps the counters of a connection manager under the name of
+# its listener — the protocol and the port — and the admin and the
+# readiness listeners keep counters of their own. A lookup that does
+# not name the listener reads the wrong one: the admin listener comes
+# first, so `stat_value` finds its counter and not the one of the
+# Gateway.
+#
+# Usage: stat_value_of_listener <stats-output> <port> <counter>
+stat_value_of_listener() {
+    local out="$1" port="$2" name="$3" value
+    value="$(printf '%s\n' "${out}" | grep -E "^http\.http-${port}\.${name}:" | head -1 |
+        awk -F': ' '{print $NF}')"
+    printf '%s' "${value:-0}"
+}
+
 # A raw request that is written by hand, with the time the answer took.
 #
 # The request can stop halfway: the headers say there are 100 bytes of
@@ -2051,9 +2068,13 @@ case_client_traffic_policy_headers() {
 # write it by hand and stop in the middle.
 #
 # Which timer fired is told by Envoy's own counters:
-# downstream_rq_header_timeout and downstream_rq_timeout.
+# downstream_rq_header_timeout and downstream_rq_timeout. They live
+# under the name of the listener — http.<protocol>-<port> — and the
+# admin and the readiness listeners keep counters of the same kind,
+# so the lookup has to name the listener.
 case_client_traffic_policy_timeout() {
     local url host port out before after
+    local hdr_before rq_before hdr_after rq_after
 
     url="$(gateway_service_url_for "${POC_CTIMEOUT_GATEWAY}" "${POC_CTIMEOUT_PORT}")" || {
         echo "gateway service not found"
@@ -2072,6 +2093,10 @@ case_client_traffic_policy_timeout() {
 
     before="$(envoy_admin_all_pods "/stats?filter=downstream_rq_(header_)?timeout" \
         "downstream_rq_(header_)?timeout" "${POC_CTIMEOUT_GATEWAY}")"
+    hdr_before="$(stat_value_of_listener "${before}" "${POC_CTIMEOUT_PORT}" \
+        downstream_rq_header_timeout)"
+    rq_before="$(stat_value_of_listener "${before}" "${POC_CTIMEOUT_PORT}" \
+        downstream_rq_timeout)"
 
     # The headers timer: the client writes the request line and one
     # header, and then stops. The gateway gives up after two seconds
@@ -2090,16 +2115,18 @@ case_client_traffic_policy_timeout() {
     fi
     after="$(envoy_admin_all_pods "/stats?filter=downstream_rq_(header_)?timeout" \
         "downstream_rq_(header_)?timeout" "${POC_CTIMEOUT_GATEWAY}")"
-    if [ "$(stat_value "${after}" downstream_rq_header_timeout)" -le \
-         "$(stat_value "${before}" downstream_rq_header_timeout)" ]; then
+    hdr_after="$(stat_value_of_listener "${after}" "${POC_CTIMEOUT_PORT}" \
+        downstream_rq_header_timeout)"
+    rq_after="$(stat_value_of_listener "${after}" "${POC_CTIMEOUT_PORT}" \
+        downstream_rq_timeout)"
+    if [ "${hdr_after}" -le "${hdr_before}" ]; then
         echo "the headers timer did not fire:"
         printf '%s\n' "${after}" | sed 's/^/  /'
         return 1
     fi
     # The request timer allows ten seconds — the answer above came
     # after two, so it cannot be that one.
-    if [ "$(stat_value "${after}" downstream_rq_timeout)" -ne \
-         "$(stat_value "${before}" downstream_rq_timeout)" ]; then
+    if [ "${rq_after}" -ne "${rq_before}" ]; then
         echo "the request timer fired although the headers were missing:"
         printf '%s\n' "${after}" | sed 's/^/  /'
         return 1
@@ -2107,6 +2134,10 @@ case_client_traffic_policy_timeout() {
 
     before="$(envoy_admin_all_pods "/stats?filter=downstream_rq_(header_)?timeout" \
         "downstream_rq_(header_)?timeout" "${POC_CTIMEOUT_GATEWAY}")"
+    hdr_before="$(stat_value_of_listener "${before}" "${POC_CTIMEOUT_PORT}" \
+        downstream_rq_header_timeout)"
+    rq_before="$(stat_value_of_listener "${before}" "${POC_CTIMEOUT_PORT}" \
+        downstream_rq_timeout)"
 
     # The request timer: the headers are complete, the body is not.
     # The headers timer is disarmed as soon as the headers are done,
@@ -2134,16 +2165,18 @@ case_client_traffic_policy_timeout() {
     fi
     after="$(envoy_admin_all_pods "/stats?filter=downstream_rq_(header_)?timeout" \
         "downstream_rq_(header_)?timeout" "${POC_CTIMEOUT_GATEWAY}")"
-    if [ "$(stat_value "${after}" downstream_rq_timeout)" -le \
-         "$(stat_value "${before}" downstream_rq_timeout)" ]; then
+    hdr_after="$(stat_value_of_listener "${after}" "${POC_CTIMEOUT_PORT}" \
+        downstream_rq_header_timeout)"
+    rq_after="$(stat_value_of_listener "${after}" "${POC_CTIMEOUT_PORT}" \
+        downstream_rq_timeout)"
+    if [ "${rq_after}" -le "${rq_before}" ]; then
         echo "the request timer did not fire:"
         printf '%s\n' "${after}" | sed 's/^/  /'
         return 1
     fi
     # The headers of this request arrived in time, so the headers
     # timer must not have moved.
-    if [ "$(stat_value "${after}" downstream_rq_header_timeout)" -ne \
-         "$(stat_value "${before}" downstream_rq_header_timeout)" ]; then
+    if [ "${hdr_after}" -ne "${hdr_before}" ]; then
         echo "the headers timer fired although the headers arrived:"
         printf '%s\n' "${after}" | sed 's/^/  /'
         return 1
