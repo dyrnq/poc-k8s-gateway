@@ -1,0 +1,161 @@
+# The `:scheme` of a request — `ClientTrafficPolicy.spec.scheme`.
+#
+# The `:scheme` pseudo-header says which protocol the client used:
+# "http" or "https". Envoy Gateway can either pass it on unchanged
+# (Preserve, the default) or replace it with the transport protocol of
+# the *upstream* connection (MatchBackend) — which is "https" when the
+# backend is reached over TLS.
+#
+# The difference only shows up in the request that goes upstream, and
+# the upstream here speaks HTTP/1.1, which has no pseudo-headers — so
+# the way to see it is the access log: the scheme of the request that
+# Envoy forwarded.
+#
+# One Gateway with two listeners and two policies (one per listener,
+# picked with sectionName):
+#
+#   match     MatchBackend → the scheme follows the backend (https)
+#   preserve  Preserve     → the scheme of the client (http)
+#
+# Both listeners point at the same TLS backend, so the *only* thing
+# that differs between the two requests is the policy.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-scheme-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+  telemetry:
+    accessLog:
+      settings:
+        - type: Route
+          format:
+            type: JSON
+            json:
+              start_time: "%START_TIME%"
+              method: "%REQ(:METHOD)%"
+              path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+              # The scheme of the request as it was forwarded upstream.
+              scheme: "%REQ(:SCHEME)%"
+              protocol: "%PROTOCOL%"
+              response_code: "%RESPONSE_CODE%"
+              upstream_cluster: "%UPSTREAM_CLUSTER%"
+              upstream_host: "%UPSTREAM_HOST%"
+              duration: "%DURATION%"
+          sinks:
+            - type: File
+              file:
+                path: /dev/stdout
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-scheme
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-scheme-proxy
+  listeners:
+    - name: match
+      protocol: HTTP
+      port: 8094
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: preserve
+      protocol: HTTP
+      port: 8095
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+# The scheme follows the transport of the upstream connection: the
+# backend is reached over TLS, so the scheme becomes "https".
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-scheme-match
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-scheme
+      sectionName: match
+  scheme: MatchBackend
+---
+# The scheme of the client is passed on unchanged: the client speaks
+# plain HTTP, so the scheme stays "http" even though the backend is
+# reached over TLS.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-scheme-preserve
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-scheme
+      sectionName: preserve
+  scheme: Preserve
+---
+# The backend, reached over TLS: this is what makes MatchBackend
+# different from Preserve.
+#
+# The certificate of the backend (eg-poc-backend-tls) carries the
+# Service name as a SAN, so the gateway can validate it against the
+# name it connects to.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-scheme-tls
+  namespace: eg-poc
+spec:
+  endpoints:
+    - fqdn:
+        hostname: echo-tls.eg-poc.svc.cluster.local
+        port: 8443
+  tls:
+    # The SNI (and the name the certificate is checked against) is the
+    # endpoint's own hostname.
+    autoSNIFromEndpointHostname: true
+    caCertificateRefs:
+      - group: ""
+        kind: Secret
+        name: eg-poc-backend-ca
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-scheme
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-scheme
+      namespace: eg-poc
+      sectionName: match
+    - name: eg-poc-scheme
+      namespace: eg-poc
+      sectionName: preserve
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /scheme
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-scheme-tls

@@ -1,0 +1,127 @@
+# The x-forwarded-client-cert header — `ClientTrafficPolicy.spec.headers`.
+#
+# XFCC is how a client certificate travels on to the backend: the
+# details of the certificate (subject, issuer, SANs, the hash) are put
+# into a header that the gateway adds to the request it forwards.
+#
+# The mode decides what happens to a header the *client* sent:
+#
+#   Sanitize        the client's header is removed (the default)
+#   SanitizeSet     the header is replaced with the details of the
+#                   certificate the client presented
+#
+# `certDetailsToAdd` says which parts of the certificate go into the
+# header — Subject and Issuer here.
+#
+# The listener terminates TLS and asks the client for a certificate
+# (the same per-port validation as the `mtls-client` listener of the
+# main Gateway). The second listener of this Gateway is plain HTTP:
+# the same policy applies to it, but there is no client certificate
+# there — so the header stays empty. That is the contrast the case is
+# built on.
+#
+# The settings belong to a listener, and a Gateway takes exactly one
+# policy of each kind — so this case brings a Gateway of its own.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-xfcc-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-xfcc
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-xfcc-proxy
+  # Frontend TLS validation: the client has to prove who it is. The
+  # CA is the one that signed the POC's client certificate
+  # (eg-poc-mtls-ca, generated at test time).
+  tls:
+    frontend:
+      default: {}
+      perPort:
+        - port: 8097
+          tls:
+            validation:
+              caCertificateRefs:
+                - group: ""
+                  kind: Secret
+                  name: eg-poc-mtls-ca
+  listeners:
+    # Plain HTTP: no client certificate, so no XFCC header.
+    - name: http
+      protocol: HTTP
+      port: 8096
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # TLS with a client certificate.
+    - name: https
+      protocol: HTTPS
+      port: 8097
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-xfcc
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-xfcc
+  headers:
+    xForwardedClientCert:
+      # Replace the header the client sent with the details of the
+      # certificate it presented.
+      mode: SanitizeSet
+      # Which parts of the certificate to put into the header.
+      certDetailsToAdd:
+        - Subject
+        - Issuer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-xfcc
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-xfcc
+      namespace: eg-poc
+      sectionName: http
+    - name: eg-poc-xfcc
+      namespace: eg-poc
+      sectionName: https
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /xfcc
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

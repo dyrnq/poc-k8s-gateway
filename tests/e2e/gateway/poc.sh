@@ -104,6 +104,28 @@ POC_LUA_STRICT_GATEWAY="${POC_LUA_STRICT_GATEWAY:-eg-poc-lua-strict}"
 POC_LUA_STRICT_PORT="${POC_LUA_STRICT_PORT:-8089}"
 POC_LUA_INSECURE_GATEWAY="${POC_LUA_INSECURE_GATEWAY:-eg-poc-lua-insecure}"
 POC_LUA_INSECURE_PORT="${POC_LUA_INSECURE_PORT:-8090}"
+# The client-side timeouts: a property of the listener, so a Gateway
+# of its own.
+POC_CTIMEOUT_GATEWAY="${POC_CTIMEOUT_GATEWAY:-eg-poc-ctimeout}"
+POC_CTIMEOUT_PORT="${POC_CTIMEOUT_PORT:-8091}"
+# The connection limit: the same reason.
+POC_CONNLIMIT_GATEWAY="${POC_CONNLIMIT_GATEWAY:-eg-poc-connlimit}"
+POC_CONNLIMIT_PORT="${POC_CONNLIMIT_PORT:-8092}"
+# The path normalization (adjacent slashes): the same reason.
+POC_MERGESLASHES_GATEWAY="${POC_MERGESLASHES_GATEWAY:-eg-poc-mergeslashes}"
+POC_MERGESLASHES_PORT="${POC_MERGESLASHES_PORT:-8093}"
+# The :scheme of the request. One Gateway with two listeners and two
+# policies (one per listener): the settings differ, everything else
+# is the same.
+POC_SCHEME_GATEWAY="${POC_SCHEME_GATEWAY:-eg-poc-scheme}"
+POC_SCHEME_MATCH_PORT="${POC_SCHEME_MATCH_PORT:-8094}"
+POC_SCHEME_PRESERVE_PORT="${POC_SCHEME_PRESERVE_PORT:-8095}"
+# The x-forwarded-client-cert header. One Gateway with a plain and a
+# mutual-TLS listener: the same policy, but only the second one has a
+# client certificate to put into the header.
+POC_XFCC_GATEWAY="${POC_XFCC_GATEWAY:-eg-poc-xfcc}"
+POC_XFCC_PORT="${POC_XFCC_PORT:-8096}"
+POC_XFCC_HTTPS_PORT="${POC_XFCC_HTTPS_PORT:-8097}"
 POC_TLS_HOSTNAME="${POC_TLS_HOSTNAME:-tls.example.com}"
 POC_GRPC_IMAGE="${POC_GRPC_IMAGE:-fullstorydev/grpcurl:latest}"
 POC_GRPC_PROBE="${POC_GRPC_PROBE:-grpc-probe}"
@@ -239,6 +261,90 @@ gw_response_headers() {
     local url="$1"; shift
     kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
         curl -sS --max-time 15 -D - -o /dev/null "$@" "$url" 2>/dev/null
+}
+
+# A raw HTTP request, written by hand.
+#
+# curl always sends a request in one go. To make the gateway wait for
+# the *rest* of a request — for the headers that do not arrive or for
+# a body that stops halfway — the request has to be written in
+# pieces, and the only way to do that is a socket. socat writes it and
+# prints whatever the gateway answers.
+#
+# The "\r\n" in the request are written by printf (%b), so the request
+# can be given on one line.
+#
+# Usage: tcp_request <host> <port> <raw-request> [hold-seconds] [idle-timeout]
+#
+#   hold-seconds: how long the connection is kept open after the
+#                 request was written. 0 closes it right away, which
+#                 is what a request without "Connection: close" wants
+#                 when the answer is expected immediately.
+#   idle-timeout: how long socat waits for data before it gives up on
+#                 the connection (its -T). It has to be longer than
+#                 the time the connection is supposed to stay open —
+#                 otherwise socat closes it while the test still
+#                 counts it as open.
+tcp_request() {
+    local host="$1" port="$2" request="$3" hold="${4:-0}" idle="${5:-20}"
+    # The caller may hand in "host:port" (that is how the gateway URL
+    # is built); the address below needs the host on its own.
+    host="${host%%:*}"
+    if [ "${hold}" -gt 0 ]; then
+        kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
+            sh -c "{ printf '%b' '${request}'; sleep ${hold}; } | socat -T${idle} - TCP:${host}:${port}" 2>&1
+    else
+        kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
+            sh -c "printf '%b' '${request}' | socat -T${idle} - TCP:${host}:${port}" 2>&1
+    fi
+}
+
+# The value of a counter from the output of the Envoy admin endpoint.
+#
+# Usage: stat_value <stats-output> <stat-name>
+stat_value() {
+    local out="$1" name="$2" value
+    value="$(printf '%s\n' "${out}" | grep -E "\.${name}:" | head -1 |
+        awk -F': ' '{print $NF}')"
+    printf '%s' "${value:-0}"
+}
+
+# A raw request that is written by hand, with the time the answer took.
+#
+# The request can stop halfway: the headers say there are 100 bytes of
+# body, but only ten of them are ever sent. The connection is kept
+# open for a while, so the gateway sees a request whose headers are
+# complete and whose body is not.
+#
+# The answer of the gateway arrives while the client is still holding
+# the connection open, and the seconds it took are reported back.
+#
+# Usage: tcp_request_timed <host> <port> <raw-request> [hold-seconds] [idle-timeout]
+# Sets REQ_CODE, REQ_SECS and REQ_BODY.
+tcp_request_timed() {
+    local host="$1" port="$2" request="$3" hold="${4:-0}" idle="${5:-20}"
+    local tmp start end
+    tmp="$(mktemp)"
+    start="$(date +%s)"
+    tcp_request "${host}" "${port}" "${request}" "${hold}" "${idle}" >"${tmp}" 2>&1 &
+    local pid=$!
+    # The answer shows up in the output as soon as the gateway sends
+    # it — socat hands the bytes over as they arrive.
+    local i
+    for i in $(seq 1 25); do
+        if grep -q "HTTP/1.1 " "${tmp}" 2>/dev/null; then
+            break
+        fi
+        sleep 1
+    done
+    end="$(date +%s)"
+    kill "${pid}" >/dev/null 2>&1 || true
+    wait "${pid}" >/dev/null 2>&1 || true
+    REQ_CODE="$(grep -o "HTTP/1.1 [0-9]\{3\}" "${tmp}" | head -1 |
+        awk '{print $2}')"
+    REQ_SECS="$((end - start))"
+    REQ_BODY="$(cat "${tmp}")"
+    rm -f "${tmp}"
 }
 
 
@@ -846,6 +952,7 @@ wait_for_workloads() {
         deployment/echo-slow deployment/echo-slow-keepalive \
         deployment/echo-flaky deployment/echo-hash \
         deployment/echo-failover-primary deployment/echo-failover-fallback \
+        deployment/echo-delay \
         deployment/auth-service deployment/echo-mtls \
         deployment/lookup-service deployment/grpc-ext-proc \
         deployment/echo-proxy deployment/echo-5xx \
@@ -1037,6 +1144,30 @@ setup() {
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_LUA_INSECURE_GATEWAY}" 300 || return 1
     wait_for_envoy_proxy_ready "${POC_LUA_INSECURE_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-lua-insecure" 180 || return 1
+
+    # The ClientTrafficPolicy cases have Gateways of their own: the
+    # timeouts, the connection limit and the path normalization are
+    # properties of a listener, and a Gateway takes exactly one policy
+    # of each kind.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_CTIMEOUT_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_CTIMEOUT_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-ctimeout" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_CONNLIMIT_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_CONNLIMIT_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-connlimit" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_MERGESLASHES_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_MERGESLASHES_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-mergeslashes" 180 || return 1
+
+    # The scheme case: one Gateway with two listeners and two
+    # policies. The XFCC case: one Gateway with a plain and a
+    # mutual-TLS listener.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_SCHEME_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_SCHEME_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-scheme" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_XFCC_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_XFCC_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-xfcc" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -1901,6 +2032,445 @@ case_client_traffic_policy_headers() {
     fi
 
     echo "underscores, request ids, envoy headers, host dots and header limits all behave"
+}
+
+# The client-side timeouts of a ClientTrafficPolicy.
+#
+# Two timers, both about the *client*:
+#
+#   requestHeadersReceivedTimeout  the headers have to arrive within
+#                                  this time. The timer starts with
+#                                  the first byte of the headers and is
+#                                  disarmed with the last one.
+#   requestReceivedTimeout         the whole request — headers *and*
+#                                  body — has to arrive within this
+#                                  time.
+#
+# The client is a raw socket: curl sends a request in one go, so the
+# only way to make the gateway wait for the rest of a request is to
+# write it by hand and stop in the middle.
+#
+# Which timer fired is told by Envoy's own counters:
+# downstream_rq_header_timeout and downstream_rq_timeout.
+case_client_traffic_policy_timeout() {
+    local url host port out before after
+
+    url="$(gateway_service_url_for "${POC_CTIMEOUT_GATEWAY}" "${POC_CTIMEOUT_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    host="${url#http://}"
+    host="${host%%:*}"
+    port="${url##*:}"
+
+    # An ordinary request is not affected by the timeouts.
+    gw_request "${url}/ctimeout" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for an ordinary request, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    before="$(envoy_admin_all_pods "/stats?filter=downstream_rq_(header_)?timeout" \
+        "downstream_rq_(header_)?timeout" "${POC_CTIMEOUT_GATEWAY}")"
+
+    # The headers timer: the client writes the request line and one
+    # header, and then stops. The gateway gives up after two seconds
+    # and answers 408.
+    #
+    # The connection is held open for four seconds: a client that
+    # closes its side first would look like a broken request, and the
+    # gateway would answer 400 instead of running into its timer.
+    out="$(tcp_request "${host}" "${port}" \
+        'GET /ctimeout HTTP/1.1\r\nHost: poc\r\n' 4)"
+    echo "the gateway answered a request whose headers never arrived:"
+    printf '%s\n' "${out}" | head -3 | sed 's/^/  /'
+    if ! grep -q "408" <<<"${out}"; then
+        echo "expected a 408 for a request whose headers never arrived"
+        return 1
+    fi
+    after="$(envoy_admin_all_pods "/stats?filter=downstream_rq_(header_)?timeout" \
+        "downstream_rq_(header_)?timeout" "${POC_CTIMEOUT_GATEWAY}")"
+    if [ "$(stat_value "${after}" downstream_rq_header_timeout)" -le \
+         "$(stat_value "${before}" downstream_rq_header_timeout)" ]; then
+        echo "the headers timer did not fire:"
+        printf '%s\n' "${after}" | sed 's/^/  /'
+        return 1
+    fi
+    # The request timer allows ten seconds — the answer above came
+    # after two, so it cannot be that one.
+    if [ "$(stat_value "${after}" downstream_rq_timeout)" -ne \
+         "$(stat_value "${before}" downstream_rq_timeout)" ]; then
+        echo "the request timer fired although the headers were missing:"
+        printf '%s\n' "${after}" | sed 's/^/  /'
+        return 1
+    fi
+
+    before="$(envoy_admin_all_pods "/stats?filter=downstream_rq_(header_)?timeout" \
+        "downstream_rq_(header_)?timeout" "${POC_CTIMEOUT_GATEWAY}")"
+
+    # The request timer: the headers are complete, the body is not.
+    # The headers timer is disarmed as soon as the headers are done,
+    # so this request can only run into the request timer — ten
+    # seconds later.
+    #
+    # The backend is slow on purpose (?delay=30s), so that the answer
+    # can only be the one of the gateway: a backend that answers right
+    # away would win the race against the timer and the case would
+    # prove nothing.
+    tcp_request_timed "${host}" "${port}" \
+        'POST /ctimeout?delay=30s HTTP/1.1\r\nHost: poc\r\nContent-Length: 100\r\n\r\n0123456789' 12
+    echo "the gateway answered a request whose body never arrived (${REQ_SECS}s):"
+    printf '%s\n' "${REQ_BODY}" | head -3 | sed 's/^/  /'
+    if [ "${REQ_CODE}" != "408" ]; then
+        echo "expected a 408 for a request whose body never arrived, got ${REQ_CODE}"
+        return 1
+    fi
+    # The answer comes when the request timer runs out (ten seconds) —
+    # not when the headers timer would (two) and not when the backend
+    # answers (thirty).
+    if [ "${REQ_SECS}" -lt 8 ] || [ "${REQ_SECS}" -gt 15 ]; then
+        echo "expected the answer after the ten seconds of the request timer, got ${REQ_SECS}s"
+        return 1
+    fi
+    after="$(envoy_admin_all_pods "/stats?filter=downstream_rq_(header_)?timeout" \
+        "downstream_rq_(header_)?timeout" "${POC_CTIMEOUT_GATEWAY}")"
+    if [ "$(stat_value "${after}" downstream_rq_timeout)" -le \
+         "$(stat_value "${before}" downstream_rq_timeout)" ]; then
+        echo "the request timer did not fire:"
+        printf '%s\n' "${after}" | sed 's/^/  /'
+        return 1
+    fi
+    # The headers of this request arrived in time, so the headers
+    # timer must not have moved.
+    if [ "$(stat_value "${after}" downstream_rq_header_timeout)" -ne \
+         "$(stat_value "${before}" downstream_rq_header_timeout)" ]; then
+        echo "the headers timer fired although the headers arrived:"
+        printf '%s\n' "${after}" | sed 's/^/  /'
+        return 1
+    fi
+
+    echo "the headers timer and the request timer both did their job"
+}
+
+# The connection limit of a ClientTrafficPolicy.
+#
+# `connectionLimit.value` is the number of concurrent connections the
+# listener accepts. Once the limit is reached, the next connection is
+# closed — right away, because no closeDelay is set.
+#
+# The connections are raw sockets: an ordinary request would be
+# answered and the connection closed again before the second one is
+# even open.
+#
+# The order of the steps matters: the counters are read *before* the
+# two connections are held open, so that reading them cannot eat into
+# the time the held connections are open.
+case_client_traffic_policy_connection_limit() {
+    local url host port out before after tmp1 tmp2 p1 p2 i
+
+    url="$(gateway_service_url_for "${POC_CONNLIMIT_GATEWAY}" "${POC_CONNLIMIT_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    host="${url#http://}"
+    host="${host%%:*}"
+    port="${url##*:}"
+
+    # One connection is served as usual.
+    gw_request "${url}/connlimit" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for an ordinary request, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # The counters before the two connections are held open.
+    before="$(envoy_admin_all_pods "/stats?filter=connection_limit" \
+        "connection_limit" "${POC_CONNLIMIT_GATEWAY}")"
+    echo "the connection limit counters before the two connections are held open:"
+    printf '%s\n' "${before}" | sed 's/^/  /'
+
+    tmp1="$(mktemp)"
+    tmp2="$(mktemp)"
+
+    # Two connections are held open — that is the limit. They are
+    # started in the background so that they are open at the same
+    # time, and they are kept alive (no "Connection: close") so that
+    # they count as open connections.
+    #
+    # The response of a held connection is streamed into the file
+    # while the connection is still open, so the file can be read
+    # before the connections are closed. The idle timeout of socat is
+    # longer than the hold: a connection that socat gives up on would
+    # not count against the limit any more.
+    tcp_request "${host}" "${port}" \
+        'GET /connlimit HTTP/1.1\r\nHost: poc\r\n\r\n' 60 120 >"${tmp1}" 2>&1 &
+    p1=$!
+    tcp_request "${host}" "${port}" \
+        'GET /connlimit HTTP/1.1\r\nHost: poc\r\n\r\n' 60 120 >"${tmp2}" 2>&1 &
+    p2=$!
+
+    # Both of them are answered while they stay open.
+    for i in $(seq 1 15); do
+        if grep -q "HTTP/1.1 200" "${tmp1}" && grep -q "HTTP/1.1 200" "${tmp2}"; then
+            break
+        fi
+        sleep 1
+    done
+
+    # Both of them count against the limit.
+    after="$(envoy_admin_all_pods "/stats?filter=connection_limit" \
+        "connection_limit" "${POC_CONNLIMIT_GATEWAY}")"
+    echo "the connection limit counters with the two connections open:"
+    printf '%s\n' "${after}" | sed 's/^/  /'
+    if [ "$(stat_value "${after}" active_connections)" -lt 2 ]; then
+        echo "the two connections are not counted against the limit"
+        kill "$p1" "$p2" >/dev/null 2>&1 || true
+        rm -f "${tmp1}" "${tmp2}"
+        return 1
+    fi
+
+    # The third one is over the limit: it is closed before it becomes
+    # a request, so the client gets no answer at all.
+    out="$(tcp_request "${host}" "${port}" \
+        'GET /connlimit HTTP/1.1\r\nHost: poc\r\n\r\n' 2)"
+    echo "the connection over the limit got:"
+    printf '%s\n' "${out}" | head -3 | sed 's/^/  /'
+    if grep -q "HTTP/1.1 200" <<<"${out}"; then
+        echo "the connection over the limit was served anyway"
+        kill "$p1" "$p2" >/dev/null 2>&1 || true
+        rm -f "${tmp1}" "${tmp2}"
+        return 1
+    fi
+
+    # Envoy's own counter says that the connection was refused
+    # because of the limit.
+    after="$(envoy_admin_all_pods "/stats?filter=connection_limit" \
+        "connection_limit" "${POC_CONNLIMIT_GATEWAY}")"
+    echo "the connection limit counters after the third connection:"
+    printf '%s\n' "${after}" | sed 's/^/  /'
+    if [ "$(stat_value "${after}" limited_connections)" -le \
+         "$(stat_value "${before}" limited_connections)" ]; then
+        echo "the connection limit did not refuse the third connection"
+        kill "$p1" "$p2" >/dev/null 2>&1 || true
+        rm -f "${tmp1}" "${tmp2}"
+        return 1
+    fi
+
+    # The two connections that were within the limit were served.
+    if ! grep -q "HTTP/1.1 200" "${tmp1}" || ! grep -q "HTTP/1.1 200" "${tmp2}"; then
+        echo "the connections within the limit were not served:"
+        printf '%s\n' "${tmp1}" | head -3 | sed 's/^/  /'
+        printf '%s\n' "${tmp2}" | head -3 | sed 's/^/  /'
+        kill "$p1" "$p2" >/dev/null 2>&1 || true
+        rm -f "${tmp1}" "${tmp2}"
+        return 1
+    fi
+
+    # The connections are not needed any more — they would sit there
+    # for a minute otherwise.
+    kill "$p1" "$p2" >/dev/null 2>&1 || true
+    wait "$p1" "$p2" >/dev/null 2>&1 || true
+    rm -f "${tmp1}" "${tmp2}"
+
+    echo "the connection over the limit was closed, the two within it were served"
+}
+
+# The path normalization of a ClientTrafficPolicy: adjacent slashes.
+#
+# By default Envoy merges adjacent slashes: "/headers//x" becomes
+# "/headers/x" before the route is looked up and before the backend
+# sees the request. With `disableMergeSlashes: true` the path is left
+# alone.
+#
+# The route of this Gateway is the same one the main Gateway has
+# ("/headers" → the echo backend, which reflects the path it
+# received), so the two requests differ in nothing but the policy.
+case_client_traffic_policy_merge_slashes() {
+    local url main_url
+
+    url="$(gateway_service_url_for "${POC_MERGESLASHES_GATEWAY}" "${POC_MERGESLASHES_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    main_url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The path is left alone: the backend sees the two slashes.
+    gw_request "${url}/headers//x" --path-as-is || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for a path with adjacent slashes, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "path=/headers//x" <<<"${REQ_BODY}"; then
+        echo "the backend did not see the unmerged path: ${REQ_BODY}"
+        return 1
+    fi
+
+    # The same request on the listener that keeps the default: the
+    # slashes are merged.
+    gw_request "${main_url}/headers//x" --path-as-is || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for a path with adjacent slashes on the default listener, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "path=/headers/x" <<<"${REQ_BODY}"; then
+        echo "the backend did not see the merged path: ${REQ_BODY}"
+        return 1
+    fi
+
+    echo "the adjacent slashes are merged by default and kept when the policy says so"
+}
+
+# The :scheme of a request — `ClientTrafficPolicy.spec.scheme`.
+#
+# Preserve (the default) passes the scheme of the client on to the
+# backend; MatchBackend replaces it with the transport protocol of the
+# upstream connection — "https" when the backend is reached over TLS.
+#
+# The upstream here speaks HTTP/1.1, which has no pseudo-headers, so
+# the scheme is not visible at the backend. The access log of the
+# proxy is where it shows up: the scheme of the request that was
+# forwarded.
+#
+# Both listeners of this Gateway point at the same TLS backend, so the
+# only thing that differs between the two requests is the policy.
+case_client_traffic_policy_scheme() {
+    local match_url preserve_url marker logs match_line preserve_line i
+
+    match_url="$(gateway_service_url_for "${POC_SCHEME_GATEWAY}" "${POC_SCHEME_MATCH_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    preserve_url="$(gateway_service_url_for "${POC_SCHEME_GATEWAY}" "${POC_SCHEME_PRESERVE_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+
+    marker="poc-scheme-$$"
+    gw_request "${match_url}/scheme/match-${marker}" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 on the MatchBackend listener, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    gw_request "${preserve_url}/scheme/preserve-${marker}" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 on the Preserve listener, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # The access log of the proxy: the scheme of the request that went
+    # upstream.
+    match_line=""
+    preserve_line=""
+    for i in $(seq 1 15); do
+        logs="$(envoy_log_tail "${POC_SCHEME_GATEWAY}" 200)"
+        match_line="$(grep -F "match-${marker}" <<<"${logs}" | head -1)"
+        preserve_line="$(grep -F "preserve-${marker}" <<<"${logs}" | head -1)"
+        if [ -n "${match_line}" ] && [ -n "${preserve_line}" ]; then
+            break
+        fi
+        sleep 2
+    done
+    echo "the access log of the MatchBackend request:"
+    printf '%s\n' "${match_line}" | sed 's/^/  /'
+    echo "the access log of the Preserve request:"
+    printf '%s\n' "${preserve_line}" | sed 's/^/  /'
+
+    if [ -z "${match_line}" ] || [ -z "${preserve_line}" ]; then
+        echo "no access log entry for the two requests"
+        return 1
+    fi
+    if ! grep -q '"scheme":"https"' <<<"${match_line}"; then
+        echo "the scheme of the MatchBackend request is not the one of the backend"
+        return 1
+    fi
+    if ! grep -q '"scheme":"http"' <<<"${preserve_line}"; then
+        echo "the scheme of the Preserve request is not the one of the client"
+        return 1
+    fi
+
+    echo "the scheme follows the backend with MatchBackend and the client with Preserve"
+}
+
+# The x-forwarded-client-cert header — `ClientTrafficPolicy.spec.headers`.
+#
+# The listener terminates TLS and asks the client for a certificate.
+# The policy puts the details of that certificate into the
+# x-forwarded-client-cert header (SanitizeSet replaces whatever the
+# client sent).
+#
+# The Gateway has a second, plain listener with the same policy: there
+# is no client certificate there, so the header stays empty.
+case_client_traffic_policy_xfcc() {
+    local url https_url body code err
+
+    url="$(gateway_service_url_for "${POC_XFCC_GATEWAY}" "${POC_XFCC_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    https_url="$(gateway_service_url_for "${POC_XFCC_GATEWAY}" "${POC_XFCC_HTTPS_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    https_url="https://${https_url#http://}"
+
+    if ! mtls_copy_certs_to_client; then
+        return 1
+    fi
+
+    # With a client certificate: the header carries the details of it.
+    body="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 --cert /tmp/client.crt --key /tmp/client.key \
+        "${https_url}/xfcc" 2>/dev/null)"
+    if ! grep -q "backend=echo-hdr" <<<"${body}"; then
+        echo "the request with a client certificate did not reach the backend: ${body}"
+        return 1
+    fi
+    if ! grep -q "Subject" <<<"${body}"; then
+        echo "the backend did not see the subject of the client certificate: ${body}"
+        return 1
+    fi
+    if ! grep -q "CN=poc-client" <<<"${body}"; then
+        echo "the subject of the client certificate did not reach the backend: ${body}"
+        return 1
+    fi
+    # certDetailsToAdd asks for the issuer as well — the CA that
+    # signed the client certificate.
+    if ! grep -q "CN=poc-mtls-ca" <<<"${body}"; then
+        echo "the issuer of the client certificate did not reach the backend: ${body}"
+        return 1
+    fi
+
+    # Without a client certificate the handshake is refused: there is
+    # no HTTP response at all.
+    err="$(mktemp)"
+    code="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k --max-time 15 -o /dev/null -w '%{http_code}' \
+        "${https_url}/xfcc" 2>"${err}")"
+    local err_text
+    err_text="$(cat "${err}")"
+    rm -f "${err}"
+    if [ "${code}" != "000" ]; then
+        echo "the gateway answered ${code} without a client certificate"
+        return 1
+    fi
+    if ! grep -qiE "ssl|tls|certificat|alert|reset|empty reply|closed|broken pipe|send failure|recv failure" <<<"${err_text}"; then
+        echo "the request failed, but not with a TLS error: ${err_text}"
+        return 1
+    fi
+
+    # The plain listener of the same Gateway: the same policy, but
+    # there is no client certificate — so no header.
+    gw_request "${url}/xfcc" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 on the plain listener, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if grep -qE "xfcc=.+Subject" <<<"${REQ_BODY}"; then
+        echo "the plain listener put a client certificate into the header: ${REQ_BODY}"
+        return 1
+    fi
+
+    echo "the client certificate reached the backend as a header, and only where there was one"
 }
 
 # CORS, enforced by an Envoy Gateway SecurityPolicy.
@@ -4705,6 +5275,11 @@ validate() {
     run_case "T79 request buffer limit (BackendTrafficPolicy)" case_request_buffer
     run_case "T80 filter order (EnvoyProxy)" case_filter_order
     run_case "T81 Lua validation level (EnvoyProxy)" case_lua_validation
+    run_case "T83 client-side timeouts (ClientTrafficPolicy)" case_client_traffic_policy_timeout
+    run_case "T84 connection limit (ClientTrafficPolicy)" case_client_traffic_policy_connection_limit
+    run_case "T85 adjacent slashes (ClientTrafficPolicy)" case_client_traffic_policy_merge_slashes
+    run_case "T86 request scheme (ClientTrafficPolicy)" case_client_traffic_policy_scheme
+    run_case "T87 x-forwarded-client-cert (ClientTrafficPolicy)" case_client_traffic_policy_xfcc
 
     echo
     echo "=========================================="

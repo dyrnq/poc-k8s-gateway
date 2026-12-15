@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 82 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 87 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -72,7 +72,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 82 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 87 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -216,6 +216,11 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T80 | filter order (EnvoyProxy) | 过滤器顺序（`EnvoyProxy.spec.filterOrder`）：默认顺序里**故障注入在 CORS 之前**，所以预检请求被注入的 503 掐掉；把 CORS 挪到故障注入前面，预检就有人答了（200），普通请求照样撞上注入的故障（503） |
 | T81 | Lua validation level (EnvoyProxy) | Lua 校验级别（`EnvoyProxy.spec.lua.validationType`）：`Strict`（默认）下控制面**把脚本在沙箱里跑一遍**，用了沙箱抹掉的函数的脚本在那里就被拒了（策略 `Accepted=False` / `reason=Invalid`），根本进不了数据面，挂在它上面的路由直接 500；`InsecureSyntax` 只查语法，同一个脚本直接下发到代理里跑 |
 | T82 | loopback Host denied (DynamicResolver) | Backend CRD 的 DynamicResolver：Host 头指向回环地址（`localhost` / `127.0.0.1` / `::1`）时网关直接拒（403）；同一条路由的正常 Host 照常走 |
+| T83 | client-side timeouts (ClientTrafficPolicy) | 客户端侧的两个计时器：**请求头**要在这个时限内收齐（`requestHeadersReceivedTimeout`，从第一个字节开始算、最后一个字节到达就解除），**整个请求**（头 + body）要在这个时限内收齐（`requestReceivedTimeout`）。客户端只发一半就停住，网关到点自己断（408）；两个计时器各由各的计数器作证（`downstream_rq_header_timeout` / `downstream_rq_timeout`）。后端得**故意慢**（`?delay=30s`），不然它先答，408 根本轮不到 |
+| T84 | connection limit (ClientTrafficPolicy) | 连接数上限（`connection.connectionLimit.value`）：监听器同时只接这么多条连接，超出的那条**在建连后就被关掉**（客户端连回应都收不到）；Envoy 的 `limited_connections` 计数器作证 |
+| T85 | adjacent slashes (ClientTrafficPolicy) | 相邻斜杠的归一化：默认 `/headers//x` 会被并成 `/headers/x`（路由匹配和后端看到的都是合并后的）；`disableMergeSlashes: true` 之后原样送到后端 |
+| T86 | request scheme (ClientTrafficPolicy) | `:scheme` 伪头：`Preserve`（默认）把客户端的 scheme 原样传下去，`MatchBackend` 改成**上游传输协议**（后端走 TLS 就是 `https`）。上游是 HTTP/1.1、没有伪头，所以看的是代理的访问日志里那个 scheme |
+| T87 | x-forwarded-client-cert (ClientTrafficPolicy) | 客户端证书信息往下游带（`headers.xForwardedClientCert`）：`SanitizeSet` 把头换成证书的 Subject/Issuer；没有客户端证书的 listener（同一个网关的另一个监听器）这个头就是空的 |
 
 ---
 
@@ -356,6 +361,94 @@ ClusterIP Service），跟别的用例完全隔开。
 - **nginx 自己也会丢下划线头**。`underscores_in_headers` 默认是 off，头就算
   过了 Envoy 也到不了后端 —— 回显后端里得先把它打开（`10-backends.yaml`）。
 
+### 客户端侧的超时、连接上限、斜杠与 scheme
+
+`ClientTrafficPolicy` 里还有一组设置是"网关跟客户端之间"的：请求要多久收齐、
+连接能开多少、路径怎么归一化、`:scheme` 算什么、客户端证书怎么带下去。
+这一组（T83–T87）每个用例都自带一个 Gateway —— 一个 Gateway 只挂得下一份
+`ClientTrafficPolicy`，而这些设置都属于 listener。
+
+| 用例 | 设置 | Gateway | 端口 |
+|---|---|---|---|
+| T83 | `timeout.http` | `eg-poc-ctimeout` | 8091 |
+| T84 | `connection.connectionLimit` | `eg-poc-connlimit` | 8092 |
+| T85 | `path.disableMergeSlashes` | `eg-poc-mergeslashes` | 8093 |
+| T86 | `scheme` | `eg-poc-scheme`（两个 listener） | 8094 / 8095 |
+| T87 | `headers.xForwardedClientCert` | `eg-poc-xfcc`（两个 listener） | 8096 / 8097 |
+
+**T83 客户端侧的两个计时器**。`spec.timeout.http` 里这两个时限很容易混：
+
+| 设置 | Envoy 的设置 | 什么时候算完 | 计数器 |
+|---|---|---|---|
+| `requestHeadersReceivedTimeout` | `request_headers_timeout` | 请求头的最后一个字节到达 | `downstream_rq_header_timeout` |
+| `requestReceivedTimeout` | `request_timeout` | 整个请求（头 + body）收齐 | `downstream_rq_timeout` |
+
+请求头收齐的那一刻，**请求头的计时器就解除武装了**（Envoy 在 `decodeHeaders()`
+里把它 `disableTimer()` 掉）。所以"只发了一半的请求头"只会打在第一个计时器上，
+"头齐了但 body 没发完"只会打在第二个上。两个计时器各由各的计数器作证，而且
+还要断言**另一个没动** —— 只看到一个 408，说明不了是哪个计时器干的。
+
+请求没收齐时网关回的是 **408**，不是 504：Envoy 走的是
+`maybeRequestTimeoutCode()`，请求没收完就是 408，收完了还在等上游才是 504。
+
+这两个计时器都是"客户端不发东西就等着"的，所以用例得用**裸 socket**分两次
+写请求（`socat`）：curl 一次就把请求写完了，什么都证明不了。
+
+还有一处容易写废：**后端必须比计时器慢**。后端要是立刻就答了，它的 200 会先
+到，"没写完的请求"根本等不到网关的 408 —— 用例看着像过了，其实什么都没证明。
+所以这个用例的后端用的是 conformance 的 echo 镜像（它认 `?delay=<时长>` 这个
+查询参数）：慢的那条请求带 `?delay=30s`，后端三十秒才答，网关十秒就自己断了 ——
+早二十秒。断开的那个时刻也一起断言了（十秒上下，不是两秒、更不是三十秒）。
+
+**T84 连接数上限**。`connection.connectionLimit.value` 是 listener 同时接的
+连接数，超出的那条**建连之后就被关掉** —— 客户端连回应都收不到（`EOF`），
+因为 Envoy 是在 `onNewConnection()` 里数的，还没轮到请求。
+
+数的是**连接**，不是请求：两条 keep-alive 连接（请求发完但不关）一直占着位置，
+第三条就进不来了。所以用例把两条连接按住不放，第三条只断言"没有响应"和 Envoy
+自己的 `limited_connections` 计数器涨了 —— 顺便还断言那两条**拿到了 200**
+（上限之内是要正常服务的）。
+
+两个坑：这个上限是**每个 Envoy 实例各算各的**（手册里明说了），所以这个
+Gateway 的代理池是 1 副本；同一个 Gateway 上的多个 HTTP listener 则是
+**共用**一个计数器。
+
+**T85 相邻斜杠**。默认 Envoy 合并相邻斜杠（`/headers//x` → `/headers/x`），
+而且合并发生在**路由匹配之前** —— 路由和后端看到的都是合并后的路径。
+`path.disableMergeSlashes: true` 之后原样送到后端。对照组用的是主 Gateway：
+同一个 `/headers` 路由、同一个回显后端，唯一的差别就是策略。
+
+（T52 已经说过默认会合并 —— T85 补的是**把这个开关关掉**之后的样子，
+所以两条用例里"默认"那一半是故意重复的：没有它就看不出差别。）
+
+**T86 `:scheme`**。`spec.scheme` 只有两个值：`Preserve`（默认，客户端是什么
+就是什么）和 `MatchBackend`（改成**上游连接用的传输协议** —— 后端走 TLS 就是
+`https`）。
+
+坑在于这个差别**在链路上看不见**：上游是 HTTP/1.1，没有伪头，`:scheme` 根本
+不会发出去；`x-forwarded-proto` 也不会跟着变（那是 `scheme_to_overwrite` 的事）。
+能看见它的地方是**代理自己的访问日志**：`%REQ(:SCHEME)%`。Envoy 的路由器是
+**就地改**下游那张 header map（`setUpstreamScheme()`），访问日志读的就是它，
+所以日志里的 scheme 是改过之后的值。
+
+一个 Gateway 两个 listener、两份按 `sectionName` 挂上去的策略（`Preserve` /
+`MatchBackend`），两个 listener 指向**同一个**走 TLS 的后端 —— 两条请求之间
+只差策略这一个变量。
+
+**T87 客户端证书往下带**。`headers.xForwardedClientCert` 把客户端证书的信息
+放进 `x-forwarded-client-cert` 头带给后端。`mode: SanitizeSet` 的意思是"把
+客户端自己发的这个头换成网关看到的证书信息"，`certDetailsToAdd` 说清楚带哪
+几段（这里是 `Subject` 和 `Issuer`）。
+
+头的**格式**是 Envoy 的文本格式（`Hash=...;Subject="CN=poc-client";Issuer="CN=poc-mtls-ca"`），
+不是 JSON 格式 —— Envoy 的 JSON 格式不是默认的，而这份 CRD 也没有开关能换。
+另外 `Hash` 总是带着的，`By` 那一段是**网关自己**证书上的 SAN：本 POC 的证书
+没有 URI SAN，所以这一段是空的。
+
+同一个 Gateway 的两个 listener：一个是 mTLS（客户端得交证书，8097 端口），
+一个是普通 HTTP（没有证书）—— 同一份策略，没有证书的那个 listener 这个头
+就是空的（Envoy 在连接不是 mTLS 时直接把头删掉）。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -471,7 +564,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 |------|--------|------|------|--------------|
 | `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护 | T36、T37、T41、T42、T82 | 36、37、41、42 | 否，要开 `enableBackend` |
 | `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议 | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77、78、79 | 是 |
-| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化、下游 PROXY 协议、请求头处理 | T51、T52、T73、T74 | 51、73、74 | 是 |
+| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化（转义斜杠、相邻斜杠）、下游 PROXY 协议、请求头处理、客户端证书头、**客户端侧超时**、连接数上限、`:scheme` | T51、T52、T73、T74、T83、T84、T85、T86、T87 | 51、73、74、83、84、85、86、87 | 是 |
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua、Wasm、extProc | T44、T45、T46、T60、T68 | 44、45、46、60、68 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
 | `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）和 **Lua 校验级别**（`lua.validationType`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81 | 20、21、76、80、81 | 是 |
@@ -1012,6 +1105,26 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     是**按字母序**打印的，在那儿看到的是 `cors` 排在 `fault` 前面，跟链的顺序
     无关。链本身只有一处：连接管理器（HttpConnectionManager）里的
     `http_filters` 数组。用例用 `jq` 取那个数组（T80、T81）。
+20. **客户端侧的两个计时器只能靠计数器区分**。`requestHeadersReceivedTimeout`
+    和 `requestReceivedTimeout` 都回 408，光看状态码分不出是哪个干的。请求头
+    收齐时头那个计时器就被解除了，所以两个用例各写一种"没写完"的请求，再拿
+    Envoy 自己的 `downstream_rq_header_timeout` / `downstream_rq_timeout` 两个
+    计数器交叉验证 —— 还得断言另一个没动（T83）。
+21. **连接上限数的是连接，而且是每个 Envoy 实例各数各的**。它数的是**还开着
+    的连接**，不是请求：keep-alive 的连接一直占着位置。手册里也写明了这个限制
+    在不同代理之间**不共享** —— 代理池多副本时，得按副本数算期望值（T84）。
+22. **`:scheme` 在链路上看不见**。上游是 HTTP/1.1 就没有伪头，`:scheme` 不会
+    发给后端；`x-forwarded-proto` 也不跟着变（那是 `scheme_to_overwrite` 管
+    的）。唯一能看见的地方是代理自己的访问日志里的 `%REQ(:SCHEME)%` —— Envoy
+    的路由器是就地改下游那张 header map 的，日志读的就是改过之后的那张（T86）。
+23. **一个 Gateway 只挂得下一份 `ClientTrafficPolicy`**。想在同一个网关上对比
+    两种设置（比如 `Preserve` 和 `MatchBackend`），得用 `targetRefs` 里的
+    `sectionName` 把两份策略挂到不同的 listener 上 —— 这是这份 CRD 里少数
+    几个支持 `sectionName` 的策略之一（T86）。
+24. **后端比计时器快，用例就白写了**。测客户端侧的计时器时，后端得**故意慢**：
+    它要是立刻就答，200 会先到，网关那 408 根本轮不到 —— 状态码断言照样"通过"，
+    但证明的是"后端够快"。conformance 的 echo 镜像认 `?delay=<时长>`，正好用来
+    把后端按在原地（T83）。
 
 前两条都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，不用等
 集群搭好。

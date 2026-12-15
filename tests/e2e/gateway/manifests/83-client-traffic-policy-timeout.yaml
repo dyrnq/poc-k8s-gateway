@@ -1,0 +1,157 @@
+# The client-side timeouts of a ClientTrafficPolicy.
+#
+# Two timers, both on the *client* side of the connection:
+#
+#   requestHeadersReceivedTimeout  the request headers have to arrive
+#                                  within this time. The timer starts
+#                                  with the first byte of the headers
+#                                  and is disarmed with the last one.
+#   requestReceivedTimeout         the whole request has to arrive
+#                                  within this time — headers *and*
+#                                  body.
+#
+# This is the opposite direction of the BackendTrafficPolicy timeout
+# (T32): that one is about a slow *backend*, this one about a slow
+# *client*. A client that opens a connection and then stalls must not
+# be able to hold a gateway stream forever.
+#
+# The settings belong to a listener, and a Gateway takes exactly one
+# policy of each kind — so this case brings a Gateway of its own.
+#
+# The backend is the Gateway API conformance echo image instead of the
+# http-echo of the other cases, because it honours a ?delay=<duration>
+# query parameter: a backend that answers straight away would send its
+# response *before* the timer of the gateway could fire, and the case
+# would prove nothing. The slow request asks for ?delay=30s — longer
+# than the ten seconds the request timer allows.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-delay
+  namespace: eg-poc
+  labels:
+    app: echo-delay
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-delay
+  template:
+    metadata:
+      labels:
+        app: echo-delay
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-delay
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-delay
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-ctimeout-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-ctimeout
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-ctimeout-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8091
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-ctimeout
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-ctimeout
+  timeout:
+    http:
+      # Two seconds for the request headers. Long enough for a normal
+      # request over the pod network, short enough that a stalled
+      # client is noticed quickly.
+      requestHeadersReceivedTimeout: 2s
+      # Ten seconds for the whole request — the body of a slow upload
+      # counts towards it.
+      requestReceivedTimeout: 10s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-ctimeout
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-ctimeout
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /ctimeout
+      backendRefs:
+        - name: echo-delay
+          port: 3000

@@ -1,0 +1,85 @@
+# The connection limit of a ClientTrafficPolicy.
+#
+# `connectionLimit.value` is the number of concurrent connections the
+# listener accepts. Once the limit is reached, the *next* connection is
+# closed — right away by default, or after `closeDelay` when that is
+# set. Envoy implements it with the network filter
+# `envoy.filters.network.connection_limit`, which counts the
+# connections that are open on the listener.
+#
+# Two connections are allowed here, so that a test can hold two of
+# them open and watch the third one being refused.
+#
+# The settings belong to a listener, and a Gateway takes exactly one
+# policy of each kind — so this case brings a Gateway of its own.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-connlimit-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-connlimit
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-connlimit-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8092
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-connlimit
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-connlimit
+  connection:
+    connectionLimit:
+      # Two concurrent connections per listener.
+      value: 2
+      # No closeDelay: the connection that exceeds the limit is closed
+      # immediately, not held open in the hope that a slot frees up.
+      closeDelay: 0s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-connlimit
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-connlimit
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /connlimit
+      backendRefs:
+        - name: echo-v1
+          port: 8080

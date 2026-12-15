@@ -1,0 +1,85 @@
+# The path normalization of a ClientTrafficPolicy: `disableMergeSlashes`.
+#
+# By default Envoy merges adjacent slashes in the path: "/a//b" becomes
+# "/a/b" before the route is looked up and before the backend sees the
+# request. That is a convenience, not something the HTTP specification
+# asks for — and it is exactly where a gateway and an application can
+# disagree about what the request was.
+#
+# With `disableMergeSlashes: true` the path is left alone: the route
+# lookup uses "/a//b" and the backend receives "/a//b".
+#
+# The route of this Gateway is the same one the main Gateway has
+# ("/headers" → echo-hdr, which echoes the path it received), so that
+# the two requests differ in nothing but the policy.
+#
+# The settings belong to a listener, and a Gateway takes exactly one
+# policy of each kind — so this case brings a Gateway of its own.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-mergeslashes-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-mergeslashes
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-mergeslashes-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8093
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-mergeslashes
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-mergeslashes
+  path:
+    # "/headers//x" stays "/headers//x" instead of becoming
+    # "/headers/x".
+    disableMergeSlashes: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-mergeslashes
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-mergeslashes
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /headers
+      backendRefs:
+        - name: echo-hdr
+          port: 8080

@@ -157,8 +157,11 @@ data:
             # under= is a header whose name contains an underscore
             # (x-poc-under) and reqid= is the X-Request-ID the gateway
             # handed to the backend — both belong to the header case
-            # (74-client-traffic-policy-headers.yaml).
-            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for injected=$http_x_poc_injected client=$http_x_api_client jwt=$http_x_jwt_sub under=$http_x_poc_under reqid=$http_x_request_id\n";
+            # (74-client-traffic-policy-headers.yaml). xfcc= is the
+            # x-forwarded-client-cert header, which carries the
+            # details of the client certificate (the XFCC case,
+            # 87-client-traffic-policy-xfcc.yaml).
+            return 200 "backend=echo-hdr method=$request_method path=$request_uri host=$host probe=$http_x_probe apikey=$http_x_api_key lua=$http_x_poc_lua lookup=$http_x_poc_lookup extproc=$http_x_request_ext_processed xff=$http_x_forwarded_for xfcc=$http_x_forwarded_client_cert injected=$http_x_poc_injected client=$http_x_api_client jwt=$http_x_jwt_sub under=$http_x_poc_under reqid=$http_x_request_id\n";
         }
     }
 ---
