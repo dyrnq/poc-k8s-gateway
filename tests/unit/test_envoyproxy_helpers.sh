@@ -15,6 +15,13 @@
 #   * the number of clusters that point at a backend — the clusters of
 #     a route are EDS clusters, so their endpoints live in the
 #     endpoint section of the config dump
+#   * the route configurations in the data plane — a proxy that lost
+#     its route configuration keeps its listeners and answers
+#     "route_not_found", so the name of the route configuration is
+#     what tells the two apart
+#   * the requests that are in flight — a pod that is draining keeps
+#     its counters at zero, so the count has to be taken over every
+#     pod of the fleet
 #
 # All of them go wrong the same way: the case reports a difference that
 # is not there (or hides one that is).
@@ -94,6 +101,9 @@ fi
 
 # The fleet of a merged class, found by the class label.
 case "$args" in
+  # The pods of a fleet, with the timestamp of their deletion: the
+  # helper that reads it skips the pods that are going away.
+  *"get pods"*) cat "$FAKE_DIR/pods" 2>/dev/null; exit 0 ;;
   *owning-gatewayclass*)
       case "$args" in
         *"-o name"*)
@@ -427,6 +437,135 @@ check "no cluster for an address that is not there" "0" \
     "$(cluster_count_for_address "${dump}" "10.42.0.99")"
 check "no cluster in an empty dump" "0" \
     "$(cluster_count_for_address '{"configs":[]}' "10.42.0.5")"
+
+echo "== the route configurations in the data plane =="
+# A proxy that lost its route configuration keeps its listeners and
+# answers "route_not_found" — so the name of the route configuration is
+# what tells the two apart.
+cat > "${FAKE_DIR}/routes.json" <<'JSON'
+{
+  "configs": [
+    {
+      "@type": "type.googleapis.com/envoy.admin.v3.RoutesConfigDump",
+      "dynamic_route_configs": [
+        {
+          "route_config": {
+            "name": "eg-poc/eg-poc-shutdown/http",
+            "virtual_hosts": [
+              {
+                "name": "*",
+                "domains": ["*"],
+                "routes": [
+                  {
+                    "name": "httproute/eg-poc/eg-poc-shutdown/rule/0/match/0/*",
+                    "match": {"prefix": "/shutdown"},
+                    "route": {"cluster": "httproute/eg-poc/eg-poc-shutdown/rule/0"}
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "route_config": {
+            "name": "eg-poc/eg-poc-shutdown-opt/http"
+          }
+        }
+      ],
+      "static_route_configs": [
+        { "route_config": { "name": "local_route" } },
+        { "route_config": { "name": "ready_route" } }
+      ]
+    }
+  ]
+}
+JSON
+routes="$(cat "${FAKE_DIR}/routes.json")"
+check "the names of the route configurations" \
+    "eg-poc/eg-poc-shutdown/http eg-poc/eg-poc-shutdown-opt/http local_route ready_route" \
+    "$(route_config_names "${routes}" | tr '\n' ' ' | sed 's/ $//')"
+# The routes of Envoy itself are in every proxy, healthy or not: they
+# are not what tells a fleet with routes apart from a fleet that lost
+# them.
+check "the route configurations of the Gateways" \
+    "eg-poc/eg-poc-shutdown/http eg-poc/eg-poc-shutdown-opt/http" \
+    "$(gateway_route_config_names "${routes}" | tr '\n' ' ' | sed 's/ $//')"
+check "a fleet without a route configuration of a Gateway" "" \
+    "$(gateway_route_config_names '{"configs":[{"@type":"type.googleapis.com/envoy.admin.v3.RoutesConfigDump","static_route_configs":[{"route_config":{"name":"local_route"}},{"route_config":{"name":"ready_route"}}]}]}' |
+        tr '\n' ' ' | sed 's/ $//')"
+check "the route configuration of the Gateway is there" "0" \
+    "$(route_config_present "${routes}" "eg-poc/eg-poc-shutdown/http"; echo $?)"
+# The name of another Gateway must not match: the name of the Gateway
+# is part of the name of the route configuration.
+check "the route configuration of another Gateway is not there" "1" \
+    "$(route_config_present "${routes}" "eg-poc/eg-poc-shutdown-opt"; echo $?)"
+check "no route configuration in an empty dump" "1" \
+    "$(route_config_present '{"configs":[]}' "eg-poc/eg-poc-shutdown/http"; echo $?)"
+check "no route configuration without a dump" "1" \
+    "$(route_config_present "" "eg-poc/eg-poc-shutdown/http"; echo $?)"
+check "a dump without a route section has none" "" \
+    "$(route_config_names '{"configs":[{"@type":"type.googleapis.com/envoy.admin.v3.ClustersConfigDump"}]}' |
+        tr '\n' ' ' | sed 's/ $//')"
+check "a dump that is not a dump has none" "" \
+    "$(route_config_names "not a dump" | tr '\n' ' ' | sed 's/ $//')"
+
+echo "== the requests that are in flight =="
+stats_fixture() {
+    cat <<'JSON'
+cluster.httproute/eg-poc/eg-poc-shutdown/rule/0.upstream_rq_active: 1
+cluster.httproute/eg-poc/eg-poc-shutdown/rule/0.upstream_rq_total: 4
+cluster.httproute/eg-poc/eg-poc-shutdown-opt/rule/0.upstream_rq_active: 0
+cluster.httproute/eg-poc/eg-poc-shutdown-plain/rule/0.upstream_rq_active: 0
+JSON
+}
+check "the request of the route is in flight" "1" \
+    "$(in_flight_requests "$(stats_fixture)" "eg-poc-shutdown")"
+# The counter of another route must not be counted: the name of the
+# route is part of the name of the cluster.
+check "another route is not the route" "0" \
+    "$(in_flight_requests "$(stats_fixture)" "eg-poc-shutdown-none")"
+# A pod that is draining holds no request any more: the count has to
+# be taken over every pod of the fleet, not over the first one.
+check "the count is taken over every pod" "2" \
+    "$(in_flight_requests "$(stats_fixture)
+cluster.httproute/eg-poc/eg-poc-shutdown/rule/0.upstream_rq_active: 1" \
+        "eg-poc-shutdown")"
+check "no request in flight" "0" \
+    "$(in_flight_requests "cluster.httproute/eg-poc/eg-poc-shutdown/rule/0.upstream_rq_total: 4" \
+        "eg-poc-shutdown")"
+check "no stats at all" "0" \
+    "$(in_flight_requests "" "eg-poc-shutdown")"
+
+echo "== the pods that are still there =="
+# The pods of a fleet, as the helper sees them: the pod that is being
+# deleted carries the timestamp of its deletion.
+cat > "${FAKE_DIR}/pods" <<'JSON'
+{
+  "items": [
+    { "metadata": { "name": "envoy-eg-poc-shutdown-abc" } },
+    { "metadata": { "name": "envoy-eg-poc-shutdown-def",
+                    "deletionTimestamp": "2026-12-15T10:00:00Z" } }
+  ]
+}
+JSON
+check "the pod of the fleet" "envoy-eg-poc-shutdown-abc" \
+    "$(live_fleet_pods "envoy-gateway-system" \
+        "gateway.envoyproxy.io/owning-gateway-name=eg-poc-shutdown" | tr '\n' ' ' | sed 's/ $//')"
+# A pod that is being deleted keeps its admin endpoint while it
+# drains — it does not serve the requests any more, and its counters
+# are the ones of the fleet before the deletion.
+cat > "${FAKE_DIR}/pods" <<'JSON'
+{
+  "items": [
+    { "metadata": { "name": "envoy-eg-poc-shutdown-abc",
+                    "deletionTimestamp": "2026-12-15T10:00:00Z" } },
+    { "metadata": { "name": "envoy-eg-poc-shutdown-def" } }
+  ]
+}
+JSON
+check "the pod that is going away is skipped" "envoy-eg-poc-shutdown-def" \
+    "$(live_fleet_pods "envoy-gateway-system" \
+        "gateway.envoyproxy.io/owning-gateway-name=eg-poc-shutdown" | tr '\n' ' ' | sed 's/ $//')"
 
 echo
 if [ "$fail" -eq 0 ]; then

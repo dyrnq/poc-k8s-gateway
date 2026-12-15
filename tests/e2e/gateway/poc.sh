@@ -145,6 +145,9 @@ POC_ADMISSION_PORT="${POC_ADMISSION_PORT:-8101}"
 # can be deleted while a request is in flight.
 POC_SHUTDOWN_GATEWAY="${POC_SHUTDOWN_GATEWAY:-eg-poc-shutdown}"
 POC_SHUTDOWN_PORT="${POC_SHUTDOWN_PORT:-8102}"
+# The route of that Gateway: the name of its cluster is what tells the
+# case that a request is in flight.
+POC_SHUTDOWN_ROUTE="${POC_SHUTDOWN_ROUTE:-eg-poc-shutdown}"
 # The merged Gateways: two Gateways of one class share one proxy
 # fleet. The pair at the end breaks the rule on purpose — both of its
 # listeners use the same port.
@@ -423,6 +426,20 @@ tcp_request_timed() {
 }
 
 
+# The pods of a fleet that are not going away.
+#
+# A pod that is being deleted keeps its admin endpoint for as long as
+# it drains, and it does not serve the requests any more — asking it
+# tells how the fleet looked before, not how it looks now.
+#
+# Usage: live_fleet_pods <namespace> <label-selector>
+live_fleet_pods() {
+    local ns="$1" selector="$2"
+    kubectl -n "$ns" get pods -l "${selector}" -o json 2>/dev/null |
+        jq -r '.items[]? | select(.metadata.deletionTimestamp == null) | .metadata.name' \
+        2>/dev/null
+}
+
 # Read a path from the admin endpoint of the first proxy pod that
 # answers.
 #
@@ -432,12 +449,23 @@ tcp_request_timed() {
 # Usage: envoy_admin_fetch <path> [gateway]
 envoy_admin_fetch() {
     local path="$1" gw="${2:-$POC_GATEWAY}"
-    local ns pod out i port pf j
+    local ns
     ns="$(envoy_proxy_namespace "$gw")" || return 1
+    envoy_admin_fetch_fleet "${ns}" \
+        "gateway.envoyproxy.io/owning-gateway-name=${gw}" "${path}"
+}
+
+# Read a path from the admin endpoint of the first pod of a fleet that
+# answers. The fleet is found by a label selector, so this works for
+# the fleet of a merged GatewayClass as well — its pods carry the
+# class and not a single Gateway.
+#
+# Usage: envoy_admin_fetch_fleet <namespace> <label-selector> [path]
+envoy_admin_fetch_fleet() {
+    local ns="$1" selector="$2" path="${3:-/config_dump}"
+    local pod out i port pf j
     i=0
-    for pod in $(kubectl -n "$ns" get pods \
-        -l "gateway.envoyproxy.io/owning-gateway-name=${gw}" \
-        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+    for pod in $(live_fleet_pods "${ns}" "${selector}"); do
         i=$((i + 1))
         port=$((19200 + i))
         kubectl -n "$ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
@@ -601,6 +629,22 @@ route_cluster_stat() {
     printf '%s' "${value:-0}"
 }
 
+# The requests of a route that are on their way to the backend, over
+# every pod of the fleet.
+#
+# Envoy counts the requests that are active in a cluster — the ones
+# that were sent to the backend and are not answered yet. A request is
+# in flight when any pod of the fleet counts it: the fleet serves the
+# request from one pod, but only that pod has it in its counter.
+#
+# Usage: in_flight_requests <stats-output> <route-name>
+in_flight_requests() {
+    local out="$1" route="$2"
+    printf '%s\n' "${out}" |
+        grep -E "^cluster\..*/${route}/.*\.upstream_rq_active:" |
+        awk -F': ' '{ sum += $NF } END { print sum + 0 }'
+}
+
 # A counter of the admission control filter, taken from a stats
 # output.
 #
@@ -630,9 +674,8 @@ envoy_admin_all_pods() {
     local ns pod out i port pf j
     ns="$(envoy_proxy_namespace "$gw")" || return 1
     i=0
-    for pod in $(kubectl -n "$ns" get pods \
-        -l "gateway.envoyproxy.io/owning-gateway-name=${gw}" \
-        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+    for pod in $(live_fleet_pods "${ns}" \
+        "gateway.envoyproxy.io/owning-gateway-name=${gw}"); do
         i=$((i + 1))
         port=$((19200 + i))
         kubectl -n "$ns" port-forward "pod/${pod}" "${port}:19000" >/dev/null 2>&1 &
@@ -1341,6 +1384,99 @@ _duration_pattern() {
         s|"") printf '%ss?|%sms?' "$n" "$(( n * 1000 ))" ;;
         *)    printf '%s' "${d}" ;;
     esac
+}
+
+# The names of the route configurations in a config dump.
+#
+# Envoy Gateway names a route configuration after the Gateway and the
+# listener it belongs to: "<namespace>/<gateway>/<listener>". The name
+# is what tells the route configuration of one Gateway apart from the
+# one of another — the content of a route configuration says nothing
+# about where it came from.
+#
+# Usage: route_config_names <config-dump>
+route_config_names() {
+    local dump="$1"
+    printf '%s' "${dump}" | jq -r '
+        [ .. | objects | select(.route_config? != null) | .route_config.name? ]
+        | .[] | select(. != null)' 2>/dev/null
+}
+
+# The route configurations that belong to a Gateway.
+#
+# Envoy Gateway names them "<namespace>/<gateway>/<listener>", while
+# the static configuration that Envoy ships with carries the names
+# "local_route" and "ready_route" — the routes of Envoy's own admin
+# server and of its readiness probe. Those two are in every proxy,
+# healthy or not, so they are not what tells a fleet with routes apart
+# from a fleet that lost them.
+#
+# Usage: gateway_route_config_names <config-dump>
+gateway_route_config_names() {
+    route_config_names "$1" | grep -E "^[^/]+/[^/]+/[^/]+$"
+}
+
+# Is a route configuration in the data plane?
+#
+# A proxy that lost its route configuration keeps its listeners and
+# answers with "route_not_found" instead of the route — so the name of
+# the route configuration is what tells the two apart.
+#
+# Usage: route_config_present <config-dump> <route-config-name>
+route_config_present() {
+    local dump="$1" name="$2"
+    [ -n "${dump}" ] || return 1
+    route_config_names "${dump}" | grep -qx -- "${name}"
+}
+
+# Wait until a route configuration is in the data plane of a Gateway.
+#
+# Usage: wait_for_route_config <gateway> <route-config-name> [timeout]
+wait_for_route_config() {
+    local gw="$1" name="$2" timeout="${3:-120}"
+    local deadline dump
+    deadline=$(( $(date +%s) + timeout ))
+    while [ "$(date +%s)" -lt "${deadline}" ]; do
+        dump="$(envoy_admin_fetch "/config_dump" "${gw}")" || dump=""
+        if route_config_present "${dump}" "${name}"; then
+            return 0
+        fi
+        sleep 3
+    done
+    return 1
+}
+
+# Replace the pods of a proxy fleet.
+#
+# A fresh Envoy subscribes to the control plane from scratch and gets
+# everything it is missing: a fleet that lost its configuration — after
+# a restart of the control plane, for example — gets it back this way.
+#
+# The replacement has to be a *new* Pod: the old one stays
+# "Terminating" while it drains, and it still counts as ready.
+#
+# Usage: restart_proxy_fleet <namespace> <label-selector>
+restart_proxy_fleet() {
+    local ns="$1" selector="$2" old pod i ready r
+    old="$(kubectl -n "$ns" get pods -l "${selector}" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)"
+    [ -n "${old}" ] || return 1
+    for pod in ${old}; do
+        kubectl -n "$ns" delete pod "${pod}" --wait=false >/dev/null 2>&1
+    done
+    for i in $(seq 1 60); do
+        ready=0
+        for pod in $(kubectl -n "$ns" get pods -l "${selector}" \
+            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            case " ${old} " in *" ${pod} "*) continue ;; esac
+            r="$(kubectl -n "$ns" get pod "${pod}" \
+                -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)"
+            [ "${r}" = "True" ] && ready=$((ready + 1))
+        done
+        [ "${ready}" -ge 1 ] && return 0
+        sleep 2
+    done
+    return 1
 }
 
 setup() {
@@ -3975,9 +4111,14 @@ case_envoyextensionpolicy_extproc_shadow() {
 #     the one that is in use and not the default of a minute.
 #
 # Envoy Gateway deploys a new Pod for the Gateway in between.
+#
+# The route configuration has to be in the data plane before any of
+# that: a proxy that lost it keeps its listeners and answers with
+# "route_not_found" — the request would never reach the backend, and
+# the case would measure a broken proxy instead of a drain.
 case_envoyproxy_shutdown() {
     local ns deploy manifest url pod tmp err rc code i start elapsed
-    local err_text ready old_pod new_pod
+    local err_text ready old_pod new_pod route_config dump stats active
     ns="$(envoy_proxy_namespace "${POC_SHUTDOWN_GATEWAY}")" || {
         echo "no Envoy proxy for ${POC_SHUTDOWN_GATEWAY}"
         return 1
@@ -4009,29 +4150,66 @@ case_envoyproxy_shutdown() {
         echo "no Service for ${POC_SHUTDOWN_GATEWAY}"
         return 1
     }
-    pod="$(envoy_pod_ref "${POC_SHUTDOWN_GATEWAY}")" || {
+
+    # The route configuration has to be in the data plane. A proxy that
+    # lost it — after a restart of the control plane, for example —
+    # keeps its listeners and answers "route_not_found": the request
+    # would never reach the backend, and the case would measure a
+    # broken proxy instead of a drain. A fresh Pod subscribes from
+    # scratch and gets everything, so the fleet is replaced when the
+    # route configuration is missing.
+    route_config="${POC_NAMESPACE}/${POC_SHUTDOWN_GATEWAY}/http"
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_SHUTDOWN_GATEWAY}")" || dump=""
+    if [ -z "${dump}" ]; then
+        echo "the config dump of the fleet of ${POC_SHUTDOWN_GATEWAY} could not be read"
+        return 1
+    fi
+    if ! route_config_present "${dump}" "${route_config}"; then
+        echo "the fleet of ${POC_SHUTDOWN_GATEWAY} has no route configuration (${route_config}) — replacing its pods"
+        if ! restart_proxy_fleet "${ns}" \
+            "gateway.envoyproxy.io/owning-gateway-name=${POC_SHUTDOWN_GATEWAY}"; then
+            echo "the pods of the fleet of ${POC_SHUTDOWN_GATEWAY} did not come back"
+            return 1
+        fi
+        if ! wait_for_route_config "${POC_SHUTDOWN_GATEWAY}" "${route_config}" 120; then
+            echo "the fleet of ${POC_SHUTDOWN_GATEWAY} still has no route configuration (${route_config})"
+            return 1
+        fi
+    fi
+
+    # The pod that serves the requests: a pod that is on its way out
+    # keeps its name in the list, but it does not serve any more.
+    pod="$(live_fleet_pods "${ns}" \
+        "gateway.envoyproxy.io/owning-gateway-name=${POC_SHUTDOWN_GATEWAY}" | head -1)"
+    [ -n "${pod}" ] || {
         echo "no Envoy Pod for ${POC_SHUTDOWN_GATEWAY}"
         return 1
     }
-    pod="${pod#*/}"
 
     # The request that is in flight when the Pod goes away. The
-    # backend holds it for eight seconds — and it writes a log line
-    # the moment the request arrives, which is how the case knows that
-    # the request is in flight and not still on its way.
+    # backend holds it for twelve seconds — and the proxy says that it
+    # is in flight: the cluster of the route counts the request that is
+    # still on its way to the backend.
     tmp="$(mktemp)"
     err="$(mktemp)"
     kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
         curl -sS --max-time 40 -o /dev/null -w '%{http_code}' \
-        "${url}/shutdown-drain?delay=8s" >"${tmp}" 2>"${err}" &
+        "${url}/shutdown-drain?delay=12s" >"${tmp}" 2>"${err}" &
     local pid=$!
-    for i in $(seq 1 20); do
-        if kubectl -n "$POC_NAMESPACE" logs deployment/echo-drain --tail=5 2>/dev/null |
-            grep -q "shutdown-drain"; then
-            break
-        fi
+    for i in $(seq 1 10); do
+        stats="$(envoy_admin_all_pods "/stats?filter=upstream_rq_active" \
+            "upstream_rq_active" "${POC_SHUTDOWN_GATEWAY}")"
+        active="$(in_flight_requests "${stats}" "${POC_SHUTDOWN_ROUTE}")"
+        [ "${active:-0}" -ge 1 ] && break
         sleep 1
     done
+    if [ "${active:-0}" -lt 1 ]; then
+        echo "the request never reached the backend — the cluster of the route has no active request"
+        kill "${pid}" >/dev/null 2>&1 || true
+        wait "${pid}" >/dev/null 2>&1 || true
+        rm -f "${tmp}" "${err}"
+        return 1
+    fi
     kubectl -n "$ns" delete pod "${pod}" --wait=false >/dev/null 2>&1
     wait "${pid}"
     rc=$?
@@ -4049,9 +4227,8 @@ case_envoyproxy_shutdown() {
     new_pod=""
     ready=""
     for i in $(seq 1 60); do
-        new_pod="$(kubectl -n "$ns" get pods \
-            -l "gateway.envoyproxy.io/owning-gateway-name=${POC_SHUTDOWN_GATEWAY}" \
-            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null |
+        new_pod="$(live_fleet_pods "${ns}" \
+            "gateway.envoyproxy.io/owning-gateway-name=${POC_SHUTDOWN_GATEWAY}" |
             grep -v "^${old_pod}$" | head -1)"
         if [ -n "${new_pod}" ]; then
             ready="$(kubectl -n "$ns" get pod "${new_pod}" \
@@ -4065,6 +4242,13 @@ case_envoyproxy_shutdown() {
         return 1
     }
 
+    # The new Pod has the route configuration as well — it subscribed
+    # from scratch, so it got everything.
+    if ! wait_for_route_config "${POC_SHUTDOWN_GATEWAY}" "${route_config}" 60; then
+        echo "the new proxy Pod of ${POC_SHUTDOWN_GATEWAY} has no route configuration (${route_config})"
+        return 1
+    fi
+
     # The drain has a limit. This request is held by the backend for a
     # minute, so it is still in flight when the drain timeout of twenty
     # seconds is over — and then it is cut off. The client gives up
@@ -4076,13 +4260,20 @@ case_envoyproxy_shutdown() {
         curl -sS --max-time 45 -o /dev/null -w '%{http_code}' \
         "${url}/shutdown-timeout?delay=60s" >"${tmp}" 2>"${err}" &
     pid=$!
-    for i in $(seq 1 20); do
-        if kubectl -n "$POC_NAMESPACE" logs deployment/echo-drain --tail=5 2>/dev/null |
-            grep -q "shutdown-timeout"; then
-            break
-        fi
+    for i in $(seq 1 10); do
+        stats="$(envoy_admin_all_pods "/stats?filter=upstream_rq_active" \
+            "upstream_rq_active" "${POC_SHUTDOWN_GATEWAY}")"
+        active="$(in_flight_requests "${stats}" "${POC_SHUTDOWN_ROUTE}")"
+        [ "${active:-0}" -ge 1 ] && break
         sleep 1
     done
+    if [ "${active:-0}" -lt 1 ]; then
+        echo "the request never reached the backend — the cluster of the route has no active request"
+        kill "${pid}" >/dev/null 2>&1 || true
+        wait "${pid}" >/dev/null 2>&1 || true
+        rm -f "${tmp}" "${err}"
+        return 1
+    fi
     start="$(date +%s)"
     kubectl -n "$ns" delete pod "${new_pod}" --wait=false >/dev/null 2>&1
     wait "${pid}"
@@ -4199,6 +4390,11 @@ case_envoyproxy_merge_gateways() {
 # backend — the address of the backend's Pod is what identifies them,
 # because the name of a cluster says nothing about its backend.
 #
+# The endpoints of a cluster live in the endpoint section of the dump,
+# and that section is only there when the dump is asked for them
+# ("include_eds") — without them every cluster looks empty, and the
+# backend would have no cluster at all.
+#
 # The control group is the same two routes on a Gateway of a class
 # without the setting: there the backend has two clusters.
 case_envoyproxy_merge_backends() {
@@ -4207,12 +4403,12 @@ case_envoyproxy_merge_backends() {
         -o jsonpath='{.items[0].status.podIP}' 2>/dev/null)"
     [ -n "${address}" ] || { echo "the backend echo-dedup has no Pod"; return 1; }
 
-    dump="$(envoy_admin_fetch "/config_dump" "${POC_MB_GATEWAY}")" || {
+    dump="$(envoy_admin_fetch "/config_dump?include_eds" "${POC_MB_GATEWAY}")" || {
         echo "no config dump for ${POC_MB_GATEWAY}"
         return 1
     }
     merged="$(cluster_count_for_address "${dump}" "${address}")"
-    dump="$(envoy_admin_fetch "/config_dump" "${POC_MB_PLAIN_GATEWAY}")" || {
+    dump="$(envoy_admin_fetch "/config_dump?include_eds" "${POC_MB_PLAIN_GATEWAY}")" || {
         echo "no config dump for ${POC_MB_PLAIN_GATEWAY}"
         return 1
     }
@@ -6287,6 +6483,13 @@ envoy_ready_pods() {
 # The Envoy Gateway control plane must survive a restart: the data plane
 # keeps serving with the configuration it already has, and the new
 # controller picks the Gateway back up.
+#
+# A proxy that loses its xDS stream does not always get its
+# configuration back: it keeps its listeners, but the route
+# configuration never arrives again and the proxy answers with
+# "route_not_found". Such a fleet gets a fresh Pod at the end of the
+# case — a new Envoy subscribes from scratch and gets everything — so
+# that the cases that run after this one find a working data plane.
 case_control_plane_restart() {
     local old_pod new_pod url code i
     old_pod="$(kubectl -n "$EG_NAMESPACE" get pod -l control-plane=envoy-gateway \
@@ -6339,6 +6542,70 @@ case_control_plane_restart() {
         return 1
     fi
     echo "the gateway survived the control plane restart"
+
+    repair_proxy_fleets
+}
+
+# The proxy fleets of the cluster: one line per fleet, with the label
+# selector that finds its pods. A fleet of a merged GatewayClass
+# carries the class and not a single Gateway, so both labels are
+# looked at.
+proxy_fleet_selectors() {
+    local ns
+    for ns in "$POC_NAMESPACE" "$EG_NAMESPACE"; do
+        kubectl -n "$ns" get pods -l gateway.envoyproxy.io/owning-gateway-name \
+            -o jsonpath='{range .items[*]}{.metadata.labels.gateway\.envoyproxy\.io/owning-gateway-name}{"\n"}{end}' 2>/dev/null |
+            sort -u | while read -r gw; do
+                [ -n "${gw}" ] || continue
+                echo "${ns} gateway.envoyproxy.io/owning-gateway-name=${gw}"
+            done
+        kubectl -n "$ns" get pods -l gateway.envoyproxy.io/owning-gatewayclass \
+            -o jsonpath='{range .items[*]}{.metadata.labels.gateway\.envoyproxy\.io/owning-gatewayclass}{"\n"}{end}' 2>/dev/null |
+            sort -u | while read -r cls; do
+                [ -n "${cls}" ] || continue
+                echo "${ns} gateway.envoyproxy.io/owning-gatewayclass=${cls}"
+            done
+    done
+}
+
+# Give the fleets that lost their configuration a fresh Pod.
+#
+# Every fleet of the POC serves an HTTP route — the L4 routes of the
+# POC hang on a Gateway that has HTTP listeners as well — so a fleet
+# without a route configuration of a Gateway has lost it: the proxy
+# answers with "route_not_found" from then on. A new Envoy subscribes
+# from scratch and gets everything it is missing.
+repair_proxy_fleets() {
+    local ns selector dump names replaced=0
+    while read -r ns selector; do
+        [ -n "${ns}" ] && [ -n "${selector}" ] || continue
+        dump="$(envoy_admin_fetch_fleet "${ns}" "${selector}" "/config_dump")" || dump=""
+        # A dump that does not parse is not a dump: the proxy could not
+        # be asked at all, and that is not the same as a fleet without
+        # a route configuration.
+        printf '%s' "${dump}" | jq -e 'has("configs")' >/dev/null 2>&1 || continue
+        names="$(gateway_route_config_names "${dump}")"
+        [ -n "${names}" ] && continue
+        echo "the fleet (${selector}) has no route configuration — it lost it when the control plane was restarted"
+        if ! restart_proxy_fleet "${ns}" "${selector}"; then
+            echo "the pods of the fleet (${selector}) did not come back"
+            continue
+        fi
+        # The new Pod is ready — but its configuration has to arrive
+        # before the cases that run after this one find a working data
+        # plane.
+        for i in $(seq 1 20); do
+            dump="$(envoy_admin_fetch_fleet "${ns}" "${selector}" "/config_dump")" || dump=""
+            [ -n "$(gateway_route_config_names "${dump}")" ] && break
+            sleep 3
+        done
+        replaced=$((replaced + 1))
+    done < <(proxy_fleet_selectors)
+    if [ "${replaced}" -gt 0 ]; then
+        echo "${replaced} fleet(s) were replaced to get their configuration back"
+    else
+        echo "every fleet kept its configuration"
+    fi
 }
 
 # Scaling the backend down must turn into a 503 from Envoy.
