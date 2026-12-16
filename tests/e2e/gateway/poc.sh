@@ -180,6 +180,20 @@ POC_SELECTOR_PORT="${POC_SELECTOR_PORT:-8108}"
 # otherwise it would change the answers of all the other cases.
 POC_MERGE_GATEWAY="${POC_MERGE_GATEWAY:-eg-poc-merge}"
 POC_MERGE_PORT="${POC_MERGE_PORT:-8109}"
+# The UDP route: a listener of its own, because a proxy that speaks
+# UDP needs a fleet of its own — and the client of the case is a pod
+# inside the cluster, so the fleet does not need a LoadBalancer.
+POC_UDP_GATEWAY="${POC_UDP_GATEWAY:-eg-poc-udp}"
+POC_UDP_PORT="${POC_UDP_PORT:-8110}"
+POC_UDP_ROUTE="${POC_UDP_ROUTE:-eg-poc-udp}"
+# The names of the Envoy clusters of the timeout routes. Envoy Gateway
+# names a cluster after the route it belongs to:
+# "httproute/<namespace>/<route>/rule/<n>".
+#
+# Only the two routes of the backend timeout are needed by name: the
+# counters of the other ones are not asserted.
+POC_CLUSTER_TIMEOUT_BACKEND="httproute/${POC_NAMESPACE}/eg-poc-timeout-backend/rule/0"
+POC_CLUSTER_TIMEOUT_RETRY="httproute/${POC_NAMESPACE}/eg-poc-timeout-backend/rule/1"
 # How often the access-log helper looks for the entry of a request
 # before it gives up. The log of the proxy is buffered, so the entry
 # may take a moment to show up.
@@ -398,6 +412,61 @@ stat_value_of_listener() {
     value="$(printf '%s\n' "${out}" | grep -E "^http\.http-${port}\.${name}:" | head -1 |
         awk -F': ' '{print $NF}')"
     printf '%s' "${value:-0}"
+}
+
+# The sum of a counter, over every pod of the fleet.
+#
+# The replicas share the configuration but not the counters, and a
+# request may well have landed on the other replica — so the counters
+# of all of them have to be added up. The name is the whole stat name
+# (the cluster and the counter), because two routes may well carry the
+# same counter.
+#
+# Usage: stat_sum <stats-output> <stat-name>
+stat_sum() {
+    local out="$1" name="$2" total=0 value
+    while IFS= read -r line; do
+        value="${line##*: }"
+        case "${value}" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        total=$((total + value))
+    done < <(printf '%s\n' "${out}" | grep -F "${name}:")
+    printf '%s' "${total}"
+}
+
+# An Envoy route of the config dump, as JSON.
+#
+# Envoy Gateway names its routes "httproute/<namespace>/<route>/rule/<n>/match/<m>/*",
+# so a fragment of that name is enough to pick one route out of the
+# dump. The route object carries the match of the route, the action
+# (the cluster, the timeouts) and the direct response — a route with
+# a direct response has no action at all.
+#
+# Usage: envoy_route <config-dump> <name-fragment>
+envoy_route() {
+    local dump="$1" name="$2"
+    printf '%s' "${dump}" | jq -c --arg n "${name}" '
+        [ .. | objects
+          | select(.name? | type == "string" and contains($n))
+          | select(.match? != null) ] | .[0] // empty' 2>/dev/null
+}
+
+# A request to the gateway, with the time it took.
+#
+# The time is curl's own: the wall clock around `kubectl exec` would
+# also count the time it takes to talk to the pod.
+#
+# Usage: gw_request_timed <url> [curl args...]
+# Sets REQ_CODE and REQ_MILLIS.
+gw_request_timed() {
+    local url="$1"; shift
+    local out
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 30 -o /dev/null -w '%{http_code} %{time_total}' "$@" "$url" 2>/dev/null)"
+    REQ_CODE="${out%% *}"
+    REQ_MILLIS="$(awk -v t="${out##* }" 'BEGIN { printf "%d", t * 1000 }' 2>/dev/null)"
+    [ -n "${REQ_MILLIS}" ] || REQ_MILLIS=0
 }
 
 # A raw request that is written by hand, with the time the answer took.
@@ -1251,6 +1320,7 @@ wait_for_workloads() {
         deployment/echo-drain deployment/echo-dedup \
         deployment/echo-sni deployment/echo-selector \
         deployment/auth-service-failopen \
+        deployment/echo-udp \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -1801,6 +1871,20 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-strategic" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-json" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-merge-plain" 180 || return 1
+
+    # The routes of the standard API that the POC was missing: the
+    # timeouts, the query parameters and the cookie-matched filter.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-timeout-request" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-timeout-backend" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-timeout-priority" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-query-param" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-cookie-filter" 180 || return 1
+
+    # The UDP route has a Gateway of its own — a proxy that speaks UDP
+    # needs a fleet of its own.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_UDP_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_UDP_GATEWAY}" 300 || return 1
+    wait_for_xroute_accepted udproute "${POC_NAMESPACE}" "${POC_UDP_ROUTE}" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -7381,6 +7465,382 @@ case_backend_recovery_200() {
 }
 
 # ---------------------------------------------------------------------------
+# The gaps of the standard Gateway API
+# ---------------------------------------------------------------------------
+
+# The timeout of the whole request: `HTTPRoute.rules[].timeouts.request`.
+#
+# The backend of the case is the slow one — it needs five seconds to
+# answer. The route asks for two, so the gateway gives up first and
+# answers 504.
+#
+# The second rule of the route switches the timeout off with "0s",
+# which does not mean "time out right away" but "no timeout at all":
+# the request waits for the slow backend and gets its answer.
+case_httproute_timeout_request() {
+    local url dump timeout
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request_timed "${url}/timeout-request"
+    echo "status=${REQ_CODE} time=${REQ_MILLIS}ms"
+    if [ "${REQ_CODE}" != "504" ]; then
+        echo "expected 504 for a request that runs into the timeout, got ${REQ_CODE}"
+        return 1
+    fi
+    # The backend needs five seconds, the timeout is two. The bound is
+    # generous because it also covers the time to talk to the pod.
+    if [ "${REQ_MILLIS}" -gt 4000 ]; then
+        echo "the request took ${REQ_MILLIS}ms — the timeout did not kick in"
+        return 1
+    fi
+
+    # The same backend, but with the timeout switched off.
+    gw_request_timed "${url}/timeout-disabled"
+    echo "status=${REQ_CODE} time=${REQ_MILLIS}ms"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for a request without a timeout, got ${REQ_CODE}"
+        return 1
+    fi
+    if [ "${REQ_MILLIS}" -lt 4000 ]; then
+        echo "the request took ${REQ_MILLIS}ms — it did not wait for the slow backend"
+        return 1
+    fi
+
+    # What Envoy got: two seconds for the first rule, zero for the
+    # second one.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    timeout="$(envoy_route "${dump}" "eg-poc-timeout-request/rule/0" | jq -r '.route.timeout // ""')"
+    if [ "${timeout}" != "2s" ]; then
+        echo "the route of the first rule has the timeout '${timeout}', expected '2s'"
+        return 1
+    fi
+    timeout="$(envoy_route "${dump}" "eg-poc-timeout-request/rule/1" | jq -r '.route.timeout // ""')"
+    if [ "${timeout}" != "0s" ]; then
+        echo "the route of the second rule has the timeout '${timeout}', expected '0s'"
+        return 1
+    fi
+    echo "the timeout cut the request short, and '0s' switched it off"
+}
+
+# The timeout of a single request to the backend:
+# `HTTPRoute.rules[].timeouts.backendRequest`.
+#
+# The same field means two different things:
+#
+#   without a retry → the timeout of the whole request (the same knob
+#                     as `timeouts.request`)
+#   with a retry    → the timeout of *one* attempt (Envoy's
+#                     per_try_timeout); the timeout of the whole
+#                     request is left alone
+#
+# The counters say which of the two fired: `upstream_rq_timeout` for
+# the timeout of the route, `upstream_rq_per_try_timeout` for the
+# timeout of a single attempt.
+case_httproute_timeout_backend_request() {
+    local url before after rq_before rq_after try_before try_after dump timeout per_try
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    before="$(envoy_admin_all_pods "/stats?filter=upstream_rq_(per_try_)?timeout" \
+        "upstream_rq_(per_try_)?timeout" "${POC_GATEWAY}")"
+    rq_before="$(stat_sum "${before}" "cluster.${POC_CLUSTER_TIMEOUT_BACKEND}.upstream_rq_timeout")"
+    try_before="$(stat_sum "${before}" "cluster.${POC_CLUSTER_TIMEOUT_BACKEND}.upstream_rq_per_try_timeout")"
+
+    gw_request_timed "${url}/timeout-backend"
+    echo "status=${REQ_CODE} time=${REQ_MILLIS}ms"
+    if [ "${REQ_CODE}" != "504" ]; then
+        echo "expected 504 for a request that runs into the timeout, got ${REQ_CODE}"
+        return 1
+    fi
+    if [ "${REQ_MILLIS}" -gt 4000 ]; then
+        echo "the request took ${REQ_MILLIS}ms — the timeout did not kick in"
+        return 1
+    fi
+
+    after="$(envoy_admin_all_pods "/stats?filter=upstream_rq_(per_try_)?timeout" \
+        "upstream_rq_(per_try_)?timeout" "${POC_GATEWAY}")"
+    rq_after="$(stat_sum "${after}" "cluster.${POC_CLUSTER_TIMEOUT_BACKEND}.upstream_rq_timeout")"
+    try_after="$(stat_sum "${after}" "cluster.${POC_CLUSTER_TIMEOUT_BACKEND}.upstream_rq_per_try_timeout")"
+    # Without a retry the backend timeout is the timeout of the route —
+    # and the counter of the route is the one that moves.
+    if [ "${rq_after}" -le "${rq_before}" ]; then
+        echo "the timeout of the route did not fire"
+        return 1
+    fi
+    if [ "${try_after}" -ne "${try_before}" ]; then
+        echo "the timeout of a single attempt fired on a route without a retry"
+        return 1
+    fi
+
+    before="$(envoy_admin_all_pods "/stats?filter=upstream_rq_(per_try_)?timeout" \
+        "upstream_rq_(per_try_)?timeout" "${POC_GATEWAY}")"
+    rq_before="$(stat_sum "${before}" "cluster.${POC_CLUSTER_TIMEOUT_RETRY}.upstream_rq_timeout")"
+    try_before="$(stat_sum "${before}" "cluster.${POC_CLUSTER_TIMEOUT_RETRY}.upstream_rq_per_try_timeout")"
+
+    gw_request_timed "${url}/timeout-retry"
+    echo "status=${REQ_CODE} time=${REQ_MILLIS}ms"
+    if [ "${REQ_CODE}" != "504" ]; then
+        echo "expected 504 for a request that runs into the timeout, got ${REQ_CODE}"
+        return 1
+    fi
+    if [ "${REQ_MILLIS}" -gt 4000 ]; then
+        echo "the request took ${REQ_MILLIS}ms — the timeout did not kick in"
+        return 1
+    fi
+
+    after="$(envoy_admin_all_pods "/stats?filter=upstream_rq_(per_try_)?timeout" \
+        "upstream_rq_(per_try_)?timeout" "${POC_GATEWAY}")"
+    rq_after="$(stat_sum "${after}" "cluster.${POC_CLUSTER_TIMEOUT_RETRY}.upstream_rq_timeout")"
+    try_after="$(stat_sum "${after}" "cluster.${POC_CLUSTER_TIMEOUT_RETRY}.upstream_rq_per_try_timeout")"
+    # With a retry the field is the timeout of a single attempt, so the
+    # counter of the attempt moves and the one of the route does not.
+    if [ "${try_after}" -le "${try_before}" ]; then
+        echo "the timeout of the single attempt did not fire"
+        return 1
+    fi
+    if [ "${rq_after}" -ne "${rq_before}" ]; then
+        echo "the timeout of the route fired although the route has no timeout of its own"
+        return 1
+    fi
+
+    # The config dump says the same thing: the first rule has the
+    # timeout of the route, the second one has no timeout at all — just
+    # the per-try timeout of the retry policy.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    timeout="$(envoy_route "${dump}" "eg-poc-timeout-backend/rule/0" | jq -r '.route.timeout // ""')"
+    if [ "${timeout}" != "2s" ]; then
+        echo "the route of the first rule has the timeout '${timeout}', expected '2s'"
+        return 1
+    fi
+    timeout="$(envoy_route "${dump}" "eg-poc-timeout-backend/rule/1" | jq -r '.route.timeout // ""')"
+    if [ -n "${timeout}" ]; then
+        echo "the route of the second rule has the timeout '${timeout}' — it should have none"
+        return 1
+    fi
+    per_try="$(envoy_route "${dump}" "eg-poc-timeout-backend/rule/1" |
+        jq -r '.route.retry_policy.per_try_timeout // ""')"
+    if [ "${per_try}" != "2s" ]; then
+        echo "the retry policy of the second rule has the per-try timeout '${per_try}', expected '2s'"
+        return 1
+    fi
+    echo "without a retry the timeout is the one of the route, with a retry it is the one of the attempt"
+}
+
+# The standard API and the Envoy Gateway policy fight over the same
+# Envoy setting: `HTTPRoute.rules[].timeouts.request` and
+# `BackendTrafficPolicy.spec.timeout.http.requestTimeout`.
+#
+# The standard one wins: the route of the case asks for two seconds,
+# the policy asks for thirty, and the request is cut off after two.
+#
+# The second rule of the route has no timeout of its own, so the
+# policy's thirty seconds apply — and the slow backend (five seconds)
+# answers in time.
+case_httproute_timeout_priority() {
+    local url dump timeout
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request_timed "${url}/timeout-priority"
+    echo "status=${REQ_CODE} time=${REQ_MILLIS}ms"
+    if [ "${REQ_CODE}" != "504" ]; then
+        echo "expected 504 — the timeout of the route (2s) has to win over the policy (30s), got ${REQ_CODE}"
+        return 1
+    fi
+    if [ "${REQ_MILLIS}" -gt 4000 ]; then
+        echo "the request took ${REQ_MILLIS}ms — the timeout of the route did not kick in"
+        return 1
+    fi
+
+    gw_request_timed "${url}/timeout-policy"
+    echo "status=${REQ_CODE} time=${REQ_MILLIS}ms"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 — the policy allows 30s and the backend needs 5s, got ${REQ_CODE}"
+        return 1
+    fi
+    if [ "${REQ_MILLIS}" -lt 4000 ]; then
+        echo "the request took ${REQ_MILLIS}ms — it did not wait for the slow backend"
+        return 1
+    fi
+
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    timeout="$(envoy_route "${dump}" "eg-poc-timeout-priority/rule/0" | jq -r '.route.timeout // ""')"
+    if [ "${timeout}" != "2s" ]; then
+        echo "the route of the first rule has the timeout '${timeout}', expected '2s'"
+        return 1
+    fi
+    timeout="$(envoy_route "${dump}" "eg-poc-timeout-priority/rule/1" | jq -r '.route.timeout // ""')"
+    if [ "${timeout}" != "30s" ]; then
+        echo "the route of the second rule has the timeout '${timeout}', expected '30s' (the policy)"
+        return 1
+    fi
+    echo "the timeout of the standard API wins over the one of the policy"
+}
+
+# A match on a query parameter: `HTTPRoute.rules[].matches[].queryParams`.
+#
+# The route has two rules with the same path: the first one asks for
+# the query parameter "team=blue", the second one is the fallback for
+# everything else. The two backends answer with their own name, so the
+# answer says which rule served the request.
+case_httproute_query_param() {
+    local url body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    gw_request "${url}/query-param?team=blue" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for ?team=blue, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "backend-v1" <<<"$body"; then
+        echo "unexpected body for ?team=blue: $(printf '%s' "$body" | head -1)"
+        return 1
+    fi
+
+    # The same path, but with another value: the fallback rule serves.
+    gw_request "${url}/query-param?team=red" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for ?team=red, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "backend-v2" <<<"$body"; then
+        echo "unexpected body for ?team=red: $(printf '%s' "$body" | head -1)"
+        return 1
+    fi
+
+    # And without a query parameter at all.
+    gw_request "${url}/query-param" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 without a query parameter, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "backend-v2" <<<"$body"; then
+        echo "unexpected body without a query parameter: $(printf '%s' "$body" | head -1)"
+        return 1
+    fi
+    echo "the query parameter picked the first rule, everything else the second one"
+}
+
+# A filter that only fires for a request with a given cookie:
+# `HTTPRouteFilter.spec.matches`.
+#
+# The match of a filter can hold nothing but a cookie — the type of the
+# field carries no other condition.
+#
+# The filter answers with a status code and a body of its own, so the
+# answer says whether the filter fired:
+#
+#   Cookie: session=v1  → 418 "the cookie filter fired"
+#   (no cookie)         → 200 "backend-v2"
+case_httproutefilter_cookie_match() {
+    local url body
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The request that carries the cookie: the filter answers.
+    gw_request "${url}/cookie-filter" -H "Cookie: session=v1" || true
+    if [ "$REQ_CODE" != "418" ]; then
+        echo "expected 418 for a request with the cookie, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "the cookie filter fired" <<<"$body"; then
+        echo "unexpected body: $(printf '%s' "$body" | head -1)"
+        return 1
+    fi
+
+    # The same path, but without the cookie: the filter stays quiet
+    # and the second rule of the route serves.
+    gw_request "${url}/cookie-filter" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a request without the cookie, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    body="$REQ_BODY"
+    if ! grep -q "backend-v2" <<<"$body"; then
+        echo "unexpected body: $(printf '%s' "$body" | head -1)"
+        return 1
+    fi
+
+    # A cookie with another value is not the cookie of the filter.
+    gw_request "${url}/cookie-filter" -H "Cookie: session=v2" || true
+    if [ "$REQ_CODE" != "200" ]; then
+        echo "expected 200 for a request with another cookie value, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    echo "the filter fired for the request with the cookie and stayed quiet for the others"
+}
+
+# A UDP route: `UDPRoute`.
+#
+# The last of the four route kinds of the Gateway API that the POC
+# covers — the TCP route (T21), the gRPC route (T24) and the TLS route
+# (T25) are there, the UDP route was not.
+#
+# The backend is a socat that reads a datagram and writes it back, so
+# the payload that comes back is the payload that was sent.
+#
+# The Gateway of the case has a proxy fleet of its own: a proxy that
+# speaks UDP cannot serve the other routes, and the client of the case
+# is a pod inside the cluster, so the fleet does not need a
+# LoadBalancer.
+case_udproute() {
+    local ref host out before after
+    local rx_before rx_after tx_before tx_after no_route_before no_route_after
+    ref="$(envoy_service_ref "${POC_UDP_GATEWAY}")" || {
+        echo "the service of gateway/${POC_UDP_GATEWAY} was not found"
+        return 1
+    }
+    host="${ref#*/}.${ref%%/*}.svc.cluster.local"
+
+    before="$(envoy_admin_all_pods "/stats?filter=udp.service" \
+        "udp.service.downstream_sess" "${POC_UDP_GATEWAY}")"
+    rx_before="$(stat_sum "${before}" "udp.service.downstream_sess_rx_datagrams")"
+    tx_before="$(stat_sum "${before}" "udp.service.downstream_sess_tx_datagrams")"
+    no_route_before="$(stat_sum "${before}" "udp.service.downstream_sess_no_route")"
+
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_TCP_CLIENT" -- \
+        sh -c "printf 'poc-udp-ping' | socat -T5 - UDP4-DATAGRAM:${host}:${POC_UDP_PORT}" 2>/dev/null)"
+    echo "response: $(printf '%s' "$out" | tr '\n' '|')"
+
+    if ! grep -q "poc-udp-ping" <<<"$out"; then
+        echo "the payload was not echoed back"
+        return 1
+    fi
+
+    after="$(envoy_admin_all_pods "/stats?filter=udp.service" \
+        "udp.service.downstream_sess" "${POC_UDP_GATEWAY}")"
+    rx_after="$(stat_sum "${after}" "udp.service.downstream_sess_rx_datagrams")"
+    tx_after="$(stat_sum "${after}" "udp.service.downstream_sess_tx_datagrams")"
+    no_route_after="$(stat_sum "${after}" "udp.service.downstream_sess_no_route")"
+
+    if [ "${rx_after}" -le "${rx_before}" ]; then
+        echo "the proxy did not count a datagram of its own"
+        return 1
+    fi
+    if [ "${tx_after}" -le "${tx_before}" ]; then
+        echo "the proxy did not send a datagram back"
+        return 1
+    fi
+    # A datagram without a route is dropped — the payload would not
+    # have come back in that case, but the counter says it outright.
+    if [ "${no_route_after}" -ne "${no_route_before}" ]; then
+        echo "the proxy had no route for the datagram"
+        return 1
+    fi
+    echo "the datagram went through the UDP listener and came back unchanged"
+}
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -7495,6 +7955,12 @@ validate() {
     run_case "T103 a Backend that points at a Service (KubernetesService)" case_backend_kubernetes_service
     run_case "T104 the protocol of the backend (appProtocols)" case_backend_app_protocols
     run_case "T105 merging a route's policy into the one of its Gateway (mergeType)" case_securitypolicy_merge_type
+    run_case "T106 request timeout (HTTPRoute timeouts.request)" case_httproute_timeout_request
+    run_case "T107 backend request timeout (HTTPRoute timeouts.backendRequest)" case_httproute_timeout_backend_request
+    run_case "T108 the timeout of the route wins over the one of the policy" case_httproute_timeout_priority
+    run_case "T109 routing by query parameter (HTTPRoute queryParams)" case_httproute_query_param
+    run_case "T110 a filter that fires for a given cookie (HTTPRouteFilter matches)" case_httproutefilter_cookie_match
+    run_case "T111 a UDP route round-trips its payload (UDPRoute)" case_udproute
 
     echo
     echo "=========================================="

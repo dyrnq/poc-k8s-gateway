@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 105 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 111 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -44,6 +44,7 @@ tests/
     run.sh                                 离线单元测试（不需要集群）
     test_wait_helpers.sh                   Gateway API 状态解析
     test_request_helpers.sh                响应体/状态码拆分
+    test_timeout_helpers.sh                计数器求和 / config_dump 里取路由
   e2e/
     common/
       install-k3s.sh           安装固定版本 k3s，写入 kubeconfig
@@ -72,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 105 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 111 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -239,6 +240,12 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T103 | a Backend that points at a Service (KubernetesService) | `Backend.spec.type: KubernetesService`：端点从 EndpointSlice 里取，是**Pod 的 IP**，**没有主机名**。于是 `autoSNIFromEndpointHostname` 没有名字可跟 —— API 服务器直接拒（"KubernetesService type cannot use autoSNIFromEndpointHostname"）；握手里的 SNI 是**下游 Host 头**（Envoy 的 `auto_sni`），既不是 Service 的 DNS 名字，也不是 Pod 的名字。对照组是 FQDN endpoint：那里 endpoint 的主机名**就是** Service 的 DNS 名字，SNI 也是它 |
 | T104 | the protocol of the backend (appProtocols) | `Backend.spec.appProtocols` 声明上游说哪种协议，**压过** Service 端口上的 `appProtocol`：Backend 写 `h2c`、Service 端口写 `ws` 时上游是 HTTP/2（后端报 `HTTP/2.0`）；Backend 不写时轮到 Service 端口说了算（`ws` → HTTP/1.1，h2c 端口回 `400 Expected h2c request`；`h2c` → HTTP/2） |
 | T105 | merging a route's policy into the one of its Gateway (mergeType) | `SecurityPolicy.spec.mergeType`：路由上的策略**并进**网关上的那份 —— **按字段**并：父策略的 `allowOrigins` 留着，子策略的 `allowMethods` 把父策略的那份**整个换掉**（CRD 的列表没有合并策略）。不写 `mergeType` 就是**不并**：最具体的那份说了算，父策略的来源没了（连 `access-control-allow-origin` 都不写）。`Replace` 不是合法的合并类型，API 服务器拒 |
+| T106 | request timeout (HTTPRoute timeouts.request) | 标准 API 的请求超时（`timeouts.request`）：后端要 5s、路由限 2s → 约 2s 后网关自己回 504；写成 `"0s"` 是**关掉**超时（不是"立刻超时"），请求一路等到后端答完（200，用了 5s）。config_dump 里两条规则分别是 `timeout: 2s` 和 `timeout: 0s` |
+| T107 | backend request timeout (HTTPRoute timeouts.backendRequest) | `timeouts.backendRequest` **看有没有重试**：没有重试 → 它就是整个请求的超时（`upstream_rq_timeout` 动）；有重试 → 它变成**单次尝试**的超时（Envoy 的 `per_try_timeout`，`upstream_rq_per_try_timeout` 动），整个请求的超时不动。config_dump 里：一条规则有 `timeout: 2s` 没有重试策略，另一条规则**没有** timeout、只有 `retry_policy.per_try_timeout: 2s` |
+| T108 | the timeout of the route wins over the one of the policy | 标准 API 的 `timeouts.request`（2s）和 `BackendTrafficPolicy.spec.timeout.http.requestTimeout`（30s）**抢同一个 Envoy 设置** —— **标准 API 赢**：请求 2s 后就 504；路由自己不写超时的时候策略的 30s 生效（后端 5s 就答完了，200）。config_dump 里是 `timeout: 2s` 和 `timeout: 30s` |
+| T109 | routing by query parameter (HTTPRoute queryParams) | 按查询参数选路（`matches[].queryParams`）：`?team=blue` → backend-v1，`?team=red` 和不带参数 → 兜底规则 backend-v2。config_dump 里是 `match.query_parameters`（name `team`、exact `blue`） |
+| T110 | a filter that fires for a given cookie (HTTPRouteFilter matches) | 过滤器只对带某个 cookie 的请求生效（`HTTPRouteFilter.spec.matches`）：`Cookie: session=v1` → 过滤器自己回 418，别的请求 → 兜底规则 backend-v2。这个匹配条件**只能匹配 cookie** —— 字段里没有别的种类 |
+| T111 | a UDP route round-trips its payload (UDPRoute) | UDP 路由（`UDPRoute`）：数据报原样回来（后端是个 socat，读到什么写回什么）。计数器 `udp.service.downstream_sess_rx_datagrams` / `_tx_datagrams` 各 +1，`downstream_sess_no_route` 不动 |
 
 ---
 
@@ -258,6 +265,10 @@ Gateway 上挂了七个 listener，每条路由用 `sectionName` **显式**指�
 | `tls-passthrough` | TLS 8444（透传） | TLSRoute eg-poc-tls | echo-tls |
 | `mtls-client` | HTTPS 8445（TLS 终止 + 要客户端证书） | HTTPRoute eg-poc-client-cert | echo-v1 |
 | `patch` | HTTP 8082 | HTTPRoute eg-poc-patch | echo-v1（专供 T66 的 xDS 补丁） |
+
+这张表是**主** Gateway（`eg-poc`）的 listener。有些用例得另开一个 Gateway（各有
+各的代理集群）：认 PROXY 头的 listener 吃不下普通 HTTP（T73），合网关/合后端
+要按**类**来分（T97、T98），UDP 的代理跟 HTTP 的根本不是一回事（T111）。
 
 **`sectionName` 不能省**：`parentRefs` 不带它的路由会挂到 Gateway 上所有
 允许该 kind 的 listener——HTTP listener 默认允许 GRPCRoute，于是 gRPC 的
@@ -806,6 +817,79 @@ SNI 也是它（自动 SNI 跟的就是这个名字）。两条路由只差"端�
 xRoute targets"）。两条都是用例直接拿 `kubectl apply --dry-run=server` 问 API
 服务器的。
 
+### 标准 API 的缺口：超时、查询参数、cookie 匹配和 UDP
+
+这一批（T106–T111）是标准 Gateway API 里这个 POC 之前没覆盖到的六处。
+
+**`timeouts.request` 是"整个请求"的超时**（T106）。用户手册的
+[HTTP Timeouts](https://gateway.envoyproxy.io/docs/tasks/traffic/http-timeouts/)
+写得很清楚：`request` 是"网关应答一个 HTTP 请求的最长时间"，`backendRequest`
+是"网关到后端的**一次**请求的时限"，而且 **`request` 必须 ≥ `backendRequest`**。
+Envoy 自己的默认是 15 秒。
+
+用例的后端是慢的那个（要 5 秒）：路由限 2 秒 → 网关 2 秒后自己回 **504**
+（响应体是 `upstream request timeout`）。同一条路由的第二条规则把超时写成
+`"0s"` —— 那是**把超时关掉**，不是"立刻超时"：请求一路等到后端答完（200，
+用了 5 秒）。config_dump 里写的就是 `timeout: 0s`：Envoy 收到一个零秒的路由
+超时，意思是"这一条没有超时"。
+
+**`timeouts.backendRequest` 看有没有重试**（T107）。GEP-1742 那个字段，同一个
+名字两种意思：
+
+| 规则 | 字段落到哪 | 请求为什么 504 | 动的计数器 |
+|------|------------|----------------|------------|
+| 没有 `retry` | 路由的 `timeout` | 整个请求超时 | `upstream_rq_timeout` |
+| 有 `retry` | 重试策略的 `per_try_timeout` | **单次尝试**超时 | `upstream_rq_per_try_timeout` |
+
+config_dump 里也是这两个地方：第一条规则 `timeout: 2s`、没有重试策略；第二条
+规则**没有** `timeout`，只有 `retry_policy.per_try_timeout: 2s`。
+
+**一次尝试超时了不会自动重试**。Envoy 只有在重试策略里写了 `5xx` 或者
+`gateway-error` 的时候才会重试一次超时的尝试（源码 `retry_state_impl.cc` 里
+`shouldHedgeRetryPerTryTimeout` 上面那段注释写着这件事）；默认触发条件里的
+`retriable-status-codes` 管的是**状态码** —— 超时没有状态码，所以不重试。
+用例里那条路由写了 `attempts: 2` 和 `codes: [504]`，实测只有一次尝试
+（`upstream_rq_retry` 不动）。
+
+**标准 API 的超时压过策略的超时**（T108）。`timeouts.request` 和
+`BackendTrafficPolicy.spec.timeout.http.requestTimeout` 抢的是同一个 Envoy
+设置，Envoy Gateway 定的规矩是**标准 API 的赢**。所以路由写 2 秒、策略写
+30 秒的时候，请求 2 秒后就 504；路由自己不写的时候策略的 30 秒生效（后端
+5 秒就答完了，200）。config_dump 里是 `timeout: 2s` 和 `timeout: 30s`。
+
+**按查询参数选路**（T109）。`matches[].queryParams` 落到 Envoy 的
+`match.query_parameters`（名字加一个精确匹配）。路由有两条规则、路径一样：
+第一条要 `team=blue`，第二条是兜底。Envoy Gateway 排规则的时候**匹配条件多
+的排前面**（路径类型 → 路径长度 → 头 → cookie → 查询参数），所以
+`?team=blue` 走第一条（backend-v1），别的走第二条（backend-v2）。
+
+**过滤器只对带某个 cookie 的请求生效**（T110）。`HTTPRouteFilter.spec.matches`
+是 Envoy Gateway 自己的扩展，给过滤器挂一个条件。这个条件**只能匹配
+cookie** —— 字段类型里就只有 `cookies` 一项（`Exact` 或者
+`RegularExpression`，默认 `Exact`）。带 `Cookie: session=v1` 的请求被过滤器
+接管（418，body 是过滤器自己的），别的请求走兜底规则（backend-v2）。
+Envoy 那边是 `match.cookies`。
+
+**UDP 路由**（T111）。标准 API 的第四种路由类型，用户手册的
+[UDP Routing](https://gateway.envoyproxy.io/docs/tasks/traffic/udp-routing/)
+有专门的章节：Gateway 要有一个 `protocol: UDP` 的 listener，路由的类型写成
+`UDPRoute`。UDP 的代理**不是** HTTP 代理：数据报进来、按会话记着、原样发
+出去，所以用例用 socat 发一个数据报，后端再把它原样写回来 —— 回来的就是发
+过去的那串字节。
+
+三点要注意：
+
+- **UDP 代理不透明**。手册上写着"UDPRoute 让 Envoy Gateway 在 UDP 客户端和
+  服务端之间做一个**非透明**代理"：后端看到的是**网关**的源 IP 和端口，不是
+  客户端的。
+- **手册里的例子写的是 `v1alpha2`**，CRD 里存的是 `v1`（experimental 通道
+  同时提供两个版本），清单里直接写 `v1` 就行。
+- UDP 的 Service 端口是 **`protocol: UDP`** —— Envoy Gateway 自己会建好，
+  不用手写。
+
+用例里的 UDP 客户端是 `poc-tcp-client`（只有它装了 socat），网关的 Service
+是 ClusterIP 的 —— 客户端在集群里，不需要 LoadBalancer。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -887,9 +971,18 @@ xRoute targets"）。两条都是用例直接拿 `kubectl apply --dry-run=server
 - **每次尝试的时限**（`perRetry.timeout` → Envoy 的 `per_try_timeout`）。
   后端要 5 秒，每次尝试只给 1 秒 → 网关先放弃，客户端拿到 **504**（不是
   500，也不是 502）。触发条件特意写成 `connect-failure`：超时不算连接
-  失败，不在触发条件里，所以客户端只看到一次尝试 —— 用默认触发条件的话
-  （里面含着 `retriable-status-codes`），这个超时会**被重试**，答案就变成
-  两三次尝试之后才回来。
+  失败，不在触发条件里，所以客户端只看到一次尝试。
+
+  **一次尝试超时了会不会被重试，取决于触发条件里有没有 `5xx`**（或
+  `gateway-error`）。Envoy 源码里写着：非对冲的每次尝试超时，只有重试策略
+  指明了 `RETRY_ON_5XX` 或者 `RETRY_ON_GATEWAY_ERROR` 才会被重试。默认触发
+  条件（`connect-failure,refused-stream,unavailable,cancelled,
+  retriable-status-codes`）里**没有** `5xx`，所以默认也是**不重试** ——
+  `retriable-status-codes` 管的是状态码，超时没有状态码。实测：触发条件
+  改成 `5xx`，同一个慢后端就是三次尝试、3 秒多才回 504（`upstream_rq_retry`
+  动两次）；用默认触发条件则是一次尝试、1 秒（计数器不动）。标准 API 那边的
+  `retry.codes` 同理（T107）—— 它落到 `retriable-status-codes`，所以超时
+  不重试。
 - **什么算"值得重试"**（`retryOn.triggers`）。`retriable-4xx` 这一类里
   **只有 409** 一个状态码，`5xx` 则不认 409。两条路由、同样的请求：
 
@@ -925,7 +1018,7 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 | `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua（含 filter context）、Wasm、extProc（含影子模式）、**按标签挂** | T44、T45、T46、T60、T68、T94、T95、T102 | 44、45、46、60、68、94、95、102 | 是（Lua 另需 `enableLua`） |
 | `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
 | `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）、**Lua 校验级别**（`lua.validationType`）、**优雅退出**（`shutdown`）、**合网关**（`mergeGateways`）、**合后端**（`mergeBackends`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81、T96、T97、T98 | 20、21、76、80、81、96、97、98 | 是 |
-| `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径、**改写 Host**、**按优先级做故障转移** | T30、T54、T55、T61、T62、T63、T65、T92、T93 | 30、54、55、61、62、63、65、92、93 | 是 |
+| `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径、**改写 Host**、**按优先级做故障转移**、**按 cookie 匹配** | T30、T54、T55、T61、T62、T63、T65、T92、T93、T110 | 30、54、55、61、62、63、65、92、93、110 | 是 |
 | `SecurityPolicy` | 认证与授权：basicAuth、CORS（**凭据、暴露的头、来源正则**）、外部认证（**服务没了怎么办**）、API key、JWT、授权规则、CSRF 防护、**按标签挂**、**和父策略合并**（`mergeType`） | T28、T29、T40、T69、T70、T71、T72、T100、T101、T102、T105 | 28、29、40、69、70、71、72、100、101、102、105 | 是 |
 
 "清单"列是 `tests/e2e/gateway/manifests/` 下的文件名前缀。
@@ -963,7 +1056,8 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 - `Backend` 和 `BackendTrafficPolicy` 经常一起出现（T37 的故障转移就是
   `Backend.fallback` 配 `BackendTrafficPolicy.healthCheck`）。
 - `HTTPRouteFilter` 只覆盖标准 API 装不下的那部分：直接应答、gRPC 转码、
-  注入凭据、正则改路径、**改写 Host**（T92）、**按优先级做故障转移**（T93）。
+  注入凭据、正则改路径、**改写 Host**（T92）、**按优先级做故障转移**（T93）、
+  **按 cookie 匹配**（T110）。
   响应头改写（T31）和整条路径替换（T64）走的是标准
   `ResponseHeaderModifier` / `ReplaceFullPath`，**不是**这个 CRD。
 
@@ -1645,6 +1739,34 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     的字段**对这条路由直接消失**（T105）。`Replace` 不是合法的值，API server
     有 CEL 规则挡着。
 
+53. **`"0s"` 是把超时关掉，不是"立刻超时"**。`timeouts.request: "0s"` 落到 Envoy
+    是 `timeout: 0s` —— 零秒的**路由**超时，意思是"这一条没有超时"。反过来，
+    什么超时都不写的时候，Envoy 自己的默认是 **15 秒**（用户手册里写着），而
+    那 15 秒**不会**出现在 config_dump 里：dump 里没有 `timeout` 字段 ≠ 没有
+    超时（T106）。
+54. **`backendRequest` 是不是"整个请求的超时"，看这条规则有没有重试**。同一个
+    字段：没有 `retry` 就是路由的 `timeout`，有 `retry` 就是重试策略的
+    `per_try_timeout`。光看状态码分不出来（都是 504），得靠**计数器**：
+    `upstream_rq_timeout` 是路由超时，`upstream_rq_per_try_timeout` 是单次尝试
+    超时（T107）。
+55. **一次尝试超时了，默认触发条件下不重试**。Envoy 只有在重试策略里写了 `5xx`
+    或者 `gateway-error` 的时候才重试一次超时的尝试；默认触发条件
+    （`connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes`）
+    里**没有** `5xx`，而 `retriable-status-codes` 管的是**状态码** —— 超时没有
+    状态码。所以标准 API 的 `retry.codes: [504]` 也不会让超时被重试：实测写了
+    `attempts: 2` 的那条路由只有一次尝试（`upstream_rq_retry` 不动）（T107）。
+56. **计数器是每个代理副本各算各的**。请求落到哪个副本上，那个副本的计数器
+    才动 —— 只读**一个**副本的话，差值可能是 0，"计数器没动"和"计数器涨了"
+    读出来一样。得**整个代理集群加起来**（T107、T111）。
+57. **UDP 的 Service 端口是 `protocol: UDP`**，Envoy Gateway 自己建好，不用手写；
+    但 k3s 的 ServiceLB 只转发 TCP，所以 UDP 的用例只能在集群内访问（客户端是
+    集群里的 pod）。UDP 后端**不能用 `udpSocket` 就绪探针** —— API 服务器直接
+    拒（"strict decoding error: unknown field"），没有就绪探针的 Pod 照样起
+    得来（T111）。
+58. **UDP 的代理是不透明的**：后端看到的是**网关**的源地址，不是客户端的。
+    手册上明写着这一点，所以用例只能断言"数据报原样回来了"，不能断言"后端看到
+    了客户端的地址"（T111）。
+
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
 `tests/unit/test_backend_traffic_policy_helpers.sh` 守着它们 —— 读错字段的话，
@@ -1664,6 +1786,11 @@ config_dump 解析 —— 读错的话，"两个网关共用一份资源"和"两
 名字才是）、**在飞请求的计数**（一个正在排空的 Pod 计数是 0，所以计数得**整个代理
 集群**加起来），以及**正在被删掉的 Pod**（它还留着管理接口，但已经不接请求了，
 问它等于问排空前的世界）。
+
+这一批（T106–T111）的解析助手归 `tests/unit/test_timeout_helpers.sh` 管：
+**计数器求和**（每个副本各算各的，求和错了就是"计数器没动"）、**从 config_dump
+里按名字片段取一条路由**（cluster 和 route 的名字长得一样，取错了就拿到一个没有
+`match` 的 cluster），以及**请求的状态码和耗时**（超时那几个用例全靠它）。
 
 ---
 

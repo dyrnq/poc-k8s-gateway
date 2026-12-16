@@ -1,0 +1,44 @@
+# A query parameter as part of the route match.
+#
+# `HTTPRoute.rules[].matches[].queryParams` is an Extended feature of
+# the standard API: the query string is part of the match, not
+# something a filter looks at afterwards.
+#
+# The two rules of this route differ only in that condition, so the
+# request decides which backend answers:
+#
+#   ?team=blue  → echo-v1   (the rule with the condition)
+#   ?team=red   → echo-v2   (the rule without it)
+#   (no query)  → echo-v2
+#
+# The rule with the condition is the more specific one and therefore
+# the one that is checked first.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-query-param
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /query-param
+          queryParams:
+            - name: team
+              value: blue
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /query-param
+      backendRefs:
+        - name: echo-v2
+          port: 8080

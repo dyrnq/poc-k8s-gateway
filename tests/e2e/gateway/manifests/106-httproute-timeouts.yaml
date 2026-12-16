@@ -1,0 +1,145 @@
+# The request timeouts of the standard Gateway API.
+#
+# `HTTPRoute.rules[].timeouts` is the one timeout knob that lives in
+# the standard API — the BackendTrafficPolicy has a second one
+# (`timeout.http.requestTimeout`), and the two fight over the same
+# Envoy setting. These routes point at the slow backend of
+# 32-backendtrafficpolicy-timeout.yaml (socat sleeps five seconds
+# before it answers), so the status code and the time the request took
+# say more about the timeout than about the backend:
+#
+#   /timeout-request   timeouts.request: 2s        → 504 after ~2s
+#   /timeout-disabled  timeouts.request: 0s        → 200 after ~5s
+#   /timeout-backend   timeouts.backendRequest: 2s → 504 after ~2s
+#   /timeout-retry     the same, but with a retry   → the per-try timeout
+#
+# The last two are the interesting pair: `backendRequest` means two
+# different things depending on whether the rule carries a retry. With
+# a retry it is the timeout of *one* attempt, without one it is the
+# timeout of the whole request.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-timeout-request
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # The timeout of the whole transaction: the backend needs five
+    # seconds, the gateway gives up after two.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /timeout-request
+      timeouts:
+        request: "2s"
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+    # "0s" switches the timeout off — it does not mean "time out
+    # immediately". The request waits for the slow backend and gets its
+    # answer.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /timeout-disabled
+      timeouts:
+        request: "0s"
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-timeout-backend
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # Without a retry, `backendRequest` lands on the same knob as
+    # `request`: the timeout of the whole request.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /timeout-backend
+      timeouts:
+        backendRequest: "2s"
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+    # With a retry, the same field becomes the timeout of a *single
+    # attempt* (Envoy's per_try_timeout) and the timeout of the whole
+    # request is left alone.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /timeout-retry
+      timeouts:
+        backendRequest: "2s"
+      retry:
+        attempts: 2
+        codes:
+          - 504
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-timeout-priority
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # Both timeouts are set — the one of the standard API (two seconds)
+    # and the one of the BackendTrafficPolicy below (thirty seconds).
+    # The standard one wins, so the request is cut off after two
+    # seconds even though the policy allows half a minute.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /timeout-priority
+      timeouts:
+        request: "2s"
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+    # The same policy, but the route does not set a timeout of its own:
+    # the policy's thirty seconds apply, the slow backend answers
+    # after five and the request succeeds.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /timeout-policy
+      backendRefs:
+        - name: echo-slow
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-timeout-policy
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-timeout-priority
+  timeout:
+    http:
+      # Longer than the slow backend needs, so the policy alone never
+      # cuts a request off — the difference between the two rules of
+      # the route is what the assertion is about.
+      requestTimeout: 30s

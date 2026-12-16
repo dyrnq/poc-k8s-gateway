@@ -1,0 +1,62 @@
+# A filter that only fires for a request with a given cookie.
+#
+# `HTTPRouteFilter.spec.matches` is Envoy Gateway's own extension: it
+# adds a condition to the route the filter belongs to. The only thing
+# it can match on is a cookie — the type of the field carries nothing
+# but `cookies`.
+#
+# The filter answers with a status code and a body of its own, so the
+# answer says whether the filter fired:
+#
+#   Cookie: session=v1  → 418 "the cookie filter fired"
+#   (no cookie)         → 200 "backend-v2"
+#
+# The second rule of the route is the fallback: the same path, but
+# without the condition — and without the filter.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: eg-poc-cookie-filter
+  namespace: eg-poc
+spec:
+  matches:
+    - cookies:
+        - name: session
+          value: v1
+  directResponse:
+    statusCode: 418
+    body:
+      inline: "the cookie filter fired\n"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-cookie-filter
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cookie-filter
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: eg-poc-cookie-filter
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cookie-filter
+      backendRefs:
+        - name: echo-v2
+          port: 8080

@@ -1,0 +1,127 @@
+# UDP routing.
+#
+# The last of the four route kinds of the Gateway API that the POC
+# covers: the TCP route (T21), the gRPC route (T24) and the TLS route
+# (T25) are there, the UDP route was not.
+#
+# The Gateway needs a listener with `protocol: UDP`, and the route
+# needs a `UDPRoute` — the API group is `gateway.networking.k8s.io`,
+# and the version is `v1` (the `v1alpha2` of the Envoy Gateway user
+# manual is the same object: the CRD stores it as `v1` and serves the
+# older version as well).
+#
+# The backend is a socat that reads a datagram and writes it back, so
+# the payload that comes back is the payload that was sent.
+#
+# The Gateway has a proxy fleet of its own with a ClusterIP service:
+# the client of the case is a pod inside the cluster, so it does not
+# need a LoadBalancer.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-udp-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-udp
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-udp-proxy
+  listeners:
+    - name: udp
+      protocol: UDP
+      port: 8110
+      allowedRoutes:
+        kinds:
+          - kind: UDPRoute
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata:
+  name: eg-poc-udp
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-udp
+      namespace: eg-poc
+      sectionName: udp
+  rules:
+    - backendRefs:
+        - name: echo-udp
+          port: 5300
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-udp
+  namespace: eg-poc
+  labels:
+    app: echo-udp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-udp
+  template:
+    metadata:
+      labels:
+        app: echo-udp
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "UDP4-RECVFROM:5300,fork,reuseaddr"
+            - 'SYSTEM:"cat"'
+          ports:
+            - name: udp
+              containerPort: 5300
+              protocol: UDP
+          # No readiness probe: a UDP socket cannot be probed with TCP
+          # (the probe would never connect) and the API server of this
+          # cluster does not know the udpSocket probe either.
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-udp
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-udp
+  ports:
+    - name: udp
+      port: 5300
+      targetPort: 5300
+      protocol: UDP
