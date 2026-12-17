@@ -194,6 +194,26 @@ POC_UDP_ROUTE="${POC_UDP_ROUTE:-eg-poc-udp}"
 # counters of the other ones are not asserted.
 POC_CLUSTER_TIMEOUT_BACKEND="httproute/${POC_NAMESPACE}/eg-poc-timeout-backend/rule/0"
 POC_CLUSTER_TIMEOUT_RETRY="httproute/${POC_NAMESPACE}/eg-poc-timeout-backend/rule/1"
+# The active health check: two routes on the main gateway, one with an
+# HTTP probe and one with a TCP probe. The case reads the counters of
+# both clusters — the names are nearly the same, so they are spelled
+# out here.
+POC_CLUSTER_HC_HTTP="httproute/${POC_NAMESPACE}/eg-poc-active-health-check/rule/0"
+POC_CLUSTER_HC_TCP="httproute/${POC_NAMESPACE}/eg-poc-active-health-check-tcp/rule/0"
+# The filter of the stats endpoint, for the two clusters at once. The
+# filter of the admin endpoint is a regular expression that has to
+# match the whole name of the stat, so it has to stop at the point the
+# two names have in common: the name of the TCP cluster carries a
+# "-tcp" between the route and the rule.
+POC_CLUSTER_HC_FILTER="cluster.httproute/${POC_NAMESPACE}/eg-poc-active-health-check"
+# The paths of the two routes. They are siblings on purpose: a prefix
+# of one of them would be caught by the other route.
+POC_HC_HTTP_PATH="${POC_HC_HTTP_PATH:-/health/http}"
+POC_HC_TCP_PATH="${POC_HC_TCP_PATH:-/health/tcp}"
+# The port of the admin endpoint of a proxy pod, when the port-forward
+# to it is kept open (the health check case samples the counters every
+# few hundred milliseconds).
+POC_ADMIN_PORT="${POC_ADMIN_PORT:-19900}"
 # How often the access-log helper looks for the entry of a request
 # before it gives up. The log of the proxy is buffered, so the entry
 # may take a moment to show up.
@@ -491,6 +511,145 @@ count_responses() {
                 ;;
         esac
     done <<< "$out"
+}
+
+# An admin endpoint of a proxy pod, kept open.
+#
+# The cases that watch a counter need a sample every few hundred
+# milliseconds: a port-forward per sample costs seconds, and the
+# windows the health check case is after are seconds wide (the probe
+# interval of the policy).
+#
+# Usage:
+#   admin_open [gateway]   → sets ADMIN_PORT
+#   admin_get <path>       → the answer of the endpoint
+#   admin_close             → closes the port-forward
+admin_open() {
+    local gw="${1:-$POC_GATEWAY}" ns pod port j
+    local i=0
+    ns="$(envoy_proxy_namespace "${gw}")" || return 1
+    admin_close
+    for pod in $(live_fleet_pods "${ns}" \
+        "gateway.envoyproxy.io/owning-gateway-name=${gw}"); do
+        i=$((i + 1))
+        port=$((POC_ADMIN_PORT + i))
+        kubectl -n "${ns}" port-forward "pod/${pod}" "${port}:19000" \
+            >/dev/null 2>&1 &
+        ADMIN_PF_PID=$!
+        for j in $(seq 1 20); do
+            # The probe runs in a subshell: bash reports a refused
+            # connection itself, and that message would show up in the
+            # log every time — the port-forward is simply not up yet.
+            if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+                break
+            fi
+            sleep 1
+        done
+        ADMIN_PORT="${port}"
+        if admin_get "/stats" >/dev/null 2>&1; then
+            return 0
+        fi
+        admin_close
+    done
+    return 1
+}
+
+# The answer of the admin endpoint that admin_open connected to.
+admin_get() {
+    [ -n "${ADMIN_PORT:-}" ] || return 1
+    curl -sS --max-time 10 "http://127.0.0.1:${ADMIN_PORT}${1}" 2>/dev/null
+}
+
+# Close the port-forward of admin_open.
+admin_close() {
+    if [ -n "${ADMIN_PF_PID:-}" ]; then
+        kill "${ADMIN_PF_PID}" >/dev/null 2>&1 || true
+        wait "${ADMIN_PF_PID}" >/dev/null 2>&1 || true
+        ADMIN_PF_PID=""
+    fi
+    ADMIN_PORT=""
+}
+
+# The counters of the two health checked clusters.
+#
+# The stats of the admin endpoint carry the counters of every cluster of
+# the proxy, and the names of the two clusters of this case are nearly
+# the same: "eg-poc-active-health-check" is a prefix of
+# "eg-poc-active-health-check-tcp". The names are matched in full, so
+# the numbers of one cluster never land in the numbers of the other.
+#
+# Usage: hc_counters <stats-text>
+# Sets:
+#   HC_HTTP_ATTEMPT         the probes the HTTP checker made
+#   HC_HTTP_SUCCESS         the probes that answered with an accepted status
+#   HC_HTTP_FAILURE         the probes that failed
+#   HC_HTTP_NETWORK_FAILURE the probes that failed without an answer
+#   HC_HTTP_HEALTHY         the hosts of the cluster that are in the pool
+#   HC_HTTP_TOTAL           the hosts of the cluster
+#   HC_HTTP_EXCLUDED        the hosts the outlier detection excluded
+#   HC_HTTP_UPSTREAM_RQ     the requests the cluster answered
+#   HC_TCP_ATTEMPT, HC_TCP_SUCCESS, HC_TCP_FAILURE, HC_TCP_HEALTHY
+#   HC_TCP_UPSTREAM_RQ
+hc_counters() {
+    local stats="$1"
+    HC_HTTP_ATTEMPT="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_HTTP}.health_check.attempt")"
+    HC_HTTP_SUCCESS="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_HTTP}.health_check.success")"
+    HC_HTTP_FAILURE="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_HTTP}.health_check.failure")"
+    HC_HTTP_NETWORK_FAILURE="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_HTTP}.health_check.network_failure")"
+    HC_HTTP_HEALTHY="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_HTTP}.membership_healthy")"
+    HC_HTTP_TOTAL="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_HTTP}.membership_total")"
+    HC_HTTP_EXCLUDED="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_HTTP}.membership_excluded")"
+    HC_HTTP_UPSTREAM_RQ="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_HTTP}.upstream_rq_total")"
+    HC_TCP_ATTEMPT="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_TCP}.health_check.attempt")"
+    HC_TCP_SUCCESS="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_TCP}.health_check.success")"
+    HC_TCP_FAILURE="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_TCP}.health_check.failure")"
+    HC_TCP_HEALTHY="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_TCP}.membership_healthy")"
+    HC_TCP_UPSTREAM_RQ="$(stat_sum "${stats}" "cluster.${POC_CLUSTER_HC_TCP}.upstream_rq_total")"
+}
+
+# One sample of the counters of the health checked clusters.
+hc_sample() {
+    hc_counters "$(admin_get "/stats?filter=${POC_CLUSTER_HC_FILTER}")"
+}
+
+# The answer of the backend of the active health check case.
+#
+# The backend is a socat whose answer is put together by a shell
+# command, and that command reads the request: a request to
+# "/control/break" leaves a marker file behind, and every answer after
+# it is a 302. The host is not replaced and its address does not
+# change — only its answer does. That matters: a host that is
+# replaced by another one gets a fresh set of counters, and the
+# thresholds cannot be watched any more.
+#
+# The answer of the control request says what the backend does now:
+# a 302 when it is broken, a 200 when it is healthy. The slow one
+# answers late, but late is not what this check is about.
+#
+# Usage: health_backend <url> broken|slow|healthy
+health_backend() {
+    local url="$1" what="$2" path
+    case "${what}" in
+        broken) path="${POC_HC_HTTP_PATH}/control/break" ;;
+        slow) path="${POC_HC_HTTP_PATH}/control/slow" ;;
+        healthy) path="${POC_HC_HTTP_PATH}/control/heal" ;;
+        *)
+            echo "unknown answer: ${what}"
+            return 1
+            ;;
+    esac
+    gw_request "${url}${path}" >/dev/null || {
+        echo "the control request to ${path} did not come back"
+        return 1
+    }
+    case "${what}" in
+        broken) [ "${REQ_CODE}" = "302" ] ;;
+        *) [ "${REQ_CODE}" = "200" ] ;;
+    esac || {
+        echo "the backend answered with ${REQ_CODE} after the ${what} request"
+        return 1
+    }
+    return 0
 }
 
 # A request to the gateway, with the time it took.
@@ -1921,6 +2080,12 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-query-param" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-cookie-filter" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-canary" 180 || return 1
+
+    # The active health check: two routes on the main gateway, one with
+    # an HTTP probe and one with a TCP probe. The backend they share
+    # answers 302 or slowly, depending on the request it gets last.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-active-health-check" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-active-health-check-tcp" 180 || return 1
 
     # The UDP route has a Gateway of its own — a proxy that speaks UDP
     # needs a fleet of its own.
@@ -8004,6 +8169,267 @@ case_httproute_canary_routing() {
     echo "the marked traffic is pinned to the new backend, the rest is split 90:10"
 }
 
+# The active health check: the criterion (the status code), the
+# thresholds, the probe timeout, the recovery and the probe type.
+#
+# The evidence is the counters of the health checker, not the traffic:
+# a host that is out of the pool still gets requests (Envoy falls back
+# to it when nothing else is left), so "the requests still came
+# through" says nothing about the health check.
+#
+# The body of the case runs in a subshell: the port-forward to the
+# admin endpoint has to be closed when the case ends, and the subshell
+# does that on every way out of it.
+case_active_health_check() (
+    local url dump hc thc statuses path timeout interval unhealthy healthy
+    local failures_before successes_before network_before
+    local tcp_failures_before tcp_successes_before
+    local deadline successes_while_out
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # What Envoy was told to do. Envoy Gateway leaves `expectedStatuses`
+    # out of the policy and writes a criterion of "200 only" into the
+    # cluster — Envoy itself would accept 200 to 399.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    hc="$(printf '%s' "${dump}" | jq -c --arg c "${POC_CLUSTER_HC_HTTP}" '
+        [ .. | objects | select(.name? == $c) ] | .[0].health_checks[0] // empty')"
+    if [ -z "${hc}" ]; then
+        echo "the cluster ${POC_CLUSTER_HC_HTTP} has no health check"
+        return 1
+    fi
+    statuses="$(printf '%s' "${hc}" | jq -r '
+        .http_health_check.expected_statuses | map("\(.start)-\(.end)") | join(",")')"
+    if [ "${statuses}" != "200-201" ]; then
+        echo "the health check accepts '${statuses}', expected 200 only"
+        return 1
+    fi
+    path="$(printf '%s' "${hc}" | jq -r '.http_health_check.path // ""')"
+    if [ "${path}" != "/probe" ]; then
+        echo "the probe asks for '${path}', expected '/probe'"
+        return 1
+    fi
+    timeout="$(printf '%s' "${hc}" | jq -r '.timeout // ""')"
+    interval="$(printf '%s' "${hc}" | jq -r '.interval // ""')"
+    unhealthy="$(printf '%s' "${hc}" | jq -r '.unhealthy_threshold // ""')"
+    healthy="$(printf '%s' "${hc}" | jq -r '.healthy_threshold // ""')"
+    echo "the health check: ${timeout} timeout, ${interval} interval, ${unhealthy} failures, ${healthy} successes"
+    if [ "${timeout}" != "1s" ] || [ "${interval}" != "5s" ] ||
+       [ "${unhealthy}" != "3" ] || [ "${healthy}" != "3" ]; then
+        echo "the health check of the cluster is not the one of the policy"
+        return 1
+    fi
+    # The TCP probe looks at the connection, so it has no status code to
+    # accept — there is nothing to configure but the connection itself.
+    thc="$(printf '%s' "${dump}" | jq -c --arg c "${POC_CLUSTER_HC_TCP}" '
+        [ .. | objects | select(.name? == $c) ] | .[0].health_checks[0] // empty')"
+    if [ -z "${thc}" ] ||
+       [ "$(printf '%s' "${thc}" | jq -r '.tcp_health_check != null')" != "true" ]; then
+        echo "the cluster ${POC_CLUSTER_HC_TCP} has no TCP health check"
+        return 1
+    fi
+    if [ "$(printf '%s' "${thc}" | jq -r '.http_health_check != null')" = "true" ]; then
+        echo "the TCP probe has an HTTP health check"
+        return 1
+    fi
+
+    # The routes answer. The traffic is also what makes the health
+    # checker use the interval of the policy: a cluster that never had
+    # traffic is probed every 60 seconds (Envoy's "no traffic
+    # interval"), not every five.
+    #
+    # The backend is healthy again before the first request: a run that
+    # failed halfway leaves a marker file in the container, and the next
+    # run would start with a backend that answers a 302.
+    health_backend "${url}" healthy || {
+        echo "cannot change the answer of the backend"
+        return 1
+    }
+    gw_request "${url}${POC_HC_HTTP_PATH}" >/dev/null
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the route ${POC_HC_HTTP_PATH} answered with ${REQ_CODE}, expected 200"
+        return 1
+    fi
+    gw_request "${url}${POC_HC_TCP_PATH}" >/dev/null
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the route ${POC_HC_TCP_PATH} answered with ${REQ_CODE}, expected 200"
+        return 1
+    fi
+
+    # The counters of one proxy pod. Every replica of the fleet runs
+    # its own health checker, so the case watches one of them.
+    trap 'admin_close' EXIT
+    admin_open "${POC_GATEWAY}" || {
+        echo "cannot reach the admin endpoint of ${POC_GATEWAY}"
+        return 1
+    }
+    hc_sample
+    # A cluster that never had traffic is probed every 60 seconds
+    # (Envoy's "no traffic interval"), not every five — and the load
+    # balancer spreads the requests over the replicas, so the traffic
+    # has to reach the pod the case watches. The case sends requests
+    # until that pod has answered one of each route.
+    deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if [ "${HC_HTTP_UPSTREAM_RQ}" -gt 0 ] && [ "${HC_TCP_UPSTREAM_RQ}" -gt 0 ]; then
+            break
+        fi
+        gw_request "${url}${POC_HC_HTTP_PATH}" >/dev/null
+        gw_request "${url}${POC_HC_TCP_PATH}" >/dev/null
+        hc_sample
+        sleep 0.2
+    done
+    if [ "${HC_HTTP_UPSTREAM_RQ}" -eq 0 ] || [ "${HC_TCP_UPSTREAM_RQ}" -eq 0 ]; then
+        echo "the proxy that is watched never answered a request (http ${HC_HTTP_UPSTREAM_RQ}, tcp ${HC_TCP_UPSTREAM_RQ})"
+        return 1
+    fi
+    failures_before="${HC_HTTP_FAILURE}"
+    successes_before="${HC_HTTP_SUCCESS}"
+    network_before="${HC_HTTP_NETWORK_FAILURE}"
+    tcp_failures_before="${HC_TCP_FAILURE}"
+    tcp_successes_before="${HC_TCP_SUCCESS}"
+    # The host has to be in the pool before the case measures anything:
+    # a run that failed halfway leaves the backend answering a 302, and
+    # the host of that run is still out of the pool. It takes three
+    # good probes to come back.
+    deadline=$((SECONDS + 120))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        hc_sample
+        [ "${HC_HTTP_HEALTHY}" = "1" ] && break
+        sleep 0.2
+    done
+    if [ "${HC_HTTP_HEALTHY}" != "1" ]; then
+        echo "the host did not come back into the pool before the case started"
+        return 1
+    fi
+    failures_before="${HC_HTTP_FAILURE}"
+    successes_before="${HC_HTTP_SUCCESS}"
+    echo "before: http[attempts=${HC_HTTP_ATTEMPT}, failures=${failures_before}, successes=${successes_before}, healthy=${HC_HTTP_HEALTHY}] tcp[attempts=${HC_TCP_ATTEMPT}, failures=${tcp_failures_before}, successes=${tcp_successes_before}, healthy=${HC_TCP_HEALTHY}]"
+
+    # The backend answers a 302 now — a status code the criterion does
+    # not accept.
+    health_backend "${url}" broken || {
+        echo "cannot change the answer of the backend"
+        return 1
+    }
+    deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        hc_sample
+        [ "${HC_HTTP_HEALTHY}" = "0" ] && break
+        sleep 0.2
+    done
+    if [ "${HC_HTTP_HEALTHY}" != "0" ]; then
+        echo "the host is still in the pool after $((HC_HTTP_FAILURE - failures_before)) failures"
+        return 1
+    fi
+    echo "the host left the pool after $((HC_HTTP_FAILURE - failures_before)) failures (the threshold is ${unhealthy})"
+    # A status code that the criterion does not accept takes the host
+    # out right away: Envoy counts the failure and ignores the
+    # threshold.
+    if [ "$((HC_HTTP_FAILURE - failures_before))" -ge "${unhealthy}" ]; then
+        echo "the host needed ${unhealthy} failures to leave the pool — the threshold was counted"
+        return 1
+    fi
+    if [ "${HC_HTTP_TOTAL}" != "1" ]; then
+        echo "the cluster has ${HC_HTTP_TOTAL} hosts, expected one"
+        return 1
+    fi
+    if [ "${HC_HTTP_EXCLUDED}" != "0" ]; then
+        echo "the host was excluded by the outlier detection (${HC_HTTP_EXCLUDED}) — that is a different mechanism"
+        return 1
+    fi
+
+    # The TCP probe kept working: it looks at the connection and not at
+    # the answer, so the 302 of the backend is none of its business.
+    deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        hc_sample
+        [ "${HC_TCP_SUCCESS}" -gt "${tcp_successes_before}" ] && break
+        sleep 0.2
+    done
+    if [ "${HC_TCP_SUCCESS}" -le "${tcp_successes_before}" ]; then
+        echo "the TCP probe did not run while the HTTP probe was failing"
+        return 1
+    fi
+    if [ "${HC_TCP_FAILURE}" != "${tcp_failures_before}" ]; then
+        echo "the TCP probe failed (${HC_TCP_FAILURE} failures, was ${tcp_failures_before}) — it does not look at the answer"
+        return 1
+    fi
+    if [ "${HC_TCP_HEALTHY}" != "1" ]; then
+        echo "the TCP cluster has no healthy host"
+        return 1
+    fi
+    echo "the TCP probe kept succeeding (${HC_TCP_SUCCESS} successes) while the HTTP probe was failing"
+
+    # The backend answers slowly now: the answer takes five seconds,
+    # the probe waits one. A probe that times out is a failure — and a
+    # failure without an answer.
+    health_backend "${url}" slow || {
+        echo "cannot change the answer of the backend"
+        return 1
+    }
+    failures_before="${HC_HTTP_FAILURE}"
+    network_before="${HC_HTTP_NETWORK_FAILURE}"
+    successes_before="${HC_HTTP_SUCCESS}"
+    # Two probes have to time out: one is not enough to tell a timeout
+    # from the probe that was on its way when the backend changed its
+    # answer.
+    deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        hc_sample
+        [ "$((HC_HTTP_NETWORK_FAILURE - network_before))" -ge 2 ] && break
+        sleep 0.2
+    done
+    if [ "$((HC_HTTP_NETWORK_FAILURE - network_before))" -lt 2 ]; then
+        echo "the probe did not time out (network failures: ${HC_HTTP_NETWORK_FAILURE}, was ${network_before})"
+        return 1
+    fi
+    echo "the probe timed out: failures ${failures_before} → ${HC_HTTP_FAILURE}, network failures ${network_before} → ${HC_HTTP_NETWORK_FAILURE}"
+    if [ "$((HC_HTTP_FAILURE - failures_before))" -lt "$((HC_HTTP_NETWORK_FAILURE - network_before))" ]; then
+        echo "a probe that timed out was not counted as a failure"
+        return 1
+    fi
+    if [ "${HC_HTTP_SUCCESS}" != "${successes_before}" ]; then
+        echo "a probe that timed out was counted as a success"
+        return 1
+    fi
+
+    # The backend answers normally again. The host comes back — but not
+    # after one success: the policy asks for three.
+    successes_before="${HC_HTTP_SUCCESS}"
+    health_backend "${url}" healthy || {
+        echo "cannot change the answer of the backend"
+        return 1
+    }
+    deadline=$((SECONDS + 90))
+    successes_while_out=0
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        hc_sample
+        if [ "${HC_HTTP_HEALTHY}" = "0" ]; then
+            successes_while_out="${HC_HTTP_SUCCESS}"
+            sleep 0.2
+            continue
+        fi
+        break
+    done
+    if [ "${HC_HTTP_HEALTHY}" != "1" ]; then
+        echo "the host did not come back into the pool"
+        return 1
+    fi
+    echo "the host came back after $((HC_HTTP_SUCCESS - successes_before)) successes"
+    if [ "$((HC_HTTP_SUCCESS - successes_before))" -lt "${healthy}" ]; then
+        echo "the host came back after fewer than ${healthy} successes"
+        return 1
+    fi
+    if [ "$((successes_while_out - successes_before))" -gt 2 ]; then
+        echo "the host was still out of the pool after $((successes_while_out - successes_before)) successes"
+        return 1
+    fi
+    echo "a wrong status code takes the host out at once, a timeout is a failure, and it takes ${healthy} successes to get it back"
+)
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -8126,6 +8552,7 @@ validate() {
     run_case "T110 a filter that fires for a given cookie (HTTPRouteFilter matches)" case_httproutefilter_cookie_match
     run_case "T111 a UDP route round-trips its payload (UDPRoute)" case_udproute
     run_case "T112 a canary release (header match and weighted split)" case_httproute_canary_routing
+    run_case "T113 the active health check (criterion, thresholds, probe timeout)" case_active_health_check
 
     echo
     echo "=========================================="

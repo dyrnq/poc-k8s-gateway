@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 112 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 113 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 112 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 113 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -247,6 +247,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T110 | a filter that fires for a given cookie (HTTPRouteFilter matches) | 过滤器只对带某个 cookie 的请求生效（`HTTPRouteFilter.spec.matches`）：`Cookie: session=v1` → 过滤器自己回 418，别的请求 → 兜底规则 backend-v2。这个匹配条件**只能匹配 cookie** —— 字段里没有别的种类 |
 | T111 | a UDP route round-trips its payload (UDPRoute) | UDP 路由（`UDPRoute`）：数据报原样回来（后端是个 socat，读到什么写回什么）。计数器 `udp.service.downstream_sess_rx_datagrams` / `_tx_datagrams` 各 +1，`downstream_sess_no_route` 不动 |
 | T112 | a canary release (header match and weighted split) | 金丝雀的**两件事**：**定向**（`matches[].headers` → 带 `x-canary: true` 的请求**确定**走新后端，20 次请求 20 次都是 backend-v2）和**放量**（兜底规则按 `weight` 90:10 分摊，200 次请求新后端拿到约 20 次）。两者不是一回事：定向是确定性的，放量是按请求抽签的。config_dump 里定向规则是 `match.headers`（`x-canary` = `true`），放量的权重落在 **EDS 的 locality** 上（`backend/0=90`、`backend/1=10`），不是 `weighted_clusters` |
+| T113 | the active health check (criterion, thresholds, probe timeout) | 主动健康检查（`BackendTrafficPolicy.spec.healthCheck.active`）的**五件事**：**判据**（不写 `expectedStatuses` 时，config_dump 里是 `expected_statuses: 200-201`，**只认 200** —— Envoy 自己会认 200-399）、**阈值**（答复的状态码一旦不在判据里，**阈值被忽略**，实测 1 次失败就出池，阈值写的是 3）、**探针超时**（超时算一次失败，**也算**一次"没有答复"的失败：`health_check.failure` 和 `health_check.network_failure` 一起涨）、**恢复**（要连续 `healthyThreshold` 次成功才回池，实测 3 次）、**探针类型**（TCP 探针**只看连接**：后端答 302、答 5 秒，它一次都没失败过）。证据是**计数器**不是流量 —— 出池的主机照样接请求 |
 
 ---
 
@@ -937,6 +938,58 @@ locality，`locality.region` 写成 `<cluster>/backend/<j>`，权重在
 
 回滚就是改路由：把 `weight` 调回去，或者调成 0。Envoy Gateway 收到新的路由
 就往数据面推，没有别的动作。
+
+### 主动健康检查：判据、阈值、超时、恢复、探针类型
+
+`BackendTrafficPolicy.spec.healthCheck.active` 是网关主动去问后端"你好吗"。
+用例（T113）把它拆成**五件事**去量：判据（什么样的答复算数）、阈值（几次不算数
+的答复把主机踢出池子）、探针超时（探针等多久）、恢复（几次好好的答复让主机回
+池）、探针类型（HTTP 还是 TCP）。
+
+量的是**计数器**，不是流量。出池的主机照样接请求 —— 没有健康的主机可挑的时候
+Envoy 会回退到它身上，所以"请求还是通了"说明不了健康检查发生过什么。
+
+**判据：Envoy Gateway 默认只认 200**。策略里不写 `expectedStatuses`，写进
+config_dump 的是：
+
+```json
+"expected_statuses": [{"start": 200, "end": 201}]
+```
+
+Envoy 自己默认认 200 到 399，Envoy Gateway 不一样。所以后端答一个 302（重定向，
+对健康检查来说就是个失败）在 Envoy Gateway 下**是**失败。
+
+**阈值：状态码不对，阈值就被忽略**。策略写的是 `unhealthyThreshold: 3`，主机却是
+**第一次**失败就出池了 —— `health_check.failure` 涨 1，`membership_healthy` 变成 0。
+Envoy 的手册说得很直白：答复的状态码不在 `expected_statuses` 里的时候，这个阈值
+**不算**，主机**立刻**算不健康。
+
+**探针超时：超时是失败，也是"没有答复"的失败**。后端答得慢（5 秒），探针只等
+1 秒 —— `health_check.failure` 涨，`health_check.network_failure` **也**涨。
+Envoy 没有单独的"超时"计数器：网络失败就是它。
+
+**恢复：要连续的成功**。`healthyThreshold: 3` 就要**三次**连续的成功，主机才回
+池。两次成功之后它还在池外。
+
+**TCP 探针只看连接**。同样的后端、同样的 302、同样的 5 秒，TCP 探针
+（`type: TCP`）一次都没失败过 —— 它只 connect 一下，连上了就算健康，一个字节都
+不发。
+
+**没走过流量的集群，探针按 60 秒一次**。Envoy 的 `no_traffic_interval` 默认是
+60 秒：一个从来没走过流量的集群按这个节奏探，而不是策略里的 5 秒。所以用例先发
+一点流量过去，再开始看计数器。
+
+**后端自己换答案：用请求说，不用 exec**。后端是个 socat，答复是 shell 命令拼出来
+的，那条命令读请求：请求里有 `/control/break` 就留下一个标记文件，之后所有答复
+都是 302；`/control/slow` 让它答 5 秒；`/control/heal` 把标记拿走。主机还是那个
+主机，地址没变，计数器也没清零 —— 换了主机的话，阈值就看不出来了。
+
+**计数器的名字长得像，过滤器别停早**。两个集群的名字是
+`httproute/eg-poc/eg-poc-active-health-check/rule/0` 和
+`httproute/eg-poc/eg-poc-active-health-check-tcp/rule/0` —— TCP 那个的中间多一个
+`-tcp`。admin 接口的 `filter` 是**正则**，要匹配整个名字，所以过滤器停在
+`/rule/0` 就**只找得到 HTTP 那个**集群的计数器，TCP 的一直是 0，看起来像"探针
+根本没跑"。
 
 ### 被动健康检查、熔断阈值与重试的细节
 
@@ -1830,6 +1883,25 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     "取 `|` 后面的状态码"取出来的就是 body 自己。这样的请求会被算成"没有状态
     码"而**悄悄漏掉**，用例数出来的次数比真正发出去的少（T112）。
 
+62. **主动健康检查的判据，Envoy Gateway 默认只认 200**。不写 `expectedStatuses`
+    时，config_dump 里是 `expected_statuses: 200-201`；Envoy 自己默认是 200 到
+    399。后端答一个 302，在 Envoy Gateway 下是失败，在 Envoy 默认下不是（T113）。
+63. **答复的状态码不对，阈值就被忽略**。`unhealthyThreshold: 3` 拦不住一个答
+    302 的后端 —— Envoy 的手册写着，状态码不在 `expected_statuses` 里的时候这个
+    阈值**不算**，主机立刻出池。实测 1 次失败就出池（T113）。
+64. **探针超时没有单独的计数器**。超时是 `health_check.failure` **加**
+    `health_check.network_failure`（"没有答复的失败"）。想知道超时了多少次，只能看
+    network_failure —— Envoy 的计数器里没有"超时"这一项（T113）。
+65. **admin 接口的 `filter` 是正则，要匹配整个名字**。两个健康检查集群的名字只差
+    一个中间的 `-tcp`，过滤器停在 `/rule/0` 就只找得到一个集群的计数器，另一个
+    一直是 0 —— 看起来像"那个探针根本没跑"（T113）。
+66. **没走过流量的集群按 60 秒探**。Envoy 的 `no_traffic_interval` 默认 60 秒，
+    策略里的 `interval: 5s` 对它不生效。先发一点流量过去，探针才按 5 秒的节奏
+    跑（T113）。
+67. **出池的主机照样接请求**。没有健康的主机可挑的时候，Envoy 会回退到出池的
+    主机上，所以"请求还是通了"说明不了健康检查的状态。要看的是
+    `membership_healthy` 和 `health_check.*` 这几个计数器（T113）。
+
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
 `tests/unit/test_backend_traffic_policy_helpers.sh` 守着它们 —— 读错字段的话，
@@ -1848,6 +1920,12 @@ config_dump 解析 —— 读错的话，"两个网关共用一份资源"和"两
 它把"body + 状态码"那一行拆开，分成"老后端答的""新后端答的""别的"三堆。
 拆错了的话，"20 次带标记的请求全到了新后端"和"20 次里有 1 次漏掉了"读出来
 是一样的。
+
+主动健康检查那条用例（T113）的计数助手归 `tests/unit/test_health_check_helpers.sh`
+管：它从 admin 接口的 `/stats` 文本里把两个集群的计数器**分开**数。读错了的话，
+"HTTP 集群的探针在失败"和"TCP 集群的探针在失败"读出来是一样的 —— 两个集群的
+名字只差一个中间的 `-tcp`，匹配的时候停在前缀上就会把一个集群的头数到另一个
+集群里去。
 
 同一份单测还守着这一组新加的解析助手：数据面里的**路由配置名字**（Envoy 自己
 的那两条 `local_route` / `ready_route` 每个代理都有，**不是**分得清两者的东西 ——

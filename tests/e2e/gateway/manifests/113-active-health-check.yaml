@@ -1,0 +1,169 @@
+# The active health check itself: the criterion (the status code), the
+# thresholds, the probe timeout and the probe type.
+#
+# The backend is a socat whose answer is put together by a shell
+# command, and that command reads the request and looks at two marker
+# files in the container:
+#
+#   /tmp/hc-broken   → the answer is a 302 (a 302 is not a 200, and
+#                      Envoy Gateway's default criterion is "200 only")
+#   /tmp/hc-slow     → the answer takes five seconds (longer than the
+#                      one second the probe waits)
+#
+# The case changes the answer with a request and not with an exec: a
+# request to "/control/break" leaves the first marker behind, a request
+# to "/control/slow" the second one, and a request to "/control/heal"
+# takes both away. The host is not replaced and its address does not
+# change — only its answer does. That matters: a host that is replaced
+# by another one gets a fresh set of counters, and the thresholds
+# cannot be watched any more.
+#
+# The policy leaves `expectedStatuses` out on purpose. Envoy Gateway
+# says it defaults to 200 only, while Envoy itself would accept
+# 200-399 — the case reads the config dump to see what Envoy Gateway
+# really wrote into the cluster.
+#
+# The interval is five seconds, not two: the case has to catch the
+# moments between the probes (the host leaving the pool, the host
+# coming back), and a window of five seconds is wide enough to be
+# caught on a loaded machine.
+#
+# The second route is the same backend with a TCP probe: a TCP probe
+# only looks at the connection, so it does not care whether the answer
+# is a 302 or takes five seconds.
+#
+# The two paths are siblings on purpose: a prefix of one of them would
+# be caught by the other route.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-health
+  namespace: eg-poc
+  labels:
+    app: echo-health
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-health
+  template:
+    metadata:
+      labels:
+        app: echo-health
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            - 'SYSTEM:"read -r req; while read -r line; do case $line in ?) ;; *) break ;; esac; done; case $req in *control/break*) touch /tmp/hc-broken; rm -f /tmp/hc-slow ;; *control/heal*) rm -f /tmp/hc-broken /tmp/hc-slow ;; *control/slow*) rm -f /tmp/hc-broken; touch /tmp/hc-slow ;; esac; if [ -f /tmp/hc-slow ]; then sleep 5; fi; if [ -f /tmp/hc-broken ]; then printf ''HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n''; else printf ''HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok''; fi"'
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-health
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-health
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-active-health-check
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /health/http
+      backendRefs:
+        - name: echo-health
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-active-health-check
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-active-health-check
+  healthCheck:
+    active:
+      type: HTTP
+      http:
+        path: /probe
+      timeout: 1s
+      interval: 5s
+      # Three failures make the host unhealthy, three successes make it
+      # healthy again — the thresholds are the point of the case, so
+      # they are not left at their defaults (3 and 1).
+      unhealthyThreshold: 3
+      healthyThreshold: 3
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-active-health-check-tcp
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /health/tcp
+      backendRefs:
+        - name: echo-health
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-active-health-check-tcp
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-active-health-check-tcp
+  healthCheck:
+    active:
+      type: TCP
+      # The TCP checker only looks at the connection: no payload is
+      # sent, none is expected.
+      tcp: {}
+      timeout: 1s
+      interval: 5s
