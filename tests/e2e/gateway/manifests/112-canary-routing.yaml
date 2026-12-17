@@ -1,0 +1,52 @@
+# A canary release: targeted traffic for the testers, a small slice of
+# the rest for the users.
+#
+# The two rules of this route differ in their match condition, and both
+# of them answer on the same path:
+#
+#   x-canary: true  → echo-v2   (the rule with the condition — the
+#                             testers are pinned to the new backend,
+#                             the traffic is not a lottery)
+#   (no header)     → echo-v1 90%, echo-v2 10%   (the fallback rule —
+#                             the new backend gets a small slice of the
+#                             real traffic)
+#
+# Both patterns are standard Gateway API: `matches[].headers` for the
+# targeting, `backendRefs[].weight` for the share.
+#
+# The weights are relative to the backendRefs of their own rule — the
+# fallback rule splits its traffic 90:10, it does not share the scale
+# with the rule above it.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-canary
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /canary
+          headers:
+            - name: x-canary
+              value: "true"
+      backendRefs:
+        - name: echo-v2
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /canary
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+          weight: 90
+        - name: echo-v2
+          port: 8080
+          weight: 10

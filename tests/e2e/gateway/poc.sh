@@ -452,6 +452,47 @@ envoy_route() {
           | select(.match? != null) ] | .[0] // empty' 2>/dev/null
 }
 
+# Count the answers of a request loop: one line per request, the body
+# and the status code of the request ("backend-v1|200").
+#
+# The result is in three variables:
+#
+#   RESP_V1       the requests that the first backend answered
+#   RESP_V2       the requests that the second backend answered
+#   RESP_BAD      the requests that answered with anything else — a
+#                 status code that is not 200, or a body of neither
+#                 backend
+#   RESP_BAD_LINE the first of them, for the message of the case
+#
+# The status code is part of the line on purpose: a request that never
+# reached a backend (a 500 with an empty body, for instance) would
+# otherwise be counted as nothing at all.
+count_responses() {
+    local out="$1" line code body
+    RESP_V1=0
+    RESP_V2=0
+    RESP_BAD=0
+    RESP_BAD_LINE=""
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        code="${line##*|}"
+        body="${line%%|*}"
+        if [ "$code" != "200" ]; then
+            RESP_BAD=$((RESP_BAD + 1))
+            [ -z "${RESP_BAD_LINE}" ] && RESP_BAD_LINE="${line}"
+            continue
+        fi
+        case "$body" in
+            *backend-v1*) RESP_V1=$((RESP_V1 + 1)) ;;
+            *backend-v2*) RESP_V2=$((RESP_V2 + 1)) ;;
+            *)
+                RESP_BAD=$((RESP_BAD + 1))
+                [ -z "${RESP_BAD_LINE}" ] && RESP_BAD_LINE="${line}"
+                ;;
+        esac
+    done <<< "$out"
+}
+
 # A request to the gateway, with the time it took.
 #
 # The time is curl's own: the wall clock around `kubectl exec` would
@@ -1879,6 +1920,7 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-timeout-priority" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-query-param" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-cookie-filter" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-canary" 180 || return 1
 
     # The UDP route has a Gateway of its own — a proxy that speaks UDP
     # needs a fleet of its own.
@@ -7840,6 +7882,128 @@ case_udproute() {
     echo "the datagram went through the UDP listener and came back unchanged"
 }
 
+# A canary release: the testers are pinned to the new backend, the
+# users get a small slice of it.
+#
+# The route has two rules on the same path. The first one asks for the
+# header "x-canary: true" and goes to the new backend; the second one
+# splits the traffic 90:10 between the old and the new one.
+#
+# The two mechanisms are not the same thing and mixing them up is the
+# usual mistake:
+#
+#   - the targeting is deterministic — every marked request reaches the
+#     new backend, there is no lottery in it;
+#   - the share is a lottery — the rest of the traffic is split by
+#     weight, request by request.
+#
+# The case checks both, and then looks at what Envoy was told to do:
+# the header matcher of the first rule and the weights of the two
+# endpoints of the second one.
+case_httproute_canary_routing() {
+    local url marked=20 count=200
+    local out dump eds hdr weights
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # The marked traffic: every request has to reach the new backend.
+    # One exec with a loop inside the pod — 20 `kubectl exec` calls
+    # would add half a minute to the run.
+    #
+    # The body and the status code end up on one line: the backend
+    # ends its answer with a newline, and `tr` takes it away, so that
+    # the line of curl's `-w` does not become a line of its own.
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- sh -c "
+        i=0
+        while [ \$i -lt ${marked} ]; do
+            curl -sS --max-time 10 -H 'x-canary: true' -w '|%{http_code}' '${url}/canary' | tr -d '\n'
+            echo
+            i=\$((i + 1))
+        done" 2>/dev/null)"
+    count_responses "${out}"
+    echo "marked: backend-v1=${RESP_V1}, backend-v2=${RESP_V2}, failed=${RESP_BAD} (of ${marked})"
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a marked request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    if [ "${RESP_V1}" -ne 0 ] || [ "${RESP_V2}" -ne "$marked" ]; then
+        echo "the marked traffic must all reach the new backend, but ${RESP_V1} of ${marked} went to the old one"
+        return 1
+    fi
+
+    # The rest of the traffic: 200 requests, a tenth of them to the new
+    # backend.
+    out="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- sh -c "
+        i=0
+        while [ \$i -lt ${count} ]; do
+            curl -sS --max-time 10 -w '|%{http_code}' '${url}/canary' | tr -d '\n'
+            echo
+            i=\$((i + 1))
+        done" 2>/dev/null)"
+    count_responses "${out}"
+    echo "unmarked: backend-v1=${RESP_V1}, backend-v2=${RESP_V2}, failed=${RESP_BAD} (of ${count})"
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    # A tenth of 200 is 20. The bound is wide (a few percent to a
+    # quarter) because the split is a lottery: 20 ± 4 is what the
+    # weights say, not what every run has to deliver.
+    if [ "${RESP_V2}" -lt 4 ] || [ "${RESP_V2}" -gt 46 ]; then
+        echo "the new backend got ${RESP_V2} of ${count} requests, expected about 20"
+        return 1
+    fi
+    if [ "${RESP_V1}" -lt 154 ] || [ "${RESP_V1}" -gt 196 ]; then
+        echo "the old backend got ${RESP_V1} of ${count} requests, expected about 180"
+        return 1
+    fi
+
+    # What Envoy was told to do: the first rule matches on the header,
+    # the second one has no header at all.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    hdr="$(envoy_route "${dump}" "eg-poc-canary/rule/0" | \
+        jq -r '.match.headers[0].name // ""')"
+    if [ "$hdr" != "x-canary" ]; then
+        echo "the first rule matches on the header '${hdr}', expected 'x-canary'"
+        return 1
+    fi
+    hdr="$(envoy_route "${dump}" "eg-poc-canary/rule/0" | \
+        jq -r '.match.headers[0].string_match.exact // ""')"
+    if [ "$hdr" != "true" ]; then
+        echo "the first rule matches on 'x-canary: ${hdr}', expected 'true'"
+        return 1
+    fi
+    hdr="$(envoy_route "${dump}" "eg-poc-canary/rule/1" | \
+        jq -r '.match.headers // [] | length')"
+    if [ "$hdr" != "0" ]; then
+        echo "the second rule has ${hdr} header matches, expected none"
+        return 1
+    fi
+
+    # The weights of the second rule: Envoy Gateway does not use
+    # weighted_clusters for this — it puts one endpoint per backendRef
+    # into the cluster and gives the localities the weights of the
+    # backendRefs.
+    eds="$(envoy_admin_fetch "/config_dump?include_eds" "${POC_GATEWAY}")" || {
+        echo "cannot read the endpoints of ${POC_GATEWAY}"
+        return 1
+    }
+    weights="$(printf '%s' "${eds}" | jq -r --arg c "httproute/${POC_NAMESPACE}/eg-poc-canary/rule/1" \
+        --arg p "httproute/${POC_NAMESPACE}/eg-poc-canary/rule/1/" '
+        [ .. | objects | select(.cluster_name? == $c) | .endpoints[]?
+          | {region: (.locality.region | ltrimstr($p)), w: .load_balancing_weight} ]
+        | unique_by(.region) | sort_by(.region)
+        | map("\(.region)=\(.w)") | join(" ")')"
+    echo "the endpoints of the second rule: ${weights}"
+    if [ "${weights}" != "backend/0=90 backend/1=10" ]; then
+        echo "the weights of the second rule are '${weights}', expected 'backend/0=90 backend/1=10'"
+        return 1
+    fi
+    echo "the marked traffic is pinned to the new backend, the rest is split 90:10"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -7961,6 +8125,7 @@ validate() {
     run_case "T109 routing by query parameter (HTTPRoute queryParams)" case_httproute_query_param
     run_case "T110 a filter that fires for a given cookie (HTTPRouteFilter matches)" case_httproutefilter_cookie_match
     run_case "T111 a UDP route round-trips its payload (UDPRoute)" case_udproute
+    run_case "T112 a canary release (header match and weighted split)" case_httproute_canary_routing
 
     echo
     echo "=========================================="

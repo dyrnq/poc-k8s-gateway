@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 111 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 112 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 111 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 112 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -246,6 +246,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T109 | routing by query parameter (HTTPRoute queryParams) | 按查询参数选路（`matches[].queryParams`）：`?team=blue` → backend-v1，`?team=red` 和不带参数 → 兜底规则 backend-v2。config_dump 里是 `match.query_parameters`（name `team`、exact `blue`） |
 | T110 | a filter that fires for a given cookie (HTTPRouteFilter matches) | 过滤器只对带某个 cookie 的请求生效（`HTTPRouteFilter.spec.matches`）：`Cookie: session=v1` → 过滤器自己回 418，别的请求 → 兜底规则 backend-v2。这个匹配条件**只能匹配 cookie** —— 字段里没有别的种类 |
 | T111 | a UDP route round-trips its payload (UDPRoute) | UDP 路由（`UDPRoute`）：数据报原样回来（后端是个 socat，读到什么写回什么）。计数器 `udp.service.downstream_sess_rx_datagrams` / `_tx_datagrams` 各 +1，`downstream_sess_no_route` 不动 |
+| T112 | a canary release (header match and weighted split) | 金丝雀的**两件事**：**定向**（`matches[].headers` → 带 `x-canary: true` 的请求**确定**走新后端，20 次请求 20 次都是 backend-v2）和**放量**（兜底规则按 `weight` 90:10 分摊，200 次请求新后端拿到约 20 次）。两者不是一回事：定向是确定性的，放量是按请求抽签的。config_dump 里定向规则是 `match.headers`（`x-canary` = `true`），放量的权重落在 **EDS 的 locality** 上（`backend/0=90`、`backend/1=10`），不是 `weighted_clusters` |
 
 ---
 
@@ -889,6 +890,53 @@ Envoy 那边是 `match.cookies`。
 
 用例里的 UDP 客户端是 `poc-tcp-client`（只有它装了 socat），网关的 Service
 是 ClusterIP 的 —— 客户端在集群里，不需要 LoadBalancer。
+
+### 金丝雀：定向和放量是两回事
+
+网关上做金丝雀，标准 API 里就有两样东西，一样是**定向**（把某些请求**确定**
+地送到新后端），一样是**放量**（按比例把流量分给新旧两版）。用例（T112）把
+两样放在**同一条路径**上：
+
+```yaml
+rules:
+  - matches:
+      - path: {type: PathPrefix, value: /canary}
+        headers:
+          - name: x-canary
+            value: "true"
+    backendRefs:
+      - {name: echo-v2, port: 8080}
+  - matches:
+      - path: {type: PathPrefix, value: /canary}
+    backendRefs:
+      - {name: echo-v1, port: 8080, weight: 90}
+      - {name: echo-v2, port: 8080, weight: 10}
+```
+
+**定向是确定性的**。带 `x-canary: true` 的请求**一定**到新后端：20 次请求，
+20 次都是 backend-v2，一次都没有落到旧后端。这里没有抽签 —— 第一条规则
+只挂了一个后端。
+
+**放量是按请求抽签的**。不带标记的请求按 90:10 分摊：200 次请求里新后端拿到
+20 次上下（旧后端 180 次）。这是权重的意思，**不是**"每 10 个里固定 1 个"。
+所以用例给的是一个区间（4 到 46），不是精确值。
+
+**权重是相对本条规则的**。90 和 10 是**第二条规则**的两个 backendRef 之间的
+比例 —— 跟第一条规则没有关系，也不要求加起来等于 100。
+
+**Envoy Gateway 不用 `weighted_clusters`**。config_dump 里那条分流的规则只有
+**一个** cluster，权重落在 **EDS 的 locality** 上：一个 backendRef 一个
+locality，`locality.region` 写成 `<cluster>/backend/<j>`，权重在
+`load_balancing_weight` 里（90 和 10），locality 里面的那个 endpoint 权重
+是 1。
+
+**带头的规则必须写在前面**。两条规则的路径一样，Envoy Gateway 排规则的时候
+**匹配条件多的排前面**（路径类型 → 路径长度 → 头 → cookie → 查询参数），
+所以带 `headers` 的那条先被检查。**头要是写在第二条规则上，它就永远轮不到**
+ —— 第一条规则没有条件，把请求全接走了。
+
+回滚就是改路由：把 `weight` 调回去，或者调成 0。Envoy Gateway 收到新的路由
+就往数据面推，没有别的动作。
 
 ### 被动健康检查、熔断阈值与重试的细节
 
@@ -1766,6 +1814,21 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 58. **UDP 的代理是不透明的**：后端看到的是**网关**的源地址，不是客户端的。
     手册上明写着这一点，所以用例只能断言"数据报原样回来了"，不能断言"后端看到
     了客户端的地址"（T111）。
+59. **权重是"这一条规则里的比例"，不是"全局的百分比"**。Gateway API 的说法是
+    "weight divided by the sum of the weights in **this** BackendRefs list" ——
+    两条规则各写各的权重，互不相干。想跨规则凑一个全局比例是凑不出来的：第一条
+    规则先把请求接走了，第二条规则的权重**根本不会被看到**。同一批里写的 90 和
+    10 说的是那一条规则的两个 backendRef 之间 9:1（T112）。
+60. **Envoy Gateway 的加权落在 EDS 的 locality 上，不是 `weighted_clusters`**。
+    config_dump 里那条分流的规则只有**一个** cluster：一个 backendRef 一个
+    locality，`locality.region` 写成 `<cluster>/backend/<j>`，权重在
+    `load_balancing_weight` 里（90 和 10），locality 里面的 endpoint 权重是 1。
+    在 dump 里找"权重"要找对地方 —— 找 `weighted_clusters` 什么也找不到（T112）。
+61. **后端的答复带换行，curl 的 `-w` 就落到了下一行**。`http-echo` 的答复是
+    `backend-v1\n`，`curl -w '|%{http_code}'` 把它接在后面 —— 中间隔着那个
+    换行。按行读的时候，一行是 body、一行是状态码，**body 那行里没有 `|`**，
+    "取 `|` 后面的状态码"取出来的就是 body 自己。这样的请求会被算成"没有状态
+    码"而**悄悄漏掉**，用例数出来的次数比真正发出去的少（T112）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -1780,6 +1843,11 @@ config_dump 解析 —— 读错的话，"两个网关共用一份资源"和"两
 `<命名空间>/<名字>`，而 kubectl 要的是**分开**的两个参数 —— 名字里还带着命名
 空间的话，kubectl 根本找不到这个资源，答案永远是空的，于是一个**早就绪了**的
 代理集群被硬等到超时。
+
+金丝雀那条用例（T112）的计数助手归 `tests/unit/test_canary_helpers.sh` 管：
+它把"body + 状态码"那一行拆开，分成"老后端答的""新后端答的""别的"三堆。
+拆错了的话，"20 次带标记的请求全到了新后端"和"20 次里有 1 次漏掉了"读出来
+是一样的。
 
 同一份单测还守着这一组新加的解析助手：数据面里的**路由配置名字**（Envoy 自己
 的那两条 `local_route` / `ready_route` 每个代理都有，**不是**分得清两者的东西 ——
