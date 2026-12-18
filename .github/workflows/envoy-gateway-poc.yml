@@ -140,6 +140,26 @@ jobs:
           docker save poc-sds-server:local | sudo k3s ctr -n k8s.io images import -
           sudo k3s ctr -n k8s.io images ls | grep poc-sds-server
 
+      # The GRPC health check case needs a backend that speaks the gRPC
+      # health protocol: a program that serves the health service and
+      # plain HTTP on the same port, and that changes its own answer
+      # with a request. It lives in the repository
+      # (tests/e2e/gateway/grpc-health-server) because the probe and
+      # the traffic of the route share one port — the demultiplexing by
+      # content-type is the point of the program.
+      - name: Build the GRPC health server image
+        run: |
+          set -euo pipefail
+          SRC=/tmp/grpc-health-server
+          rm -rf "${SRC}"
+          mkdir -p "${SRC}"
+          cp -r "${GITHUB_WORKSPACE}/tests/e2e/gateway/grpc-health-server/." "${SRC}/"
+          cd "${SRC}"
+          CGO_ENABLED=0 go build -o "${SRC}/grpc-health-server" .
+          docker build -t poc-grpc-health:local "${SRC}"
+          docker save poc-grpc-health:local | sudo k3s ctr -n k8s.io images import -
+          sudo k3s ctr -n k8s.io images ls | grep poc-grpc-health
+
       # Applies the Gateway API objects and runs the assertion matrix.
       # The POC script exits non-zero when any assertion fails.
       - name: Run Envoy Gateway POC

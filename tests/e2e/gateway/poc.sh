@@ -1533,6 +1533,7 @@ wait_for_workloads() {
         deployment/echo-udp \
         deployment/echo-w1 deployment/echo-w2 \
         deployment/echo-order-plain deployment/echo-order-canary \
+        deployment/grpc-health \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -2098,6 +2099,7 @@ setup() {
     # answers 302 or slowly, depending on the request it gets last.
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-active-health-check" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-active-health-check-tcp" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-active-health-check-grpc" 180 || return 1
 
     # The UDP route has a Gateway of its own — a proxy that speaks UDP
     # needs a fleet of its own.
@@ -8892,6 +8894,281 @@ case_preserve_route_order() {
     echo "the rules are sorted by default and kept in the written order with preserveRouteOrder"
 }
 
+# The third probe type: the GRPC health check.
+#
+# The HTTP probe and the TCP probe are measured by the case of the
+# T113 manifest. This one measures the GRPC probe — the one that
+# speaks the gRPC health protocol: Envoy asks
+# `grpc.health.v1.Health/Check` and the backend answers with a status
+# (SERVING or NOT_SERVING).
+#
+# The backend of the case is the Go program of
+# tests/e2e/gateway/grpc-health-server: it serves the health service
+# and plain HTTP on the same port, and it changes its own answer with
+# a request — the host stays the same host, so its counters are not
+# reset and the thresholds of the policy can be watched.
+#
+# The evidence is the counters of the health checker, not the traffic:
+# a host that is out of the pool may well still get the requests (the
+# load balancer falls back to it when there is nothing else left), so
+# "the requests still came through" says nothing about the health
+# check.
+#
+# The body of the case runs in a subshell: the port-forward to the
+# admin endpoint has to be closed when the case ends, and the subshell
+# does that on every way out of it.
+case_active_health_check_grpc() (
+    local url dump hc cluster hc_path
+    local timeout interval unhealthy healthy
+    local failures_before successes_before network_before attempts_before
+    local failures_at_exit successes_while_out code
+    local deadline
+    cluster="httproute/${POC_NAMESPACE}/eg-poc-active-health-check-grpc/rule/0"
+    hc_path="/health/grpc"
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # What Envoy was told to do: the GRPC checker, not the HTTP one.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    hc="$(printf '%s' "${dump}" | jq -c --arg c "${cluster}" '
+        [ .. | objects | select(.name? == $c) ] | .[0].health_checks[0] // empty')"
+    if [ -z "${hc}" ]; then
+        echo "the cluster ${cluster} has no health check"
+        return 1
+    fi
+    if [ "$(printf '%s' "${hc}" | jq -r '.grpc_health_check != null')" != "true" ]; then
+        echo "the health check of ${cluster} is not a GRPC one: $(printf '%s' "${hc}" | jq -c 'keys')"
+        return 1
+    fi
+    if [ "$(printf '%s' "${hc}" | jq -r '.http_health_check != null')" = "true" ]; then
+        echo "the GRPC probe has an HTTP health check"
+        return 1
+    fi
+    timeout="$(printf '%s' "${hc}" | jq -r '.timeout // ""')"
+    interval="$(printf '%s' "${hc}" | jq -r '.interval // ""')"
+    unhealthy="$(printf '%s' "${hc}" | jq -r '.unhealthy_threshold // ""')"
+    healthy="$(printf '%s' "${hc}" | jq -r '.healthy_threshold // ""')"
+    echo "the health check: ${timeout} timeout, ${interval} interval, ${unhealthy} failures, ${healthy} successes"
+    if [ "${timeout}" != "1s" ] || [ "${interval}" != "5s" ] ||
+       [ "${unhealthy}" != "3" ] || [ "${healthy}" != "3" ]; then
+        echo "the health check of the cluster is not the one of the policy"
+        return 1
+    fi
+
+    # The backend is healthy again before the first request: a run that
+    # failed halfway leaves the backend answering NOT_SERVING, and the
+    # next run would start with a host that is out of the pool.
+    grpc_health_backend "${url}" healthy || {
+        echo "cannot change the answer of the backend"
+        return 1
+    }
+    gw_request "${url}${hc_path}" >/dev/null
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the route ${hc_path} answered with ${REQ_CODE}, expected 200"
+        return 1
+    fi
+
+    # The counters of one proxy pod. Every replica of the fleet runs its
+    # own health checker, so the case watches one of them.
+    trap 'admin_close' EXIT
+    admin_open "${POC_GATEWAY}" || {
+        echo "cannot reach the admin endpoint of ${POC_GATEWAY}"
+        return 1
+    }
+    # A cluster that never had traffic is probed every 60 seconds
+    # (Envoy's "no traffic interval"), not every five — and the load
+    # balancer spreads the requests over the replicas, so the traffic
+    # has to reach the pod the case watches. The case sends requests
+    # until that pod has answered one.
+    deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        grpc_hc_sample "${cluster}"
+        [ "${GRPC_HC_UPSTREAM_RQ}" -gt 0 ] && break
+        gw_request "${url}${hc_path}" >/dev/null
+        sleep 0.2
+    done
+    if [ "${GRPC_HC_UPSTREAM_RQ}" -eq 0 ]; then
+        echo "the proxy that is watched never answered a request"
+        return 1
+    fi
+    # The host has to be in the pool before the case measures anything:
+    # a run that failed halfway leaves the backend answering
+    # NOT_SERVING, and the host of that run is still out of the pool.
+    # It takes three good probes to come back.
+    deadline=$((SECONDS + 120))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        grpc_hc_sample "${cluster}"
+        [ "${GRPC_HC_HEALTHY}" = "1" ] && break
+        sleep 0.2
+    done
+    if [ "${GRPC_HC_HEALTHY}" != "1" ]; then
+        echo "the host did not come back into the pool before the case started"
+        return 1
+    fi
+    attempts_before="${GRPC_HC_ATTEMPT}"
+    failures_before="${GRPC_HC_FAILURE}"
+    successes_before="${GRPC_HC_SUCCESS}"
+    network_before="${GRPC_HC_NETWORK_FAILURE}"
+    echo "before: attempts=${GRPC_HC_ATTEMPT}, failures=${failures_before}, successes=${successes_before}, healthy=${GRPC_HC_HEALTHY}"
+
+    # The backend answers NOT_SERVING now. The GRPC probe got an
+    # answer — the status in it is the answer — so this is a failure
+    # and not a failure without an answer.
+    grpc_health_backend "${url}" broken || {
+        echo "cannot change the answer of the backend"
+        return 1
+    }
+    deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        grpc_hc_sample "${cluster}"
+        [ "${GRPC_HC_HEALTHY}" = "0" ] && break
+        sleep 0.2
+    done
+    failures_at_exit="${GRPC_HC_FAILURE}"
+    if [ "${GRPC_HC_HEALTHY}" != "0" ]; then
+        echo "the host is still in the pool after $((failures_at_exit - failures_before)) failures"
+        return 1
+    fi
+    echo "the host left the pool after $((failures_at_exit - failures_before)) failures (the threshold is ${unhealthy})"
+    # The threshold is *not* counted here: an answer that says "I am not
+    # serving" is a definitive answer, so the host is unhealthy at
+    # once — the same as the wrong status code of the HTTP probe of the
+    # T113 case. The `retriableStatuses` of the policy, which is what
+    # makes the HTTP threshold count, is a field of the HTTP checker
+    # only: the GRPC probe has no way to ask for it.
+    if [ "$((failures_at_exit - failures_before))" -ge "${unhealthy}" ]; then
+        echo "the host needed ${unhealthy} failures to leave the pool — the threshold was counted"
+        return 1
+    fi
+    if [ "${GRPC_HC_TOTAL}" != "1" ]; then
+        echo "the cluster has ${GRPC_HC_TOTAL} hosts, expected one"
+        return 1
+    fi
+    if [ "${GRPC_HC_EXCLUDED}" != "0" ]; then
+        echo "the host was excluded by the outlier detection (${GRPC_HC_EXCLUDED}) — that is a different mechanism"
+        return 1
+    fi
+    # The probe got an answer, so this is not a network failure.
+    if [ "${GRPC_HC_NETWORK_FAILURE}" != "${network_before}" ]; then
+        echo "the probe failed without an answer (network failures ${network_before} → ${GRPC_HC_NETWORK_FAILURE})"
+        return 1
+    fi
+    # The traffic of the route: the host is out of the pool, but the
+    # load balancer falls back to it when there is nothing else left.
+    gw_request "${url}${hc_path}" >/dev/null
+    code="${REQ_CODE}"
+    echo "the route answered with ${code} while the host was out of the pool"
+
+    # The backend answers SERVING again. The host comes back — but not
+    # after one success: the policy asks for three.
+    successes_before="${GRPC_HC_SUCCESS}"
+    grpc_health_backend "${url}" healthy || {
+        echo "cannot change the answer of the backend"
+        return 1
+    }
+    deadline=$((SECONDS + 90))
+    successes_while_out=0
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        grpc_hc_sample "${cluster}"
+        if [ "${GRPC_HC_HEALTHY}" = "0" ]; then
+            successes_while_out="${GRPC_HC_SUCCESS}"
+            sleep 0.2
+            continue
+        fi
+        break
+    done
+    if [ "${GRPC_HC_HEALTHY}" != "1" ]; then
+        echo "the host did not come back into the pool"
+        return 1
+    fi
+    echo "the host came back after $((GRPC_HC_SUCCESS - successes_before)) successes"
+    if [ "$((GRPC_HC_SUCCESS - successes_before))" -lt "${healthy}" ]; then
+        echo "the host came back after fewer than ${healthy} successes"
+        return 1
+    fi
+    if [ "$((successes_while_out - successes_before))" -gt 2 ]; then
+        echo "the host was still out of the pool after $((successes_while_out - successes_before)) successes"
+        return 1
+    fi
+    if [ "$((GRPC_HC_ATTEMPT - attempts_before))" -le 0 ]; then
+        echo "the probe did not run (attempts ${attempts_before} → ${GRPC_HC_ATTEMPT})"
+        return 1
+    fi
+    if [ "${GRPC_HC_NETWORK_FAILURE}" != "${network_before}" ]; then
+        echo "a probe failed without an answer (network failures ${network_before} → ${GRPC_HC_NETWORK_FAILURE})"
+        return 1
+    fi
+    echo "the GRPC probe counts the recovery threshold (${healthy} successes) but not the failure threshold (one failure takes the host out)"
+)
+
+# The counters of the GRPC health checked cluster.
+#
+# The stats of the admin endpoint carry the counters of every cluster of
+# the proxy, so the name of the cluster is part of every lookup — a
+# matcher that stops at the prefix reads the counters of the HTTP
+# cluster of the T113 case as well.
+#
+# Usage: grpc_hc_counters <stats-text> <cluster-name>
+# Sets:
+#   GRPC_HC_ATTEMPT         the probes the GRPC checker made
+#   GRPC_HC_SUCCESS         the probes that answered SERVING
+#   GRPC_HC_FAILURE         the probes that answered NOT_SERVING
+#   GRPC_HC_NETWORK_FAILURE the probes that failed without an answer
+#   GRPC_HC_HEALTHY         the hosts of the cluster that are in the pool
+#   GRPC_HC_TOTAL           the hosts of the cluster
+#   GRPC_HC_EXCLUDED        the hosts the outlier detection excluded
+#   GRPC_HC_UPSTREAM_RQ     the requests the cluster answered
+grpc_hc_counters() {
+    local stats="$1" cluster="$2"
+    GRPC_HC_ATTEMPT="$(stat_sum "${stats}" "cluster.${cluster}.health_check.attempt")"
+    GRPC_HC_SUCCESS="$(stat_sum "${stats}" "cluster.${cluster}.health_check.success")"
+    GRPC_HC_FAILURE="$(stat_sum "${stats}" "cluster.${cluster}.health_check.failure")"
+    GRPC_HC_NETWORK_FAILURE="$(stat_sum "${stats}" "cluster.${cluster}.health_check.network_failure")"
+    GRPC_HC_HEALTHY="$(stat_sum "${stats}" "cluster.${cluster}.membership_healthy")"
+    GRPC_HC_TOTAL="$(stat_sum "${stats}" "cluster.${cluster}.membership_total")"
+    GRPC_HC_EXCLUDED="$(stat_sum "${stats}" "cluster.${cluster}.membership_excluded")"
+    GRPC_HC_UPSTREAM_RQ="$(stat_sum "${stats}" "cluster.${cluster}.upstream_rq_total")"
+}
+
+# One sample of the counters of the GRPC health checked cluster.
+#
+# Usage: grpc_hc_sample <cluster-name>
+grpc_hc_sample() {
+    grpc_hc_counters "$(admin_get "/stats?filter=$1")" "$1"
+}
+
+# The answer of the backend of the GRPC health check case.
+#
+# The backend changes the answer of its health service with a request:
+# a request to "/control/break" makes it answer NOT_SERVING from then
+# on, a request to "/control/heal" makes it answer SERVING again. The
+# host is not replaced and its address does not change — only its
+# answer does.
+#
+# Usage: grpc_health_backend <url> broken|healthy
+grpc_health_backend() {
+    local url="$1" what="$2" path
+    case "${what}" in
+        broken) path="/control/break" ;;
+        healthy) path="/control/heal" ;;
+        *)
+            echo "unknown answer: ${what}"
+            return 1
+            ;;
+    esac
+    gw_request "${url}/health/grpc${path}" >/dev/null || {
+        echo "the control request to ${path} did not come back"
+        return 1
+    }
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the backend answered with ${REQ_CODE} after the ${what} request"
+        return 1
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -9017,6 +9294,7 @@ validate() {
     run_case "T113 the active health check (criterion, thresholds, probe timeout)" case_active_health_check
     run_case "T114 the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend)" case_weight_boundaries
     run_case "T115 the order of the rules of a route (preserveRouteOrder)" case_preserve_route_order
+    run_case "T116 the GRPC health check (the third probe type)" case_active_health_check_grpc
 
     echo
     echo "=========================================="

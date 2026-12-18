@@ -1,0 +1,139 @@
+# The third probe type: the GRPC health check.
+#
+# `BackendTrafficPolicy.spec.healthCheck.active.type` has three values:
+# HTTP, TCP and GRPC. The HTTP and the TCP one are measured by the case
+# of the T113 manifest; the GRPC one is measured here.
+#
+# The GRPC probe speaks the gRPC health protocol: Envoy asks
+# `grpc.health.v1.Health/Check` and the backend answers with a status —
+# SERVING or NOT_SERVING. No backend of this repository implements that
+# protocol, so the backend of this case is a small Go program
+# (tests/e2e/gateway/grpc-health-server) that serves the health service
+# and plain HTTP on the same port.
+#
+# The port has to speak h2c, because the GRPC probe is an HTTP/2
+# request: the Service port carries `appProtocol: kubernetes.io/h2c`,
+# which is what tells Envoy Gateway to talk HTTP/2 cleartext to the
+# backend. The same appProtocol is what the traffic of the route uses,
+# so the ordinary requests of the route arrive as HTTP/2 as well — the
+# program speaks both.
+#
+# The backend changes its own answer without changing its address and
+# without restarting, the way the backend of the T113 case does: a
+# request to "/control/break" makes the health service answer
+# NOT_SERVING from then on, a request to "/control/heal" makes it
+# answer SERVING again. The host stays the same host, so its counters
+# are not reset and the thresholds of the policy can be watched.
+#
+# The thresholds are the point of the case: the policy asks for three
+# failures and three successes, and the case measures which of the two
+# Envoy counts. The measured answer: the failure threshold is **not**
+# counted — one NOT_SERVING takes the host out of the pool — and the
+# recovery threshold is: three SERVING answers are needed to get the
+# host back. The GRPC probe has no `retriableStatuses` to make the
+# first one count, so the HTTP probe of the T113 case and the GRPC
+# probe of this one behave the same way.
+#
+# The interval is five seconds — the case has to catch the moments
+# between the probes, and a window of five seconds is wide enough to be
+# caught on a loaded machine.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grpc-health
+  namespace: eg-poc
+  labels:
+    app: grpc-health
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grpc-health
+  template:
+    metadata:
+      labels:
+        app: grpc-health
+    spec:
+      containers:
+        - name: grpc-health
+          # The image is built by the CI job and imported into the
+          # cluster's containerd (see .github/workflows/envoy-gateway-poc.yml).
+          image: poc-grpc-health:local
+          imagePullPolicy: Never
+          args:
+            - --listen=:8080
+          ports:
+            - name: grpc
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grpc-health
+  namespace: eg-poc
+spec:
+  selector:
+    app: grpc-health
+  ports:
+    - name: grpc
+      port: 8080
+      targetPort: 8080
+      # This is what tells Envoy Gateway that the backend speaks HTTP/2
+      # cleartext — and the GRPC probe is an HTTP/2 request.
+      appProtocol: kubernetes.io/h2c
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-active-health-check-grpc
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /health/grpc
+      backendRefs:
+        - name: grpc-health
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-active-health-check-grpc
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-active-health-check-grpc
+  healthCheck:
+    active:
+      type: GRPC
+      # The GRPC checker has no path: it asks the gRPC health service.
+      # The `service` is left out on purpose — the probe then asks for
+      # the health of the whole server.
+      grpc: {}
+      timeout: 1s
+      interval: 5s
+      # Three failures make the host unhealthy, three successes make it
+      # healthy again — the thresholds are the point of the case.
+      unhealthyThreshold: 3
+      healthyThreshold: 3

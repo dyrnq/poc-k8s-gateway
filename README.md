@@ -250,6 +250,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T113 | the active health check (criterion, thresholds, probe timeout) | 主动健康检查（`BackendTrafficPolicy.spec.healthCheck.active`）的**五件事**：**判据**（不写 `expectedStatuses` 时，config_dump 里是 `expected_statuses: 200-201`，**只认 200** —— Envoy 自己会认 200-399）、**阈值**（答复的状态码一旦不在判据里，**阈值被忽略**，实测 1 次失败就出池，阈值写的是 3）、**探针超时**（超时算一次失败，**也算**一次"没有答复"的失败：`health_check.failure` 和 `health_check.network_failure` 一起涨）、**恢复**（要连续 `healthyThreshold` 次成功才回池，实测 3 次）、**探针类型**（TCP 探针**只看连接**：后端答 302、答 5 秒，它一次都没失败过）。证据是**计数器**不是流量 —— 出池的主机照样接请求 |
 | T114 | the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend) | 权重的**四个边界**：90:10 的普通分流、50:50 的对半分、100:0（份额是 0 的后端**根本不在 EDS 的 locality 里**），以及一条**只有一个 backendRef、而它的权重是 0** 的规则 —— 那不是"这条规则不分到流量"，而是"这条规则**没有后端**"：网关自己回 **500**，响应体是空的（不是 404，也不是 503） |
 | T115 | the order of the rules of a route (preserveRouteOrder) | 规则的**顺序**：Envoy Gateway 默认按"匹配条件多少"给规则排序（路径类型 → 路径长度 → 头 → cookie → 查询参数），所以**带头的规则必须写在前面**才轮得到；`EnvoyProxy.spec.preserveRouteOrder: true` 把排序关掉，规则按**写下来的顺序**检查。同样的两条规则放在两个网关上：默认的那个**带头的规则先被检查**（带 `x-canary: true` 的请求到新后端），开了设置的那个**兜底规则先被检查**（同一个请求到旧后端）。config_dump 里两条 `/order` 路由的**相对位置**正好相反 |
+| T116 | the GRPC health check (the third probe type) | 第三种探针（`healthCheck.active.type: GRPC`）：探针说的是 gRPC 的健康协议（`grpc.health.v1.Health/Check`），后端答 SERVING 或 NOT_SERVING。config_dump 里是 `grpc_health_check`，**不是** `http_health_check`。**阈值还是不算**：后端答一次 NOT_SERVING 主机就出池（策略写的 `unhealthyThreshold: 3` 没用），**恢复的阈值照算**（连续 3 次 SERVING 才回池）—— GRPC 探针没有 `retriableStatuses` 这个字段，想让阈值算数都没有办法。后端是 Go 写的：一个端口同时说 h2c HTTP 和 gRPC 健康服务，按 content-type 分流；它用 HTTP 请求换自己的答复（`/control/break`、`/control/heal`），地址不变、计数器不清零 |
 
 ---
 
@@ -1081,6 +1082,52 @@ svclb Pod，端口是节点的 hostPort —— 第二个 Service 也要 8081 的
 ```
 0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports.
 ```
+
+### 第三种探针：GRPC 健康检查
+
+主动健康检查有三种探针，HTTP 和 TCP 由 T113 量过了，这里是第三种：**GRPC**。
+探针不说 HTTP，说的是 gRPC 的健康协议：`grpc.health.v1.Health/Check`，后端答
+`SERVING` 或者 `NOT_SERVING`。
+
+config_dump 里认得出来 —— 是 `grpc_health_check`，不是 `http_health_check`：
+
+```json
+{"timeout":"1s","interval":"5s","unhealthy_threshold":3,"healthy_threshold":3,
+ "grpc_health_check":{}}
+```
+
+**后端：一个端口，两种协议**。用例的后端是 `tests/e2e/gateway/grpc-health-server/`
+里的 Go 程序：一个端口上同时说 h2c 的 HTTP 和 gRPC 的健康服务，靠 **content-type**
+分流（`application/grpc` 交给 gRPC 的 handler，别的交给普通的 HTTP handler）。
+之所以要这样，是因为**探针和流量用的是同一个端口**：流量走 HTTP，探针走 gRPC。
+
+**后端自己换答案：用请求说，不用 exec**。请求 `/control/break`，后端从此答
+NOT_SERVING；请求 `/control/heal`，它又答 SERVING。主机还是那个主机，地址没变，
+计数器也没清零 —— 换了主机的话，阈值就看不出来了。
+
+**失败阈值不算，恢复阈值算**。这是 GRPC 探针最值得记下来的一条：
+
+- 后端答一次 NOT_SERVING，主机**立刻**出池（`membership_healthy` 从 1 变成 0），
+  策略写的 `unhealthyThreshold: 3` **没有**被数。实测：`health_check.failure` 涨 1，
+  主机就出去了。
+- 后端答回 SERVING，主机要**连续 3 次**成功才回池 —— `healthyThreshold: 3` **算数**。
+
+和 HTTP 探针是一个脾气：T113 量出来的是"答复的状态码不在判据里，阈值就被忽略"，
+这里换成"答复说 NOT_SERVING，阈值同样被忽略"。手册里那句话对两种探针都算数：
+**没有 `retriableStatuses` 的时候，任何一次失败都让主机立刻算不健康**。
+
+而且 GRPC 探针连补救的办法都没有：`retriableStatuses` 是 HTTP 探针的字段，GRPC
+探针没有 —— 想让阈值开始数，GRPC 这条路上没有门。
+
+**答了就算数，超时才算"没有答复"**。NOT_SERVING 是一个答复，不是一次断线：
+`health_check.failure` 涨，`health_check.network_failure` **不动**。T113 里那次超时
+两个计数器一起涨 —— 那是"没有答复"。
+
+**出池的主机照样接请求**。和 T113 一样：池里没有健康的主机可挑的时候，Envoy 会
+回退到出池的主机身上，所以路由还是答 200。证据只能看计数器。
+
+**`network_failure` 不动，答案才是证据**。这也是用例量 GRPC 探针的方式：不是看
+请求通不通，是看 `health_check.*` 这几个计数器。
 
 ### 被动健康检查、熔断阈值与重试的细节
 
