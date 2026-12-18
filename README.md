@@ -254,7 +254,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T119 | the upstream connection parameters (http1, http2, dns, compressor) | `BackendTrafficPolicy.spec.http1/http2/dns/compressor` 四件事：**协议不归策略管** —— `http1: {}` 落在说 h2c 的后端上，上游**还是** HTTP/2（后端报 `HTTP/2.0`），`http2` 落在说 HTTP/1.1 的后端上**整块被丢掉**（cluster 里只剩 `http_protocol_options: {}`）；同名协议的设置才有效（`http1.enableTrailers` → `enable_trailers: true`，`http2.maxConcurrentStreams: 42` → `max_concurrent_streams: 42`）。**dns** 三项都不是默认值（`90s` / `ALL` / `respectDnsTtl: false` **不出现**；默认是 `30s` / `V4_PREFERRED` / `true`）。**compressor**：`minContentLength` 落在**整个 listener** 的压缩过滤器里（路由自己的 per-route 配置是空的），所以一个 listener 上两个策略的两个阈值**只能活一个**，输的那个路由的阈值**被忽略**（两条路由对同一个 80 字节的答复行为一致）；没有压缩策略的路由**永远**不被压缩 |
 | T120 | the ordered header operations and the limit of the request headers | `ClientTrafficPolicy.spec.headers.{earlyRequestHeaders,lateResponseHeaders}.mutations` 是 v1.10 新增的**有序**操作列表：先 `write` A 再 `write` B（追加）→ 后端看到 `A,B`；先 `remove` 再 `write` C → 后端看到 `C`（客户端发的值没了）。扁平的 `set/add/addIfAbsent/remove/removeOnMatch` 在列表**之后**生效，但**一个头只能有一个动作** —— 列表碰过的头（`x-seq`），扁平的 `add` 被**丢掉**（策略仍然 `Accepted=True`，没人报错）；列表没碰过的头（`x-flat`），扁平的 `add` 照常生效。请求头的操作落在 **listener** 上（HCM 的 `early_header_mutation_extensions`），响应的落在 `envoy.filters.http.header_mutation` 过滤器里（`response_mutations`）。`maxRequestHeaderLimit: 1Ki` → config_dump 里是 `max_request_headers_kb: 1`，超了是 **431**（实测一个 930 字节的头就超了，一个 920 字节的还在限额之内） |
 | T122 | the protocol of the probe and its connection (BackendTrafficPolicy) | 探针的**两个新旋钮**（都是 v1.10 才有的）：`healthCheck.active.http.protocol`（探针用哪种 HTTP 版本 —— 默认 `Auto`，**跟着后端走**：h2c 后端 → HTTP/2，别的 → HTTP/1.1；`HTTP1`/`HTTP2` 钉死）和 `healthCheck.active.disableConnectionReuse`（每次探针都开自己的连接）。后端会**说出来**：h2c 端口收到不是 h2c 的请求回 `400 Expected h2c request`，所以探针用哪种协议不是猜的。config_dump 里 `codec_client_type` **只有 HTTP/2 才写**（HTTP/1.1 的探针没这个字段，dump 分不出"钉死的 HTTP1"和"后端算出来的 HTTP1"）。连接复用的计数器是 `cluster.X.http2.nghttp2_upstream_connections`（**不是** `upstream_cx_total` —— 探针不走集群的连接池） |
-| T117 | a security policy on a UDP route (client CIDRs) | UDP 上的授权（`SecurityPolicy` 挂 `UDPRoute`）：放行 Pod 网段（10.42.0.0/16）—— 集群里的客户端 Pod 的数据报**原样回来**，集群外那台机器的数据报**被悄悄丢掉**（不是 403，是**什么都没有**，客户端只能等到超时）。计数器说得很直白：`downstream_sess_no_route` **+1**，而 `downstream_sess_rx_datagrams` / `_tx_datagrams` / `_total` 和后端集群的计数器**都不动** —— 被拒的数据报**连会话都没建**，访问日志里也没有它。UDP 的授权**不是** RBAC 过滤器，是 UDP 代理自己的匹配器（`SourceIPInput` + `Ip`，只有 `on_match`、**没有** `on_no_match`）。规则只能用 `clientCIDRs`：拿请求头做 principal 的策略 **API 服务器收**（CRD 里没这条校验）、**控制面拒**（`Accepted=False`，`Invalid SecurityPolicy for UDP route: rule 0: headers not supported for UDP.`），而那条路由**因此完全没有授权** —— 同一个客户端、同一个网关：数据报发到 8111 **被丢**，发到 8112 **原样回来** |
+| T117 | a security policy on a UDP route (client CIDRs) | UDP 上的授权（`SecurityPolicy` 挂 `UDPRoute`）：数据报**原样回来**还是**被悄悄丢掉**（不是 403，是**什么都没有**，客户端只能等到超时）。计数器说得很直白：`downstream_sess_no_route` **+1**，而 `downstream_sess_rx_datagrams` / `_tx_datagrams` / `_total` 和后端集群的计数器**都不动** —— 被拒的数据报**连会话都没建**，访问日志里也没有它。但"放行一个网段"**分不出集群内外的客户端**：网关看到的源地址**可能被改写**（CI 里 k3s 就装在跑测试的机器上，runner 就是节点本身，它的数据报被 kube-proxy 伪装成节点的 cni0 地址 `10.42.0.1`，**落在 Pod 网段里**），所以用例在跑的时候把规则**改窄成一个具体的地址**：先改成一个谁都不拥有的地址（客户端的数据报被丢），再改成客户端自己的地址（**同一个**客户端、**同一个**监听器，下一个数据报就回来了）。UDP 的授权**不是** RBAC 过滤器，是 UDP 代理自己的匹配器（`SourceIPInput` + `Ip`，只有 `on_match`、**没有** `on_no_match`）。规则只能用 `clientCIDRs`：拿请求头做 principal 的策略 **API 服务器收**（CRD 里没这条校验）、**控制面拒**（`Accepted=False`，`Invalid SecurityPolicy for UDP route: rule 0: headers not supported for UDP.`），而那条路由**因此完全没有授权** —— 同一个客户端、同一个网关：数据报发到 8111 **被丢**，发到 8112 **原样回来** |
 | T118 | a client IP allowlist (SecurityPolicy clientCIDRs) | HTTP 侧的客户端 IP 黑白名单（`principal.clientCIDRs`）：放行的网段 → 200，不在的 → **403**；规则**按顺序**比，**第一条命中的说了算**（同样的网段写两遍、先 Deny 后 Allow → 403）；一条都没命中 → 落到 `defaultAction`（显式写 Allow → 200，**不写 → 是 Deny**，不是 Allow）。但先得知道 Envoy 看到的"客户端地址"是谁：k3s 的 ServiceLB 在 TCP 上是**用户态代理**，Envoy 看到的是 ServiceLB 那个 Pod 的地址（**在 Pod 网段里**），不是外面那台机器的（`172.17.0.1`）—— 所以 IP 黑白名单在这条路上**分不出"集群内"和"集群外"**；线索只有 `X-Forwarded-For`，而它**由客户端自己写**（config_dump 里没有 `xff_num_trusted_hops`，所以头里的**最后一条**算数） |
 | T121 | the load balancer algorithms (round robin, least request, random, hash, ORCA) | `BackendTrafficPolicy.spec.loadBalancer` 的**五种算法**（五种写法，五条路由，同一批后端）：`RoundRobin` **不管忙不忙**（慢的那台照样拿它的 1/4：60 个请求里 15 个）；`LeastRequest` **照顾忙的那台**（同样 60 个请求，慢的那台只拿到 2 到 7 个 —— Envoy 从**随机抽的两台**里挑"在途请求少的"，忙的那台被抽中的概率是它份额的**平方**：四台里 1/16）；`Random` 就是**抽签**（48 个请求 21 : 27）；`ConsistentHash`（`type: Headers`）**同一个头**永远落到同一台后端（落成 Envoy 的 **maglev**）；`BackendUtilization`（ORCA）**听后端自己报的**负载（响应头 `endpoint-load-metrics`，`JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}`）—— 空闲的那台权重 **1111** 对 **10000**，40 个请求里拿了 **36** 个。**一个坑**：这些算法只在**一个 locality 内部**挑后端，而 Envoy Gateway 给**每个 backendRef 一个 locality**，所以两个 backendRef 会被 50:50 切开 —— 这一对后端必须挂在**同一个 Service** 上，比较才有意义 |
 
@@ -1349,11 +1349,38 @@ HTTP 侧的授权规则（T71）是一套 RBAC 过滤器，拒绝了会回 **403
 
 用例需要**两个不同的源地址**才看得出区别，所以这个网关自己有一份
 EnvoyProxy，Service 是 **LoadBalancer**（k3s 的 ServiceLB 把地址开在节点
-上，那是集群外唯一走得通的路），另外带一个自己的客户端 Pod：
+上，那是集群外唯一走得通的路），另外带一个自己的客户端 Pod。
 
-- 集群里的客户端 Pod（源地址在 Pod 网段 `10.42.0.0/16` 里）→ 放行，数据
-  报**原样回来**（后端是个 socat，读到什么写回什么）；
-- 集群外的 runner（源地址 `172.17.0.1`，**不在**那个网段里）→ **什么都没有**。
+**先得说清楚"网关看到的源地址"是谁** —— 这是这个用例最难的地方，也是它在
+CI 里翻过一次车的地方：
+
+- **集群里的客户端 Pod**：源地址就是它的 Pod IP（Pod 发出的数据报**不被伪
+  装**），在 Pod 网段 `10.42.0.0/16` 里 → 放行，数据报**原样回来**（后端是
+  个 socat，读到什么写回什么）；
+- **集群外的 runner**：**看环境**。
+
+在**本地**（k3s 跑在 Docker 里，测试脚本在容器外面）runner 的源地址是
+`172.17.0.1`（docker0），**不在**那个网段里 → 数据报**被丢掉**，**什么都没有**。
+
+在 **CI** 里不一样：k3s **就装在跑测试的那台机器上**，runner 就是那台机器本
+身。它发给 LoadBalancer 地址（节点自己的地址）的数据报，是**节点自己发出来
+的**；kube-proxy 对"本机发出的"流量（`--src-type LOCAL`）做伪装，源地址变成
+节点的 cni0 地址（`10.42.0.1`）—— **落在 Pod 网段里**。于是"放行 Pod 网段"
+这条规则**把 runner 放进来了**，数据报回得来。用例第一次跑 CI 就死在这儿：
+期望"什么都没有"，实际拿到了回音。
+
+**所以规则不能是"一个网段"，得是"一个具体的地址"。** 用例在跑的时候把规则改
+窄，用**同一个**客户端、**同一个**监听器、**同一条**路径，只换规则里的那个地
+址，看结论怎么翻：
+
+1. 先改成一个**谁都不拥有**的地址（`192.0.2.1/32`）—— 用例自己建的那个客
+   户 Pod（`poc-udp-policy-client-probe`）的数据报**被丢掉**，它自己的日志里
+   写着 `attempt 0: no reply`；
+2. 再改成**那个客户端自己的**地址（`10.42.0.x/32`）—— **同一个** Pod 的下
+   一个数据报就**原样回来**了（日志里 `reply=[poc-udp-policy]`）。
+
+规则改窄之后，runner 就**一定**在规则外面 —— 不管它的地址在路上被改写成什
+么 —— 它的数据报**被丢掉**。跑完用例再把规则改回清单里的样子。
 
 **计数器说得很直白**。被拒的那一个：
 
@@ -1371,7 +1398,8 @@ EnvoyProxy，Service 是 **LoadBalancer**（k3s 的 ServiceLB 把地址开在节
 话就没有日志）。
 
 **UDP 的授权不是 RBAC 过滤器，是 UDP 代理自己的匹配器**。config_dump 里，
-8111 那个 listener 的 `udp_proxy_config` 是这样的：
+8111 那个 listener 的 `udp_proxy_config` 是这样的（网段是清单里那条规则的；用
+例跑的时候它会变成 `192.0.2.1/32`、客户端自己的那个 `/32`，最后再变回来）：
 
 ```json
 "matcher": {"matcher_list": {"matchers": [{
@@ -1409,6 +1437,19 @@ config_dump 里 8112 那个 listener 的 `udp_proxy_config` 里**一个匹配器
 掉**；发到 8112 → **原样回来**。策略被拒的时候，Envoy Gateway 站在**放行**
 的那一侧，不是拒绝的那一侧 —— 想要"配不出来就关上"，得自己在清单里保证每
 条 UDP 路由都有配得出来的策略。
+
+**最后量一次："放行 Pod 网段"这条规则本身是什么效果，取决于环境。** 用例把
+规则改回清单里的样子（`10.42.0.0/16`），再发一个数据报，然后**照着计数器核
+对**它到底是哪一种：
+
+| 环境 | runner 的数据报 | 计数器 |
+|------|-----------------|--------|
+| **CI**（runner 就是节点） | **回得来** | 后端集群的 `udp.sess_rx_datagrams` **+1** |
+| **本地**（runner 是另一台机器） | **被丢掉** | `udp.service.downstream_sess_no_route` **+1** |
+
+这不是策略的问题，是"网关看到的源地址"的问题：CI 里那个地址落在 Pod 网段
+里，本地它落在外面。所以用例断言的是**计数器跟答案一致**，而不是某一种答
+案 —— 哪种答案取决于环境，哪种都不该判失败。
 
 ### 客户端 IP 黑白名单：先得知道 Envoy 看到的是谁
 
@@ -2469,6 +2510,14 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 67. **出池的主机照样接请求**。没有健康的主机可挑的时候，Envoy 会回退到出池的
     主机上，所以"请求还是通了"说明不了健康检查的状态。要看的是
     `membership_healthy` 和 `health_check.*` 这几个计数器（T113）。
+68. **网关看到的源地址，不一定是客户端发出去的那个地址**。IP 黑白名单（`principal
+    .clientCIDRs`）比的是**网关看到的对端地址**，而那个地址**在路上可能被改
+    写**：CI 里 k3s 就装在跑测试的那台机器上，runner 是节点本身，它发给
+    LoadBalancer 地址的数据报是**节点自己发出来的**，kube-proxy 对"本机发出来
+    的"流量（`--src-type LOCAL`）做伪装，源地址变成节点的 cni0 地址
+    （`10.42.0.1`）—— **在 Pod 网段里**。于是"放行 Pod 网段"这条规则把集群外
+    的 runner 也放进来了，数据报回得来。集群不是跑测试的机器时没有这回事，
+    runner 的地址（`172.17.0.1`）被保留着，同一条规则把它挡在外面（T117）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -2505,6 +2554,13 @@ config_dump 解析 —— 读错的话，"两个网关共用一份资源"和"两
 **计数器求和**（每个副本各算各的，求和错了就是"计数器没动"）、**从 config_dump
 里按名字片段取一条路由**（cluster 和 route 的名字长得一样，取错了就拿到一个没有
 `match` 的 cluster），以及**请求的状态码和耗时**（超时那几个用例全靠它）。
+
+UDP 那条用例（T117）的解析助手归 `tests/unit/test_security_policy_helpers.sh` 管：
+从 config_dump 里读出 UDP 代理那个**匹配器的 CIDR**（"规则现在认哪个地址"；dump
+有两种形状——整个的，和只有 listener 的——读错了的话，"规则认客户端的地址"和
+"规则还认整个 Pod 网段"读出来是一样的），以及**改规则的那条 patch** 的内容。
+读错了的话，用例照样"通过"：被拒的数据报回得来的话，说明规则根本没改到 —— 而
+那正是 CI 里翻过的那次车。
 
 ---
 

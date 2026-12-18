@@ -13,6 +13,11 @@
 # would turn that into a false pass — so the helper is checked against
 # a datagram that really comes back.
 #
+# The second half of the UDP case changes the rule of the policy while
+# it runs: the rule has to name the address of a client that only the
+# runtime knows. The helpers that do the changing are checked here
+# against a fake config dump and a fake kubectl.
+#
 #   bash tests/unit/test_security_policy_helpers.sh
 
 set -uo pipefail
@@ -33,9 +38,17 @@ check() {
     fi
 }
 
-# The stub of kubectl: the helper only asks for the log of a pod.
+# The stub of kubectl: the helpers ask for the log of a pod, for the
+# address of a pod, and they change the rule of the policy. Everything
+# they ask is recorded, so the test can look at it.
 KUBECTL_LOG=""
+KUBECTL_CALLS=""
+KUBECTL_STDIN=""
 kubectl() {
+    KUBECTL_CALLS="${KUBECTL_CALLS}|$(printf '%s ' "$@")"
+    if printf '%s ' "$@" | grep -q -- "-f -"; then
+        KUBECTL_STDIN="$(cat)"
+    fi
     printf '%s' "${KUBECTL_LOG}"
 }
 
@@ -94,6 +107,97 @@ PY
     kill "${ECHO_PID}" >/dev/null 2>&1 || true
     rm -f "${PORT_FILE}"
 fi
+
+echo "== the CIDRs of the matcher of the UDP listener =="
+# The listener of the UDP case, as the config dump shows it. The dump
+# comes in two shapes: the whole thing, and the listeners alone.
+LISTENER="$(cat <<'DUMP'
+{
+  "name": "udp",
+  "active_state": {
+    "listener": {
+      "address": {"socket_address": {"port_value": 8111}},
+      "listener_filters": [
+        {
+          "name": "envoy.filters.udp_listener.udp_proxy",
+          "typed_config": {
+            "matcher": {
+              "matcher_list": {
+                "matchers": [
+                  {
+                    "predicate": {
+                      "single_predicate": {
+                        "custom_match": {
+                          "typed_config": {
+                            "cidr_ranges": [
+                              {"address_prefix": "10.42.0.0", "prefix_len": 16}
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
+DUMP
+)"
+FULL_DUMP="$(jq -cn --argjson listener "${LISTENER}" \
+    '{configs: [{"@type": "type.googleapis.com/envoy.admin.v3.ListenersConfigDump",
+                 "dynamic_listeners": [$listener]}]}')"
+FILTERED_DUMP="$(jq -cn --argjson listener "${LISTENER}" '{configs: [$listener]}')"
+check "the matcher of the whole dump" "10.42.0.0/16" \
+    "$(udproute_securitypolicy_matcher_cidrs "${FULL_DUMP}" 8111)"
+check "the matcher of the listeners alone" "10.42.0.0/16" \
+    "$(udproute_securitypolicy_matcher_cidrs "${FILTERED_DUMP}" 8111)"
+check "a listener that is not there" "" \
+    "$(udproute_securitypolicy_matcher_cidrs "${FILTERED_DUMP}" 9999)"
+check "a dump without a matcher" "" \
+    "$(udproute_securitypolicy_matcher_cidrs '{"configs":[{"active_state":{"listener":{"address":{"socket_address":{"port_value":8111}}}}}]}' 8111)"
+
+echo "== the rule of the policy =="
+KUBECTL_CALLS=""
+udproute_securitypolicy_set_rule "eg-poc-udp-policy-authz" "192.0.2.1/32" >/dev/null
+check "the rule is changed" "1" \
+    "$(printf '%s' "${KUBECTL_CALLS}" | grep -c -- '"value":\["192.0.2.1/32"\]')"
+check "the rule of the right policy" "1" \
+    "$(printf '%s' "${KUBECTL_CALLS}" | grep -c 'securitypolicy eg-poc-udp-policy-authz')"
+
+echo "== the address of a client =="
+KUBECTL_LOG="10.42.0.126"
+check "the address of the pod" "10.42.0.126" \
+    "$(udproute_securitypolicy_pod_ip "poc-udp-policy-client-probe" 4)"
+
+echo "== the log of a client =="
+KUBECTL_LOG="attempt 0: no reply
+reply=[poc-udp-policy]"
+LOG="$(udproute_securitypolicy_wait_for_log "poc-udp-policy-client-probe" "no reply" 4)"
+check "the dropped datagram is in the log" "1" \
+    "$(printf '%s' "${LOG}" | grep -c 'no reply')"
+LOG="$(udproute_securitypolicy_wait_for_log "poc-udp-policy-client-probe" "reply=\[poc-udp-policy\]" 4)"
+check "the answered datagram is in the log" "1" \
+    "$(printf '%s' "${LOG}" | grep -c 'reply=\[poc-udp-policy\]')"
+KUBECTL_LOG="nothing to see here"
+udproute_securitypolicy_wait_for_log "poc-udp-policy-client-probe" "no reply" 3 >/dev/null
+check "the helper gives up" "1" "$?"
+
+echo "== the client of the case =="
+KUBECTL_LOG=""
+KUBECTL_CALLS=""
+KUBECTL_STDIN=""
+udproute_securitypolicy_probe_client "poc-udp-policy-client-probe" >/dev/null
+check "the client is created" "1" \
+    "$(printf '%s' "${KUBECTL_STDIN}" | grep -c 'name: poc-udp-policy-client-probe')"
+check "the client sends datagrams" "1" \
+    "$(printf '%s' "${KUBECTL_STDIN}" | grep -c 'UDP4-DATAGRAM')"
+check "the client of an earlier run is gone first" "1" \
+    "$(printf '%s' "${KUBECTL_CALLS}" | grep -c 'delete pod poc-udp-policy-client-probe')"
 
 echo
 if [ "${fail}" -eq 0 ]; then

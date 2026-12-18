@@ -10235,14 +10235,212 @@ udproute_securitypolicy_udp_send() {
     printf '%s' "${reply}"
 }
 
+# The CIDRs of the matcher of a UDP listener.
+#
+# The rule of a SecurityPolicy shows up in the config dump of the
+# proxy as the matcher of the UDP proxy: a source IP matcher with the
+# CIDRs of the rule. A listener whose policy was not programmed has no
+# matcher at all — and then the answer is an empty string.
+#
+# The dump may be the whole thing or the listeners alone ("/config_dump
+# ?resource=dynamic_listeners"): the shape is not the same, and the
+# query is a tenth of the size — worth it when the dump is read over
+# and over while a policy is on its way to the proxy.
+#
+# Usage: udproute_securitypolicy_matcher_cidrs <dump> <port>
+udproute_securitypolicy_matcher_cidrs() {
+    local dump="$1" port="$2"
+    printf '%s' "${dump}" | jq -r --argjson p "${port}" '
+        [ .configs[]
+          | ( .dynamic_listeners[]? // . )
+          | select(.active_state.listener.address.socket_address.port_value == $p)
+          | .active_state.listener.listener_filters[]?
+          | select(.name == "envoy.filters.udp_listener.udp_proxy")
+          | .typed_config.matcher.matcher_list.matchers[]?
+          | .predicate.single_predicate.custom_match.typed_config.cidr_ranges[]?
+          | "\(.address_prefix)/\(.prefix_len)" ]
+        | join(",")' 2>/dev/null
+}
+
+# Change the CIDR that the rule of the policy allows.
+#
+# The rule of the manifest allows the whole Pod CIDR. That is not
+# enough to tell the two clients of the case apart in every
+# environment: the source address the gateway sees for the runner
+# depends on the path its datagram takes, and in the CI environment
+# the runner *is* the node — the address is rewritten into the Pod
+# CIDR on the way (see the README). Narrowing the rule to the
+# address of the client pod makes the other client provably outside
+# the rule, in every environment.
+#
+# Usage: udproute_securitypolicy_set_rule <policy> <cidr>
+udproute_securitypolicy_set_rule() {
+    local policy="$1" cidr="$2"
+    kubectl -n "${POC_NAMESPACE}" patch securitypolicy "${policy}" \
+        --type=json \
+        -p "[{\"op\":\"replace\",\"path\":\"/spec/authorization/rules/0/principal/clientCIDRs\",\"value\":[\"${cidr}\"]}]" \
+        2>&1
+}
+
+# Wait until the matcher of a UDP listener has a CIDR.
+#
+# Changing the policy and seeing it in the config dump are two
+# different things: the control plane has to translate it and Envoy
+# has to take it. The wait is what tells "the policy was changed"
+# from "the policy is in force".
+#
+# Usage: udproute_securitypolicy_wait_for_cidr <gateway> <port> <cidr> [timeout]
+udproute_securitypolicy_wait_for_cidr() {
+    local gw="$1" port="$2" cidr="$3" timeout="${4:-60}"
+    local i=0 dump="" cidrs=""
+    while [ "${i}" -lt "${timeout}" ]; do
+        dump="$(envoy_admin_fetch "/config_dump?resource=dynamic_listeners" "${gw}" 2>/dev/null)" || dump=""
+        cidrs="$(udproute_securitypolicy_matcher_cidrs "${dump}" "${port}")"
+        if [ "${cidrs}" = "${cidr}" ]; then
+            printf '%s' "${cidrs}"
+            return 0
+        fi
+        i=$((i + 2))
+        sleep 2
+    done
+    echo "the matcher of the listener ${port} has '${cidrs}', not '${cidr}'" >&2
+    return 1
+}
+
+# The address of a pod, once it has one.
+#
+# Usage: udproute_securitypolicy_pod_ip <pod> [timeout]
+udproute_securitypolicy_pod_ip() {
+    local pod="$1" timeout="${2:-60}" ip="" i=0
+    while [ "${i}" -lt "${timeout}" ]; do
+        ip="$(kubectl -n "${POC_NAMESPACE}" get pod "${pod}" \
+            -o jsonpath='{.status.podIP}' 2>/dev/null)"
+        if [ -n "${ip}" ]; then
+            printf '%s' "${ip}"
+            return 0
+        fi
+        i=$((i + 2))
+        sleep 2
+    done
+    echo "the pod ${pod} has no address" >&2
+    return 1
+}
+
+# Wait until the log of a client pod shows something.
+#
+# The client of the case sends a datagram every three seconds and
+# writes what came back into its log: "reply=[...]" when the datagram
+# was let through, "attempt N: no reply" when it was dropped.
+#
+# Usage: udproute_securitypolicy_wait_for_log <pod> <pattern> [timeout]
+udproute_securitypolicy_wait_for_log() {
+    local pod="$1" pattern="$2" timeout="${3:-60}"
+    local log="" i=0
+    while [ "${i}" -lt "${timeout}" ]; do
+        log="$(kubectl -n "${POC_NAMESPACE}" logs "${pod}" 2>/dev/null)" || true
+        if grep -q "${pattern}" <<<"${log}"; then
+            printf '%s' "${log}"
+            return 0
+        fi
+        i=$((i + 2))
+        sleep 2
+    done
+    printf '%s' "${log}"
+    return 1
+}
+
+# The client of the UDP policy case that the rule of the policy names.
+#
+# The rule has to name the address of the client, and only the runtime
+# knows that address — so this pod is created by the case and not by a
+# manifest. It sends a datagram every three seconds and writes what
+# came back into its log, so the case can watch the rule work: a rule
+# that names another address drops the datagram, the same rule that
+# names this one lets it through.
+#
+# Usage: udproute_securitypolicy_probe_client <name>
+udproute_securitypolicy_probe_client() {
+    local name="$1"
+    # A pod of an earlier run would keep sending datagrams and would
+    # keep the counters of the case moving.
+    kubectl -n "${POC_NAMESPACE}" delete pod "${name}" \
+        --ignore-not-found --wait=true >/dev/null 2>&1 || true
+    kubectl -n "${POC_NAMESPACE}" apply -f - 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${name}
+  namespace: ${POC_NAMESPACE}
+  labels:
+    app: ${name}
+spec:
+  containers:
+    - name: socat
+      image: alpine/socat:1.7.4.3-r0
+      env:
+        - name: POC_UDP_POLICY_HOST
+          valueFrom:
+            fieldRef:
+              fieldPath: status.hostIP
+        - name: POC_UDP_POLICY_PORT
+          value: "${POC_UDP_POLICY_PORT}"
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          i=0
+          while [ "\$i" -lt 200 ]; do
+            reply="\$(printf 'poc-udp-policy' | socat -T3 - UDP4-DATAGRAM:"\${POC_UDP_POLICY_HOST}":"\${POC_UDP_POLICY_PORT}" 2>/dev/null)"
+            if [ -n "\${reply}" ]; then
+              echo "reply=[\${reply}]"
+            else
+              echo "attempt \${i}: no reply"
+            fi
+            i=\$((i + 1))
+            sleep 3
+          done
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+  restartPolicy: Never
+EOF
+}
+
 # A SecurityPolicy on a UDPRoute: who may send datagrams.
 #
-# The policy allows one CIDR — the Pod CIDR of the cluster — and two
-# clients send datagrams: the client pod of the case, from inside the
-# cluster, and the runner, from outside. The first one gets its
+# The policy allows one CIDR, and two clients send datagrams: a pod
+# inside the cluster and the runner, outside it. The first one gets its
 # payload back, the second one gets nothing at all: a denied datagram
 # is dropped, not answered. There is no 403 on the UDP path — the
 # client waits until its timeout.
+#
+# Which CIDR the rule names is the heart of the case. The manifest
+# allows the whole Pod CIDR, and that is **not** enough to tell the two
+# clients apart in every environment: the address the gateway sees for
+# a client is not the address the client sent from, and the path can
+# rewrite it. In the CI environment the runner *is* the node — k3s is
+# installed on the machine that runs the test — and kube-proxy
+# rewrites the traffic the node sends to a Service into the Pod CIDR
+# (the address of the node's bridge). The runner's datagram therefore
+# comes from an address *inside* the Pod CIDR, and a rule that allows
+# the Pod CIDR lets it in. In a cluster that is not the machine running
+# the case, the runner's address is kept and the same rule drops it.
+#
+# So the case changes the rule while it runs, and it watches the same
+# client under two different rules:
+#
+#   - a rule that names an address that is nobody's: the client's
+#     datagram is dropped (its own log says "no reply");
+#   - the same rule narrowed to the address of the client: the same
+#     datagram comes back ("reply=[...]").
+#
+# The client is created by the case, because the address the rule has
+# to name is only known at runtime. Under the rule that names it, the
+# runner is outside the rule by construction — whatever its address
+# turned into on the way — and its datagram is dropped.
 #
 # The counters say it outright: the denied datagram is counted as a
 # datagram without a route, and it never becomes a session — so
@@ -10260,7 +10458,8 @@ case_udproute_securitypolicy() {
     local policy="${POC_UDP_POLICY_AUTHZ}"
     local l4_policy="${POC_UDP_POLICY_AUTHZ_L4}"
     local client="${POC_UDP_POLICY_CLIENT}"
-    local host log reply out before after
+    local probe="${POC_UDP_POLICY_CLIENT}-probe"
+    local host log reply out before after probe_ip i
     local rx_before rx_after tx_before tx_after
     local no_route_before no_route_after sess_before sess_after
     local crx_before crx_after ctx_before ctx_after
@@ -10288,6 +10487,64 @@ case_udproute_securitypolicy() {
         return 1
     fi
 
+    # 2. The rule of the policy, narrowed to an address that is
+    #    nobody's. The client of the case cannot get in — and it says
+    #    so itself.
+    echo "--- the rule names an address that is nobody's ---"
+    out="$(udproute_securitypolicy_set_rule "${policy}" "192.0.2.1/32")" || {
+        echo "the rule of the policy was not changed: ${out}"
+        return 1
+    }
+    echo "${out}"
+    if ! udproute_securitypolicy_wait_for_cidr "${gateway}" "${POC_UDP_POLICY_PORT}" "192.0.2.1/32" 60; then
+        echo "the matcher of the listener was not changed"
+        return 1
+    fi
+
+    # The client of the case: created here, because the rule has to
+    # name its address and only the runtime knows that address.
+    out="$(udproute_securitypolicy_probe_client "${probe}")" || {
+        echo "the client of the case was not created: ${out}"
+        return 1
+    }
+    echo "${out}"
+    probe_ip="$(udproute_securitypolicy_pod_ip "${probe}" 60)" || {
+        echo "the client of the case did not get an address"
+        return 1
+    }
+    echo "the address of the client: ${probe_ip}"
+
+    # Its first datagram is dropped: the rule names another address.
+    log="$(udproute_securitypolicy_wait_for_log "${probe}" "no reply" 60)" || {
+        echo "the client of the case did not report a dropped datagram"
+        return 1
+    }
+    echo "client log: $(printf '%s' "${log}" | tr '\n' '|')"
+
+    # 3. The same rule, narrowed to the address of the client: now the
+    #    very same datagram comes back. Same listener, same client,
+    #    one address changed.
+    echo "--- the rule names the address of the client ---"
+    out="$(udproute_securitypolicy_set_rule "${policy}" "${probe_ip}/32")" || {
+        echo "the rule of the policy was not changed: ${out}"
+        return 1
+    }
+    echo "${out}"
+    if ! udproute_securitypolicy_wait_for_cidr "${gateway}" "${POC_UDP_POLICY_PORT}" "${probe_ip}/32" 60; then
+        echo "the matcher of the listener was not changed"
+        return 1
+    fi
+    log="$(udproute_securitypolicy_wait_for_log "${probe}" "reply=\[poc-udp-policy\]" 60)" || {
+        echo "the client of the case did not get its datagram back"
+        return 1
+    }
+    echo "client log: $(printf '%s' "${log}" | tr '\n' '|')"
+
+    # The client is done: its datagrams would only move the counters
+    # the case reads below.
+    kubectl -n "${POC_NAMESPACE}" delete pod "${probe}" --wait=true >/dev/null 2>&1 || true
+    sleep 5
+
     # The counters of the proxy before the denied datagram. The stats
     # of both UDP listeners share their names, so the sums are of the
     # whole proxy — but only one listener is used here.
@@ -10300,9 +10557,11 @@ case_udproute_securitypolicy() {
     crx_before="$(route_cluster_stat "${before}" "${route}" "udp.sess_rx_datagrams")"
     ctx_before="$(route_cluster_stat "${before}" "${route}" "udp.sess_tx_datagrams")"
 
-    # 2. The client outside the cluster: its source address is not in
-    #    the Pod CIDR, so the datagram is dropped. Nothing comes back —
-    #    not an error, not a reply: the client waits until its timeout.
+    # 4. The client outside the cluster: the rule names the address of
+    #    the client inside, and the runner's address is not that one —
+    #    whatever its address turned into on the way. So the datagram
+    #    is dropped. Nothing comes back — not an error, not a reply:
+    #    the client waits until its timeout.
     reply="$(udproute_securitypolicy_udp_send "${host}" "${POC_UDP_POLICY_PORT}" "poc-udp-denied")"
     echo "the denied datagram was answered with: [${reply}]"
     if [ -n "${reply}" ]; then
@@ -10339,7 +10598,7 @@ case_udproute_securitypolicy() {
         return 1
     fi
 
-    # 3. The policy that cannot work on a UDP route: the API server
+    # 5. The policy that cannot work on a UDP route: the API server
     #    takes it, the control plane does not.
     if ! wait_for_policy_condition "${policy}" "Accepted" "True" 60; then
         echo "the policy with a client CIDR was not accepted"
@@ -10393,13 +10652,73 @@ EOF
         return 1
     fi
 
-    # 4. The route whose policy was rejected is left without any
+    # 6. The route whose policy was rejected is left without any
     #    authorization: a datagram from the same client that was denied
     #    a moment ago goes through.
     reply="$(udproute_securitypolicy_udp_send "${host}" "${POC_UDP_POLICY_L4_PORT}" "poc-udp-l4")"
     echo "the datagram to the route without a policy was answered with: [${reply}]"
     if [ "${reply}" != "poc-udp-l4" ]; then
         echo "the route without a policy did not answer"
+        return 1
+    fi
+
+    # 7. The rule of the manifest back — the cluster is left the way
+    #    the manifest says it is.
+    echo "--- the rule of the manifest back ---"
+    out="$(udproute_securitypolicy_set_rule "${policy}" "10.42.0.0/16")" || {
+        echo "the rule of the policy was not changed back: ${out}"
+        return 1
+    }
+    echo "${out}"
+    if ! udproute_securitypolicy_wait_for_cidr "${gateway}" "${POC_UDP_POLICY_PORT}" "10.42.0.0/16" 60; then
+        echo "the rule of the manifest was not restored"
+        return 1
+    fi
+
+    # 8. The measurement: with the Pod CIDR allowed, the datagram of
+    #    the runner comes back in the CI environment — its address was
+    #    rewritten into the Pod CIDR on the way — and is dropped in a
+    #    cluster that is not the machine running the case. Which one
+    #    it is says nothing about the policy: it says where the runner
+    #    is seen from. The counters have to agree with the answer.
+    before="$(envoy_admin_all_pods "/stats?filter=udp" \
+        "udp.service.downstream_sess|udp.sess_(rx|tx)_datagrams" "${gateway}")"
+    no_route_before="$(stat_sum "${before}" "udp.service.downstream_sess_no_route")"
+    crx_before="$(route_cluster_stat "${before}" "${route}" "udp.sess_rx_datagrams")"
+    reply="$(udproute_securitypolicy_udp_send "${host}" "${POC_UDP_POLICY_PORT}" "poc-udp-measured")"
+    echo "the datagram of the runner under the Pod CIDR was answered with: [${reply}]"
+
+    # The counters are read over and over until they agree with the
+    # answer: the datagram itself is counted a moment after it was
+    # sent.
+    i=0
+    while [ "${i}" -lt 10 ]; do
+        after="$(envoy_admin_all_pods "/stats?filter=udp" \
+            "udp.service.downstream_sess|udp.sess_(rx|tx)_datagrams" "${gateway}")"
+        no_route_after="$(stat_sum "${after}" "udp.service.downstream_sess_no_route")"
+        crx_after="$(route_cluster_stat "${after}" "${route}" "udp.sess_rx_datagrams")"
+        if [ -n "${reply}" ]; then
+            [ "${crx_after}" -ne "${crx_before}" ] && break
+        else
+            [ "${no_route_after}" -ne "${no_route_before}" ] && break
+            [ "${crx_after}" -ne "${crx_before}" ] && break
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+
+    if [ -n "${reply}" ]; then
+        echo "with the Pod CIDR allowed, the datagram of the runner was answered: the gateway sees the runner inside the Pod CIDR"
+        if [ "${crx_after}" -ne "$((crx_before + 1))" ]; then
+            echo "the answered datagram did not reach the backend (${crx_before} → ${crx_after})"
+            return 1
+        fi
+    elif [ "${no_route_after}" -eq "$((no_route_before + 1))" ]; then
+        echo "with the Pod CIDR allowed, the datagram of the runner was dropped: the gateway sees the runner outside the Pod CIDR"
+    elif [ "${crx_after}" -ne "${crx_before}" ]; then
+        echo "the answer of the runner came too late: the datagram did reach the backend"
+    else
+        echo "the datagram of the runner was neither answered nor counted as a datagram without a route (no_route ${no_route_before} → ${no_route_after}, backend ${crx_before} → ${crx_after})"
         return 1
     fi
 
