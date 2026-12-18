@@ -1,0 +1,269 @@
+# Two new knobs of the active health check: the protocol of the probe
+# and the reuse of its connection. Both of them are new in v1.10.
+#
+# `healthCheck.active.http.protocol` says which HTTP version the probe
+# is sent with. Before v1.10 the probe was an HTTP/1.1 request; since
+# v1.10 it follows the protocol of the backend by default (`Auto`): an
+# HTTP/2 request for a backend that is marked as h2c, an HTTP/1.1
+# request for every other backend. That is the right thing for most
+# backends and the wrong thing for a backend whose *health endpoint*
+# speaks another protocol than its application — and for that case the
+# knob is the way out: `HTTP1` and `HTTP2` are used as they are.
+#
+# `healthCheck.active.disableConnectionReuse` says whether every probe
+# opens its own connection to the backend. By default the probe keeps
+# one connection open and reuses it.
+#
+# The backend is the conformance echo image of the client-protocol case
+# (T89): it serves HTTP/1.1 on port 3000 and **h2c on port 3001**, and
+# the h2c handler answers a request that is not h2c with "400 Expected
+# h2c request". So the protocol the probe used is not a guess — the
+# backend says it out loud, and a 400 is a *failure of the probe* but
+# not a failure without an answer.
+#
+# The Deployment of that case is reused (no second copy of it) and two
+# Services select its Pods:
+#
+#   echo-h2c     the Service of the T89 case — the port says h2c, so
+#                the upstream connection is HTTP/2
+#   echo-hc-ws   the same port, but the Service says "ws", so the
+#                upstream connection is HTTP/1.1 — and the backend
+#                turns that away with a 400
+#
+# Five routes, five clusters, one backend:
+#
+#   /hcproto/auto        h2c backend, no protocol → the probe is an
+#                        HTTP/2 request → the backend answers 200
+#   /hcproto/http1       h2c backend, protocol HTTP1 → the probe is an
+#                        HTTP/1.1 request → the backend answers 400
+#   /hcproto/noreuse     h2c backend, no protocol, but every probe
+#                        opens its own connection
+#   /hcproto/auto-ws     HTTP/1.1 backend, no protocol → the probe is
+#                        an HTTP/1.1 request → the backend answers 400
+#   /hcproto/http2-ws    HTTP/1.1 backend, protocol HTTP2 → the probe
+#                        is an HTTP/2 request → the backend answers 200
+#
+# The last two are the point of the knob: the same backend and the
+# same Service, and only the pinned protocol makes the difference.
+#
+# The thresholds are left at their defaults on purpose — they are not
+# the point of this case. The unhealthy one is not counted anyway:
+# without `retriableStatuses` every failed probe takes the host out of
+# the pool at once (the case of the T113 manifest measures that).
+#
+# The interval is five seconds: the case has to catch the probes, and
+# a window of five seconds is wide enough to be caught on a loaded
+# machine.
+---
+# The Service that says the backend speaks WebSocket — that is, that
+# the upstream connection is HTTP/1.1. The port of the backend only
+# speaks h2c, so this Service is a misconfiguration — and the case uses
+# it to see what the probe does with it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-hc-ws
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-h2c
+  ports:
+    - name: ws
+      port: 3001
+      targetPort: 3001
+      # "This backend speaks WebSocket" — Envoy Gateway reads that as
+      # "the upstream connection is HTTP/1.1".
+      appProtocol: kubernetes.io/ws
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hc-proto-auto
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hcproto/auto
+      backendRefs:
+        - name: echo-h2c
+          port: 3001
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-hc-proto-auto
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-hc-proto-auto
+  healthCheck:
+    active:
+      type: HTTP
+      http:
+        path: /probe
+      timeout: 1s
+      interval: 5s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hc-proto-http1
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hcproto/http1
+      backendRefs:
+        - name: echo-h2c
+          port: 3001
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-hc-proto-http1
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-hc-proto-http1
+  healthCheck:
+    active:
+      type: HTTP
+      http:
+        path: /probe
+        # The probe is pinned to HTTP/1.1 — the backend of this route
+        # speaks h2c, so this is the wrong protocol for it.
+        protocol: HTTP1
+      timeout: 1s
+      interval: 5s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hc-proto-noreuse
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hcproto/noreuse
+      backendRefs:
+        - name: echo-h2c
+          port: 3001
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-hc-proto-noreuse
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-hc-proto-noreuse
+  healthCheck:
+    active:
+      type: HTTP
+      http:
+        path: /probe
+      # Every probe opens its own connection to the backend.
+      disableConnectionReuse: true
+      timeout: 1s
+      interval: 5s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hc-proto-auto-ws
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hcproto/auto-ws
+      backendRefs:
+        - name: echo-hc-ws
+          port: 3001
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-hc-proto-auto-ws
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-hc-proto-auto-ws
+  healthCheck:
+    active:
+      type: HTTP
+      http:
+        path: /probe
+      timeout: 1s
+      interval: 5s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hc-proto-http2-ws
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hcproto/http2-ws
+      backendRefs:
+        - name: echo-hc-ws
+          port: 3001
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-hc-proto-http2-ws
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-hc-proto-http2-ws
+  healthCheck:
+    active:
+      type: HTTP
+      http:
+        path: /probe
+        # The probe is pinned to HTTP/2 — the Service of this route
+        # says the backend speaks HTTP/1.1, but the port speaks h2c.
+        protocol: HTTP2
+      timeout: 1s
+      interval: 5s

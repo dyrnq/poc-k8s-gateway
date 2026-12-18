@@ -251,6 +251,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T114 | the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend) | 权重的**四个边界**：90:10 的普通分流、50:50 的对半分、100:0（份额是 0 的后端**根本不在 EDS 的 locality 里**），以及一条**只有一个 backendRef、而它的权重是 0** 的规则 —— 那不是"这条规则不分到流量"，而是"这条规则**没有后端**"：网关自己回 **500**，响应体是空的（不是 404，也不是 503） |
 | T115 | the order of the rules of a route (preserveRouteOrder) | 规则的**顺序**：Envoy Gateway 默认按"匹配条件多少"给规则排序（路径类型 → 路径长度 → 头 → cookie → 查询参数），所以**带头的规则必须写在前面**才轮得到；`EnvoyProxy.spec.preserveRouteOrder: true` 把排序关掉，规则按**写下来的顺序**检查。同样的两条规则放在两个网关上：默认的那个**带头的规则先被检查**（带 `x-canary: true` 的请求到新后端），开了设置的那个**兜底规则先被检查**（同一个请求到旧后端）。config_dump 里两条 `/order` 路由的**相对位置**正好相反 |
 | T116 | the GRPC health check (the third probe type) | 第三种探针（`healthCheck.active.type: GRPC`）：探针说的是 gRPC 的健康协议（`grpc.health.v1.Health/Check`），后端答 SERVING 或 NOT_SERVING。config_dump 里是 `grpc_health_check`，**不是** `http_health_check`。**阈值还是不算**：后端答一次 NOT_SERVING 主机就出池（策略写的 `unhealthyThreshold: 3` 没用），**恢复的阈值照算**（连续 3 次 SERVING 才回池）—— GRPC 探针没有 `retriableStatuses` 这个字段，想让阈值算数都没有办法。后端是 Go 写的：一个端口同时说 h2c HTTP 和 gRPC 健康服务，按 content-type 分流；它用 HTTP 请求换自己的答复（`/control/break`、`/control/heal`），地址不变、计数器不清零 |
+| T122 | the protocol of the probe and its connection (BackendTrafficPolicy) | 探针的**两个新旋钮**（都是 v1.10 才有的）：`healthCheck.active.http.protocol`（探针用哪种 HTTP 版本 —— 默认 `Auto`，**跟着后端走**：h2c 后端 → HTTP/2，别的 → HTTP/1.1；`HTTP1`/`HTTP2` 钉死）和 `healthCheck.active.disableConnectionReuse`（每次探针都开自己的连接）。后端会**说出来**：h2c 端口收到不是 h2c 的请求回 `400 Expected h2c request`，所以探针用哪种协议不是猜的。config_dump 里 `codec_client_type` **只有 HTTP/2 才写**（HTTP/1.1 的探针没这个字段，dump 分不出"钉死的 HTTP1"和"后端算出来的 HTTP1"）。连接复用的计数器是 `cluster.X.http2.nghttp2_upstream_connections`（**不是** `upstream_cx_total` —— 探针不走集群的连接池） |
 
 ---
 
@@ -1128,6 +1129,67 @@ NOT_SERVING；请求 `/control/heal`，它又答 SERVING。主机还是那个主
 
 **`network_failure` 不动，答案才是证据**。这也是用例量 GRPC 探针的方式：不是看
 请求通不通，是看 `health_check.*` 这几个计数器。
+
+### 探针的协议和它的连接
+
+v1.10 给主动健康检查加了两个旋钮，v1.9 的 API 里都没有这两个字段。
+
+**`healthCheck.active.http.protocol`：探针用哪种 HTTP 版本**。默认是 `Auto` ——
+**跟着后端走**：后端配成 HTTP/2（`kubernetes.io/h2c`、`gateway.envoyproxy.io/h2c`
+或者 `grpc` 的 appProtocol，或者 GRPCRoute 的后端）就用 HTTP/2 探，其余一律
+HTTP/1.1。`HTTP1` 和 `HTTP2` 把探针钉死，"**原样使用**，不管后端是什么"。
+
+**后端会说出来，探针的协议不是猜的**。用例的后端是 T89 那个 conformance echo 镜像：
+3001 端口只说 h2c，收到不是 h2c 的请求回 `400 Expected h2c request`。于是：
+
+| 路由 | 后端 | 策略 | 探针 | 后端的答复 | 主机 |
+|---|---|---|---|---|---|
+| `/hcproto/auto` | h2c | 不写 | HTTP/2 | 200 | 在池里 |
+| `/hcproto/http1` | h2c | `protocol: HTTP1` | HTTP/1.1 | 400 | **出池** |
+| `/hcproto/noreuse` | h2c | 不写 + `disableConnectionReuse` | HTTP/2 | 200 | 在池里 |
+| `/hcproto/auto-ws` | HTTP/1.1 | 不写 | HTTP/1.1 | 400 | **出池** |
+| `/hcproto/http2-ws` | HTTP/1.1 | `protocol: HTTP2` | HTTP/2 | 200 | 在池里 |
+
+最后两行是这旋钮的意义：**同一个后端、同一个 Service**，只有钉死的协议不一样。
+`auto-ws` 的探针是 HTTP/1.1，被后端拿 400 挡回来，主机出池；`http2-ws` 的探针是
+HTTP/2，后端答 200，主机好好地在池里。
+
+**绿色的健康检查和能用的应用是两回事**。`/hcproto/http2-ws` 这条路由的流量是
+HTTP/1.1（Service 说的是 `ws`），后端回 `400 Expected h2c request` —— **每个请求
+都是 400**，而健康检查是绿的（探针走 HTTP/2，答复 200）。健康检查绿着，应用坏着：
+判据只管探针走的那条路。
+
+**config_dump 只在 HTTP/2 的时候写 `codec_client_type`**。探针是 HTTP/1.1 的那些
+集群（`http1`、`auto-ws`）**根本没有这个字段** —— 所以 dump 里分不出"钉死的
+HTTP1"和"后端算出来的 HTTP1"，那种差别只能从后端的答复上看。
+
+**`healthCheck.active.disableConnectionReuse`：每次探针都开新连接**。默认是**复用**
+一条连接（手册：*"Defaults to false, which reuses the connection across probes"*）。
+
+**看连接的计数器不是 `upstream_cx_total`**。探针**不走集群的连接池** —— 它自己
+开连接、自己算。`upstream_cx_total` 从头到尾是 1（那是流量那条连接），
+**一个探针都不带**。探针开的连接数在另一个计数器上：
+
+```
+cluster.httproute/eg-poc/eg-poc-hc-proto-noreuse/rule/0.http2.nghttp2_upstream_connections: 32
+cluster.httproute/eg-poc/eg-poc-hc-proto-auto/rule/0.http2.nghttp2_upstream_connections: 2
+```
+
+25 秒里 `noreuse` 那个集群探了 5 次，连接数从 27 涨到 32 —— **一次探针一个连接**；
+`auto` 那个集群同样探了 5 次，连接数**不动**（一条连接 reused 到天荒地老）。
+
+**计数器的名字长得像，过滤器别停早**（和 T113 同一个坑）。这五个集群的名字是
+`eg-poc-hc-proto-auto`、`eg-poc-hc-proto-http1`、`eg-poc-hc-proto-noreuse`、
+`eg-poc-hc-proto-auto-ws`、`eg-poc-hc-proto-http2-ws` —— **前三个是后两个的前缀**。
+admin 接口的 `filter` 是正则，要匹配整个名字，所以查 `auto` 的时候
+`auto-ws` 的计数器也会被翻出来；好在查计数器用的是**整个名字**（`stat_sum` 按全名
+grep），两个数不会串。
+
+**探针和流量的协议是两回事，config_dump 里也是两回事**。`auto` 那条路由的
+**流量**是 HTTP/2（后端 200），`http1` 那条路由的流量也是 HTTP/2（后端 200）——
+钉死的是**探针**的协议，流量照旧。路由的答复（200 还是 400）和健康检查的计数器
+要分开量：出池的主机照样接请求（T113），绿着的健康检查也可能配上一条全是 400 的
+路由（这里）。
 
 ### 被动健康检查、熔断阈值与重试的细节
 

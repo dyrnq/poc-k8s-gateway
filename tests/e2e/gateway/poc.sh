@@ -2101,6 +2101,14 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-active-health-check-tcp" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-active-health-check-grpc" 180 || return 1
 
+    # The two knobs of the probe: its protocol and its connection. Five
+    # routes on the main gateway, one backend.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-auto" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-http1" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-noreuse" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-auto-ws" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-http2-ws" 180 || return 1
+
     # The UDP route has a Gateway of its own — a proxy that speaks UDP
     # needs a fleet of its own.
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_UDP_GATEWAY}" 300 || return 1
@@ -9169,6 +9177,409 @@ grpc_health_backend() {
     return 0
 }
 
+# Two knobs of the active health check: the protocol of the probe and
+# the connection it uses.
+#
+# `healthCheck.active.http.protocol` says which HTTP version the probe
+# is sent with. Since v1.10 the probe follows the protocol of the
+# backend by default (`Auto`): an HTTP/2 request for a backend that is
+# marked as h2c, an HTTP/1.1 request for every other backend.
+# `HTTP1` and `HTTP2` pin the protocol of the probe.
+#
+# `healthCheck.active.disableConnectionReuse` says whether every probe
+# opens its own connection to the backend. By default the probe keeps
+# one connection open and reuses it.
+#
+# The backend is the conformance echo image of the client protocol case
+# (T89): it serves **h2c on port 3001** and turns a request that is not
+# h2c away with "400 Expected h2c request". The protocol of the probe
+# is therefore not a guess — the backend says it out loud, and its
+# answer tells the two protocols apart.
+#
+# Two Services select the Pods of that backend: "echo-h2c" says that
+# the upstream connection is HTTP/2, "echo-hc-ws" says that it is
+# HTTP/1.1. Five routes and five policies use them, and the case
+# compares the counters of the five clusters:
+#
+#   auto      h2c backend, no protocol       the probe is HTTP/2
+#   http1     h2c backend, protocol HTTP1    the probe is HTTP/1.1
+#   noreuse   h2c backend, no reuse          the probe is HTTP/2 and
+#                                            every probe opens a
+#                                            connection of its own
+#   auto-ws   HTTP/1.1 backend, no protocol  the probe is HTTP/1.1
+#   http2-ws  HTTP/1.1 backend, protocol
+#             HTTP2                          the probe is HTTP/2
+#
+# The last two are the point of the knob: the same backend and the
+# same Service, and only the pinned protocol makes the difference.
+#
+# The evidence is the counters of the health checker, not the traffic:
+# a host that is out of the pool may well still get the requests (the
+# load balancer falls back to it when there is nothing else left), and
+# a host that is in the pool may well answer with an error (the health
+# endpoint and the application endpoint can speak different
+# protocols). The case measures both and keeps them apart.
+#
+# The body of the case runs in a subshell: the port-forward to the
+# admin endpoint has to be closed when the case ends, and the subshell
+# does that on every way out of it.
+case_health_check_protocol_and_connection() (
+    local url dump hc cluster stats before after
+    local c_auto c_http1 c_noreuse c_autows c_http2ws
+    local deadline delta probes cx_noreuse cx_auto pool
+    local code_auto code_http1 code_noreuse code_autows code_http2ws
+    local successes failures
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    c_auto="httproute/${POC_NAMESPACE}/eg-poc-hc-proto-auto/rule/0"
+    c_http1="httproute/${POC_NAMESPACE}/eg-poc-hc-proto-http1/rule/0"
+    c_noreuse="httproute/${POC_NAMESPACE}/eg-poc-hc-proto-noreuse/rule/0"
+    c_autows="httproute/${POC_NAMESPACE}/eg-poc-hc-proto-auto-ws/rule/0"
+    c_http2ws="httproute/${POC_NAMESPACE}/eg-poc-hc-proto-http2-ws/rule/0"
+
+    # What Envoy was told to do. The dump writes the protocol of the
+    # probe only when it is HTTP/2 — a probe that goes out as HTTP/1.1
+    # has no codec_client_type at all, so the dump cannot tell an
+    # explicitly pinned HTTP/1.1 from the one that the protocol of the
+    # backend asked for. The answer of the backend is what tells the
+    # two apart, and the case measures it below.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    hc_proto_check "${dump}" "${c_auto}" "HTTP2" || return 1
+    hc_proto_check "${dump}" "${c_http1}" "HTTP1" || return 1
+    hc_proto_check "${dump}" "${c_noreuse}" "HTTP2" || return 1
+    hc_proto_check "${dump}" "${c_autows}" "HTTP1" || return 1
+    hc_proto_check "${dump}" "${c_http2ws}" "HTTP2" || return 1
+    echo "the probe of the h2c backend is sent with HTTP/2, the one of the HTTP/1.1 backend with HTTP/1.1"
+
+    # The connection of the probe. Only the policy with
+    # `disableConnectionReuse` says something about it, and what it says
+    # is that the connection is not reused.
+    hc="$(hc_proto_health_check "${dump}" "${c_noreuse}")"
+    if [ "$(hc_proto_reuse "${hc}")" != "false" ]; then
+        echo "the health check of ${c_noreuse} does not switch the reuse of the connection off"
+        return 1
+    fi
+    for cluster in "${c_auto}" "${c_http1}" "${c_autows}" "${c_http2ws}"; do
+        hc="$(hc_proto_health_check "${dump}" "${cluster}")"
+        if [ "$(hc_proto_reuse "${hc}")" != "unset" ]; then
+            echo "the health check of ${cluster} says something about the reuse of the connection"
+            return 1
+        fi
+    done
+    echo "only the policy with disableConnectionReuse touches the connection of the probe"
+
+    # The traffic of the routes. It is also what makes the health
+    # checker use the interval of the policy: a cluster that never had
+    # traffic is probed every 60 seconds (Envoy's "no traffic
+    # interval"), not every five.
+    #
+    # The answers tell the two things apart that the case is about: the
+    # traffic of a route follows the protocol of its Service, the probe
+    # of the same route follows the protocol of the policy.
+    gw_request "${url}/hcproto/auto" >/dev/null
+    code_auto="${REQ_CODE}"
+    gw_request "${url}/hcproto/http1" >/dev/null
+    code_http1="${REQ_CODE}"
+    gw_request "${url}/hcproto/noreuse" >/dev/null
+    code_noreuse="${REQ_CODE}"
+    gw_request "${url}/hcproto/auto-ws" >/dev/null
+    code_autows="${REQ_CODE}"
+    gw_request "${url}/hcproto/http2-ws" >/dev/null
+    code_http2ws="${REQ_CODE}"
+    echo "the routes answered with ${code_auto}, ${code_http1}, ${code_noreuse}, ${code_autows} and ${code_http2ws}"
+    # The h2c backend answers the traffic of the h2c Service, and turns
+    # the traffic of the HTTP/1.1 Service away with a 400.
+    if [ "${code_auto}" != "200" ] || [ "${code_http1}" != "200" ] ||
+       [ "${code_noreuse}" != "200" ]; then
+        echo "the traffic of the h2c backend did not answer with 200"
+        return 1
+    fi
+    if [ "${code_autows}" != "400" ] || [ "${code_http2ws}" != "400" ]; then
+        echo "the traffic of the HTTP/1.1 Service did not answer with the 400 of the backend"
+        return 1
+    fi
+
+    # The counters of one proxy pod. Every replica of the fleet runs its
+    # own health checker, so the case watches one of them — and the
+    # traffic has to reach that one: the load balancer spreads the
+    # requests over the replicas.
+    trap 'admin_close' EXIT
+    admin_open "${POC_GATEWAY}" || {
+        echo "cannot reach the admin endpoint of ${POC_GATEWAY}"
+        return 1
+    }
+    deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "${deadline}" ]; do
+        gw_request "${url}/hcproto/auto" >/dev/null
+        gw_request "${url}/hcproto/http1" >/dev/null
+        gw_request "${url}/hcproto/noreuse" >/dev/null
+        gw_request "${url}/hcproto/auto-ws" >/dev/null
+        gw_request "${url}/hcproto/http2-ws" >/dev/null
+        stats="$(hc_proto_stats)"
+        probes=0
+        for cluster in "${c_auto}" "${c_http1}" "${c_noreuse}" "${c_autows}" "${c_http2ws}"; do
+            if [ "$(hc_proto_stat "${stats}" "${cluster}" "upstream_rq_total")" -gt 0 ]; then
+                probes=$((probes + 1))
+            fi
+        done
+        [ "${probes}" -eq 5 ] && break
+        sleep 0.2
+    done
+    if [ "${probes}" -ne 5 ]; then
+        echo "the proxy that is watched did not answer all five routes (${probes} of 5)"
+        return 1
+    fi
+
+    # The counters before the window. The case waits for two probes of
+    # every cluster: one probe is not enough to tell a connection that
+    # is reused from a connection that is opened again.
+    before="$(hc_proto_stats)"
+    deadline=$((SECONDS + 120))
+    probes=0
+    while [ "$SECONDS" -lt "${deadline}" ]; do
+        stats="$(hc_proto_stats)"
+        probes=0
+        for cluster in "${c_auto}" "${c_http1}" "${c_noreuse}" "${c_autows}" "${c_http2ws}"; do
+            delta="$(hc_proto_delta "${before}" "${stats}" "${cluster}" "health_check.attempt")"
+            [ "${delta}" -ge 2 ] && probes=$((probes + 1))
+        done
+        [ "${probes}" -eq 5 ] && break
+        sleep 0.5
+    done
+    after="$(hc_proto_stats)"
+    if [ "${probes}" -ne 5 ]; then
+        echo "the probes did not run in every cluster (${probes} of 5)"
+        return 1
+    fi
+
+    # The protocol of the probe: the backend answers 200 to a probe
+    # that is h2c and 400 to every other one, so the counters say which
+    # protocol the probe was sent with.
+    #
+    # The h2c backend, no protocol in the policy: the probe follows the
+    # protocol of the backend and is sent with HTTP/2.
+    delta="$(hc_proto_delta "${before}" "${after}" "${c_auto}" "health_check.success")"
+    if [ "${delta}" -lt 2 ]; then
+        echo "the probe of the h2c backend succeeded ${delta} times, expected at least two"
+        return 1
+    fi
+    if [ "$(hc_proto_delta "${before}" "${after}" "${c_auto}" "health_check.failure")" != "0" ]; then
+        echo "the probe of the h2c backend failed, but it is sent with HTTP/2 and the backend answers 200"
+        return 1
+    fi
+    echo "the probe of the h2c backend is sent with HTTP/2: ${delta} successes, no failures"
+
+    # The h2c backend, protocol HTTP1: the probe goes out as HTTP/1.1
+    # and the backend turns it away with a 400. That is a failure with
+    # an answer — not a failure without one — and the host leaves the
+    # pool at once (the threshold of the policy is not counted, the
+    # same as the wrong status code of the T113 case).
+    delta="$(hc_proto_delta "${before}" "${after}" "${c_http1}" "health_check.failure")"
+    if [ "${delta}" -lt 2 ]; then
+        echo "the probe with protocol HTTP1 failed ${delta} times, expected at least two"
+        return 1
+    fi
+    if [ "$(hc_proto_delta "${before}" "${after}" "${c_http1}" "health_check.success")" != "0" ]; then
+        echo "the probe with protocol HTTP1 succeeded, but the backend turns a request that is not h2c away"
+        return 1
+    fi
+    if [ "$(hc_proto_delta "${before}" "${after}" "${c_http1}" "health_check.network_failure")" != "0" ]; then
+        echo "the probe with protocol HTTP1 failed without an answer, but the backend answers with a 400"
+        return 1
+    fi
+    if [ "$(hc_proto_stat "${after}" "${c_http1}" "membership_healthy")" != "0" ]; then
+        echo "the host of the cluster with protocol HTTP1 is still in the pool"
+        return 1
+    fi
+    echo "the probe with protocol HTTP1 is sent with HTTP/1.1: ${delta} failures, no successes, no failures without an answer, the host is out of the pool"
+
+    # The HTTP/1.1 backend, no protocol in the policy: the probe
+    # follows the protocol of the backend and goes out as HTTP/1.1 —
+    # and the backend turns it away with a 400.
+    delta="$(hc_proto_delta "${before}" "${after}" "${c_autows}" "health_check.failure")"
+    if [ "${delta}" -lt 2 ]; then
+        echo "the probe of the HTTP/1.1 backend failed ${delta} times, expected at least two"
+        return 1
+    fi
+    if [ "$(hc_proto_delta "${before}" "${after}" "${c_autows}" "health_check.success")" != "0" ]; then
+        echo "the probe of the HTTP/1.1 backend succeeded, but the backend turns a request that is not h2c away"
+        return 1
+    fi
+    if [ "$(hc_proto_stat "${after}" "${c_autows}" "membership_healthy")" != "0" ]; then
+        echo "the host of the cluster with the HTTP/1.1 backend is still in the pool"
+        return 1
+    fi
+    echo "the probe of the HTTP/1.1 backend is sent with HTTP/1.1: ${delta} failures, the host is out of the pool"
+
+    # The HTTP/1.1 backend, protocol HTTP2: the probe goes out as
+    # HTTP/2 and the backend answers 200 — even though the traffic of
+    # the route is HTTP/1.1 and gets a 400. The health check is green
+    # and every request fails.
+    delta="$(hc_proto_delta "${before}" "${after}" "${c_http2ws}" "health_check.success")"
+    if [ "${delta}" -lt 2 ]; then
+        echo "the probe with protocol HTTP2 succeeded ${delta} times, expected at least two"
+        return 1
+    fi
+    if [ "$(hc_proto_delta "${before}" "${after}" "${c_http2ws}" "health_check.failure")" != "0" ]; then
+        echo "the probe with protocol HTTP2 failed, but the backend answers a request that is h2c with 200"
+        return 1
+    fi
+    if [ "$(hc_proto_stat "${after}" "${c_http2ws}" "membership_healthy")" != "1" ]; then
+        echo "the host of the cluster with protocol HTTP2 is not in the pool"
+        return 1
+    fi
+    echo "the probe with protocol HTTP2 is sent with HTTP/2: ${delta} successes, the host is in the pool — while the traffic of the route answers with ${code_http2ws}"
+
+    # The connection of the probe. The cluster of the policy with
+    # `disableConnectionReuse` opens a connection for every probe, the
+    # other one keeps one connection and reuses it.
+    #
+    # The counter is the number of the HTTP/2 connections of the
+    # cluster, and it counts the connections of the probes as well as
+    # the ones of the traffic.
+    delta="$(hc_proto_delta "${before}" "${after}" "${c_noreuse}" "health_check.attempt")"
+    cx_noreuse="$(hc_proto_delta "${before}" "${after}" "${c_noreuse}" "http2.nghttp2_upstream_connections")"
+    cx_auto="$(hc_proto_delta "${before}" "${after}" "${c_auto}" "http2.nghttp2_upstream_connections")"
+    echo "the connections of the cluster: ${cx_noreuse} without the reuse, ${cx_auto} with it (${delta} probes)"
+    if [ "${cx_noreuse}" -lt "${delta}" ]; then
+        echo "the cluster with disableConnectionReuse opened ${cx_noreuse} connections for ${delta} probes"
+        return 1
+    fi
+    if [ "${cx_auto}" -ge "${delta}" ]; then
+        echo "the cluster without disableConnectionReuse opened ${cx_auto} connections for ${delta} probes"
+        return 1
+    fi
+    # The probe does not use the pool of the cluster: the connections
+    # of the traffic are counted by another counter, and that one does
+    # not follow the probes.
+    pool="$(hc_proto_delta "${before}" "${after}" "${c_noreuse}" "upstream_cx_total")"
+    if [ "${pool}" -ge "$(hc_proto_delta "${before}" "${after}" "${c_noreuse}" "health_check.attempt")" ]; then
+        echo "the pool of the cluster opened ${pool} connections for the probes — the probe does not use the pool"
+        return 1
+    fi
+    echo "every probe of the cluster with disableConnectionReuse opens a connection of its own, and the pool of the cluster does not move"
+
+    # Every probe is either a success or a failure, and the two add up
+    # to the number of the probes.
+    for cluster in "${c_auto}" "${c_http1}" "${c_noreuse}" "${c_autows}" "${c_http2ws}"; do
+        delta="$(hc_proto_delta "${before}" "${after}" "${cluster}" "health_check.attempt")"
+        successes="$(hc_proto_delta "${before}" "${after}" "${cluster}" "health_check.success")"
+        failures="$(hc_proto_delta "${before}" "${after}" "${cluster}" "health_check.failure")"
+        if [ "${delta}" -ne "$((successes + failures))" ]; then
+            echo "the successes and the failures of ${cluster} do not add up to its probes"
+            return 1
+        fi
+        if [ "$(hc_proto_stat "${after}" "${cluster}" "membership_total")" != "1" ]; then
+            echo "the cluster ${cluster} does not have exactly one host"
+            return 1
+        fi
+        if [ "$(hc_proto_stat "${after}" "${cluster}" "membership_excluded")" != "0" ]; then
+            echo "the host of ${cluster} was excluded by the outlier detection — that is a different mechanism"
+            return 1
+        fi
+    done
+    echo "the probe follows the protocol of the backend, the knob pins it, and the connection of the probe is its own unless the policy says otherwise"
+)
+
+# The health check of a cluster, out of the config dump.
+#
+# The name of a cluster shows up in more than one place of the dump,
+# and not every place carries health checks, so the health checks of
+# every object with that name are collected and the first one is
+# taken.
+#
+# Usage: hc_proto_health_check <config-dump> <cluster-name>
+hc_proto_health_check() {
+    printf '%s' "$1" | jq -c --arg c "$2" '
+        [ .. | objects | select(.name? == $c) ] | map(.health_checks[]?) | .[0] // empty'
+}
+
+# The protocol of the probe, out of the health check of a cluster.
+#
+# The dump leaves the field out when the probe goes out as HTTP/1.1,
+# so the absence of the field is the way to say HTTP/1.1.
+#
+# Usage: hc_proto_codec <health-check>
+hc_proto_codec() {
+    printf '%s' "$1" | jq -r '.http_health_check.codec_client_type // "HTTP1"'
+}
+
+# The reuse of the connection of the probe, out of the health check of a
+# cluster: "unset", "true" or "false".
+#
+# The alternative operator of jq is not usable here: it gives the
+# right side when the left side is false, and false is one of the
+# answers the field can have.
+#
+# Usage: hc_proto_reuse <health-check>
+hc_proto_reuse() {
+    printf '%s' "$1" | jq -r '
+        if .reuse_connection == null then "unset" else (.reuse_connection | tostring) end'
+}
+
+# The check of the health check of a cluster: it is an HTTP probe, it
+# asks for "/probe", and it is sent with the protocol the case expects.
+#
+# Usage: hc_proto_check <config-dump> <cluster-name> <expected-protocol>
+hc_proto_check() {
+    local dump="$1" cluster="$2" want="$3" hc codec
+    hc="$(hc_proto_health_check "${dump}" "${cluster}")"
+    if [ -z "${hc}" ]; then
+        echo "the cluster ${cluster} has no health check"
+        return 1
+    fi
+    if [ "$(printf '%s' "${hc}" | jq -r '.http_health_check != null')" != "true" ]; then
+        echo "the health check of ${cluster} is not an HTTP one"
+        return 1
+    fi
+    if [ "$(printf '%s' "${hc}" | jq -r '.http_health_check.path // ""')" != "/probe" ]; then
+        echo "the probe of ${cluster} does not ask for '/probe'"
+        return 1
+    fi
+    codec="$(hc_proto_codec "${hc}")"
+    if [ "${codec}" != "${want}" ]; then
+        echo "the probe of ${cluster} is sent with ${codec}, expected ${want}"
+        return 1
+    fi
+    return 0
+}
+
+# The counters of the clusters of the case.
+#
+# The stats of the admin endpoint carry the counters of every cluster of
+# the proxy, so the name of the cluster is part of every lookup — the
+# names of the clusters of this case begin with one another
+# ("eg-poc-hc-proto-auto" is the beginning of
+# "eg-poc-hc-proto-auto-ws"), and a matcher that stops at the prefix
+# reads the counters of the wrong cluster.
+#
+# Usage: hc_proto_stats
+hc_proto_stats() {
+    admin_get "/stats?filter=hc-proto-"
+}
+
+# One counter of one cluster, out of the text of the stats.
+#
+# Usage: hc_proto_stat <stats-text> <cluster-name> <counter>
+hc_proto_stat() {
+    stat_sum "$1" "cluster.$2.$3"
+}
+
+# The difference of one counter between two samples.
+#
+# Usage: hc_proto_delta <before-stats> <after-stats> <cluster-name> <counter>
+hc_proto_delta() {
+    local before a b
+    b="$(stat_sum "$1" "cluster.$3.$4")"
+    a="$(stat_sum "$2" "cluster.$3.$4")"
+    printf '%s' "$((a - b))"
+}
+
+# The runner line of the case:
+#   run_case "T122 the protocol of the probe and its connection (BackendTrafficPolicy)" case_health_check_protocol_and_connection
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -9295,6 +9706,7 @@ validate() {
     run_case "T114 the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend)" case_weight_boundaries
     run_case "T115 the order of the rules of a route (preserveRouteOrder)" case_preserve_route_order
     run_case "T116 the GRPC health check (the third probe type)" case_active_health_check_grpc
+    run_case "T122 the protocol of the probe and its connection (BackendTrafficPolicy)" case_health_check_protocol_and_connection
 
     echo
     echo "=========================================="
