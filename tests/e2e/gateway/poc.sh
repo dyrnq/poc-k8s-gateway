@@ -1552,6 +1552,9 @@ wait_for_workloads() {
         deployment/grpc-health \
         deployment/echo-upstream deployment/echo-h2c-upstream deployment/echo-seq \
         deployment/echo-udp-policy \
+        deployment/lb-fast-a deployment/lb-fast-b deployment/lb-fast-c \
+        deployment/lb-slow deployment/lb-rand-b \
+        deployment/lb-orca-idle deployment/lb-orca-hot \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -2173,6 +2176,14 @@ setup() {
     wait_for_envoy_proxy_ready "${POC_ORDER_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ORDER_ROUTE}" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ORDER_ROUTE_DEFAULT}" 180 || return 1
+
+    # The load balancer algorithms: five routes on the main gateway, one
+    # policy each, three Services.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "lb-rr" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "lb-lr" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "lb-random" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "lb-hash" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "lb-orca" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -10549,6 +10560,339 @@ case_securitypolicy_client_cidr() {
 
 
 # ---------------------------------------------------------------------------
+# The load balancer algorithms
+# ---------------------------------------------------------------------------
+
+# Wait until a Service has the number of endpoints the case needs.
+#
+# A pod that is not ready is a pod the algorithms do not see: a round
+# robin over three pods gives a third to each of them and over four a
+# quarter, so one missing endpoint changes every number of the case.
+#
+# Usage: lb_wait_endpoints <service> <count> [timeout-seconds]
+lb_wait_endpoints() {
+    local svc="$1" want="$2" timeout="${3:-60}"
+    local deadline=$(( $(date +%s) + timeout )) n=""
+    while :; do
+        n="$(kubectl -n "${POC_NAMESPACE}" get endpoints "${svc}" -o json 2>/dev/null |
+            jq '[.subsets[]?.addresses[]?] | length' 2>/dev/null)"
+        if [ "${n:-0}" -ge "${want}" ]; then
+            echo "service/${svc} has ${n} endpoints"
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "${deadline}" ]; then
+            echo "service/${svc} has ${n:-0} endpoints, expected ${want}"
+            return 1
+        fi
+        sleep 2
+    done
+}
+
+# Fire a burst of requests at a URL and print the answers.
+#
+# The requests of the burst overlap: the gap between them is shorter
+# than the answer of the slow backend, so that the backend is busy
+# while the burst runs. That is the state the least request algorithm
+# looks at.
+#
+# One answer per line: the body and the status code, separated by a
+# pipe — the format count_responses reads.
+#
+# Usage: lb_burst <url> <count> <gap-ms>
+lb_burst() {
+    local url="$1" count="$2" gap_ms="$3"
+    local i delay tmp f
+    local files=()
+    local pids=()
+    for i in $(seq 1 "${count}"); do
+        tmp="$(mktemp)"
+        files+=("${tmp}")
+        delay="$(printf '%d.%03d' $(( (i * gap_ms) / 1000 )) $(( (i * gap_ms) % 1000 )))"
+        (
+            sleep "${delay}"
+            curl -sS --max-time 30 -w '|%{http_code}' "${url}" 2>/dev/null | tr -d '\n'
+            printf '\n'
+        ) >"${tmp}" 2>&1 &
+        pids+=("$!")
+    done
+    # Wait for the requests of this burst and for nothing else: a bare
+    # `wait` would wait for every job of the shell, and the caller may
+    # have others running (the unit test runs a HTTP server).
+    wait "${pids[@]}"
+    for f in "${files[@]}"; do
+        cat "${f}"
+        rm -f "${f}"
+    done
+}
+
+# The load balancing policy of a cluster: the name of the extension and
+# its configuration.
+#
+# Usage: lb_cluster_policy <config-dump> <cluster-name>
+lb_cluster_policy() {
+    local dump="$1" cluster="$2"
+    printf '%s' "${dump}" | jq -c --arg c "${cluster}" '
+        [ .configs[] | select(."@type"? | test("ClustersConfigDump"))
+          | .dynamic_active_clusters[]?.cluster | select(.name? == $c)
+          | .load_balancing_policy.policies[0].typed_extension_config ] | .[0] // empty'
+}
+
+# The weights of the endpoints of a cluster, as the admin endpoint
+# reports them.
+#
+# The weights of the ORCA endpoints are computed by Envoy from the
+# load reports of the backends — they are not in the configuration.
+#
+# Usage: lb_cluster_weights <cluster-name>
+lb_cluster_weights() {
+    local cluster="$1"
+    admin_get "/clusters" |
+        grep -F "${cluster}::" | grep -F "::weight::" |
+        sed 's/.*::weight:://' | sort -n | uniq | tr '\n' ' '
+}
+
+# The load balancer algorithms of a BackendTrafficPolicy: which
+# endpoint of the cluster answers the request.
+#
+# Five algorithms, five routes, one question:
+#
+#   /lb/rr      RoundRobin          the slow backend gets its quarter
+#   /lb/lr      LeastRequest        the same four pods, much less traffic
+#   /lb/random  Random              the split is a lottery
+#   /lb/hash    ConsistentHash      the same key, the same backend
+#   /lb/orca    BackendUtilization  the backend that says it is idle wins
+#
+# The traffic comes from the runner and not from the client pod in the
+# cluster: the case needs dozens of requests that overlap in time, and
+# one `kubectl exec` per request would cost more than the whole case.
+#
+# Every pair of backends sits behind a *single* Service. Envoy Gateway
+# gives every backendRef of a rule a locality of its own, and the host
+# level algorithms balance inside one locality — two backendRefs would
+# be split 50:50 by the locality weights, whatever the algorithm says.
+#
+# The slow backend answers in two seconds. Round robin does not care
+# whether a backend is busy, least request does.
+#
+# Envoy draws two hosts at random and picks the one with fewer
+# requests in flight, so a busy host is picked with the square of its
+# share of the pool: one in four with two hosts, one in sixteen with
+# four. The pair therefore has three fast pods and not one — with two
+# hosts the difference between the two algorithms (a half against a
+# quarter) is too small to tell from the noise of the lottery.
+case_load_balancer_algorithms() (
+    local addr base out dump policy got want route entry
+    local rr_slow lr_slow weights w_min w_max body first
+    local round i deadline missing orca_cluster
+
+    # The routes of the case have to be accepted: a route that is not
+    # programmed yet answers with a 404.
+    for route in lb-rr lb-lr lb-random lb-hash lb-orca; do
+        wait_for_httproute_accepted "${POC_NAMESPACE}" "${route}" 120 || {
+            echo "the route ${route} is not accepted"
+            return 1
+        }
+    done
+
+    addr="$(gateway_address "${POC_GATEWAY}")" || {
+        echo "no address for the gateway"
+        return 1
+    }
+    base="http://${addr}"
+    echo "the traffic goes to ${base}"
+
+    # Every backend has to be in the pool: the split of an algorithm
+    # depends on the number of the endpoints.
+    lb_wait_endpoints lb-pair 4 || return 1
+    lb_wait_endpoints lb-random 2 || return 1
+    lb_wait_endpoints lb-orca 2 || return 1
+
+    # ------------------------------------------------------------------
+    # Round robin: every pod of the pair gets its share, busy or not.
+    # ------------------------------------------------------------------
+    out="$(lb_burst "${base}/lb/rr" 60 15)"
+    count_responses "${out}"
+    echo "round robin: backend-v1=${RESP_V1}, backend-v2=${RESP_V2}, failed=${RESP_BAD} (of 60)"
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    rr_slow="${RESP_V2}"
+    # One of the four pods is the slow one, so it gets a quarter of the
+    # traffic.
+    if [ "${rr_slow}" -lt 12 ] || [ "${rr_slow}" -gt 18 ]; then
+        echo "the slow backend got ${rr_slow} of 60 requests under round robin, expected about 15"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Least request: the same four pods, and the slow one gets much
+    # less than its quarter.
+    # ------------------------------------------------------------------
+    out="$(lb_burst "${base}/lb/lr" 60 15)"
+    count_responses "${out}"
+    echo "least request: backend-v1=${RESP_V1}, backend-v2=${RESP_V2}, failed=${RESP_BAD} (of 60)"
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    lr_slow="${RESP_V2}"
+    # One request in sixteen: the square of the share of the busy host.
+    if [ "${lr_slow}" -gt 9 ]; then
+        echo "the slow backend got ${lr_slow} of 60 requests under least request, expected about 5"
+        return 1
+    fi
+    if [ "${lr_slow}" -ge "${rr_slow}" ]; then
+        echo "least request sent ${lr_slow} requests to the slow backend, round robin sent ${rr_slow} — the two algorithms behave the same"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Random: the split is a lottery.
+    #
+    # The band is a quarter to three quarters of the requests — wide on
+    # purpose: a band that is too tight turns the noise of the lottery
+    # into a failed case. Measured over sixteen rounds of 48 requests,
+    # the first backend got 19 to 30.
+    # ------------------------------------------------------------------
+    out="$(
+        for round in 1 2 3 4; do
+            for i in $(seq 1 12); do
+                ext_request "${base}/lb/random" || true
+                printf '%s|%s\n' "${REQ_BODY}" "${REQ_CODE}"
+            done
+        done
+    )"
+    count_responses "${out}"
+    echo "random: backend-v1=${RESP_V1}, backend-v2=${RESP_V2}, failed=${RESP_BAD} (of 48)"
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    if [ "${RESP_V1}" -lt 14 ] || [ "${RESP_V1}" -gt 34 ]; then
+        echo "the first backend got ${RESP_V1} of 48 requests under random, expected about 24"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Consistent hash: the same key, the same backend.
+    # ------------------------------------------------------------------
+    first=""
+    for i in $(seq 1 10); do
+        ext_request "${base}/lb/hash" -H "x-lb-hash: poc-session-1" || true
+        body="${REQ_BODY}"
+        if [ -z "${first}" ]; then
+            first="${body}"
+        elif [ "${body}" != "${first}" ]; then
+            echo "the same header value reached two backends ('${first}' and '${body}')"
+            return 1
+        fi
+    done
+    echo "the same header value reached ${first} ten times"
+
+    # ------------------------------------------------------------------
+    # ORCA: the backends report their load in the response header
+    # `endpoint-load-metrics`, and Envoy weighs them by it.
+    # ------------------------------------------------------------------
+    trap 'admin_close' EXIT
+    admin_open "${POC_GATEWAY}" || {
+        echo "cannot reach the admin endpoint of the gateway"
+        return 1
+    }
+    orca_cluster="httproute/${POC_NAMESPACE}/lb-orca/rule/0"
+
+    # The weights are only used when an endpoint has been reporting for
+    # the blackout period of the policy (one second), so the route is
+    # warmed up first and the case waits for the weights to appear.
+    weights=""
+    w_min=""
+    w_max=""
+    deadline=$((SECONDS + 30))
+    while [ "${SECONDS}" -lt "${deadline}" ]; do
+        lb_burst "${base}/lb/orca" 10 10 >/dev/null
+        weights="$(lb_cluster_weights "${orca_cluster}")"
+        w_min="$(printf '%s' "${weights}" | awk '{print $1}')"
+        w_max="$(printf '%s' "${weights}" | awk '{print $NF}')"
+        if [ -n "${w_min}" ] && [ "${w_min}" != "${w_max}" ] && [ "${w_max}" != "1" ]; then
+            break
+        fi
+        sleep 1
+    done
+    if [ -z "${w_min}" ] || [ "${w_min}" = "${w_max}" ]; then
+        echo "the endpoints of the ORCA cluster have the same weight (${weights})"
+        return 1
+    fi
+    echo "the weights of the endpoints: ${weights}"
+    # The idle backend says 0.1, the hot one 0.9: the weights are
+    # 10000 against 1111, and the idle one is worth nine times as much.
+    if [ "${w_max}" -lt $(( w_min * 5 )) ]; then
+        echo "the weights of the endpoints are '${weights}', expected a ratio of about nine"
+        return 1
+    fi
+
+    out="$(lb_burst "${base}/lb/orca" 40 20)"
+    count_responses "${out}"
+    echo "ORCA: idle=${RESP_V1}, hot=${RESP_V2}, failed=${RESP_BAD} (of 40)"
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    if [ "${RESP_V1}" -lt 28 ] || [ "${RESP_V2}" -gt 12 ]; then
+        echo "the idle backend got ${RESP_V1} of 40 requests under ORCA, expected about 36"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # What Envoy was told to do: the algorithm of every cluster.
+    #
+    # The policies reach the data plane a moment after they are
+    # accepted, so the case waits for them.
+    # ------------------------------------------------------------------
+    local -a expected=(
+        "lb-rr:envoy.load_balancing_policies.round_robin"
+        "lb-lr:envoy.load_balancing_policies.least_request"
+        "lb-random:envoy.load_balancing_policies.random"
+        "lb-hash:envoy.load_balancing_policies.maglev"
+        "lb-orca:envoy.load_balancing_policies.client_side_weighted_round_robin"
+    )
+    deadline=$((SECONDS + 60))
+    missing=""
+    while [ "${SECONDS}" -lt "${deadline}" ]; do
+        dump="$(admin_get "/config_dump")"
+        missing=""
+        for entry in "${expected[@]}"; do
+            route="${entry%%:*}"
+            want="${entry##*:}"
+            got="$(lb_cluster_policy "${dump}" \
+                "httproute/${POC_NAMESPACE}/${route}/rule/0" | jq -r '.name // "none"')"
+            if [ "${got}" != "${want}" ]; then
+                missing="${missing} ${route}(${got})"
+            fi
+        done
+        [ -z "${missing}" ] && break
+        sleep 2
+    done
+    if [ -n "${missing}" ]; then
+        echo "the clusters of the case do not use the expected algorithms:${missing}"
+        return 1
+    fi
+    echo "the five clusters use round_robin, least_request, random, maglev and client_side_weighted_round_robin"
+
+    # The ORCA cluster carries the settings of the policy: the blackout
+    # period and the interval the weights are recalculated in.
+    policy="$(lb_cluster_policy "${dump}" "${orca_cluster}")"
+    got="$(printf '%s' "${policy}" | jq -r '.typed_config.blackout_period // "none"')"
+    want="$(printf '%s' "${policy}" | jq -r '.typed_config.weight_update_period // "none"')"
+    echo "the ORCA cluster: blackout ${got}, weight update ${want}"
+    if [ "${got}" != "1s" ] || [ "${want}" != "0.500s" ]; then
+        echo "the ORCA cluster is not configured like the policy (blackout ${got}, update ${want})"
+        return 1
+    fi
+
+    echo "round robin gave the slow backend ${rr_slow} of 60 requests, least request ${lr_slow}, and ORCA gave the idle backend ${RESP_V1} of 40"
+)
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -10679,6 +11023,7 @@ validate() {
     run_case "T122 the protocol of the probe and its connection (BackendTrafficPolicy)" case_health_check_protocol_and_connection
     run_case "T117 a security policy on a UDP route (client CIDRs)" case_udproute_securitypolicy
     run_case "T118 a client IP allowlist (SecurityPolicy clientCIDRs)" case_securitypolicy_client_cidr
+    run_case "T121 the load balancer algorithms (round robin, least request, random, hash, ORCA)" case_load_balancer_algorithms
 
     echo
     echo "=========================================="

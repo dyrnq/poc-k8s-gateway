@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 113 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 122 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 113 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 122 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -256,6 +256,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T122 | the protocol of the probe and its connection (BackendTrafficPolicy) | 探针的**两个新旋钮**（都是 v1.10 才有的）：`healthCheck.active.http.protocol`（探针用哪种 HTTP 版本 —— 默认 `Auto`，**跟着后端走**：h2c 后端 → HTTP/2，别的 → HTTP/1.1；`HTTP1`/`HTTP2` 钉死）和 `healthCheck.active.disableConnectionReuse`（每次探针都开自己的连接）。后端会**说出来**：h2c 端口收到不是 h2c 的请求回 `400 Expected h2c request`，所以探针用哪种协议不是猜的。config_dump 里 `codec_client_type` **只有 HTTP/2 才写**（HTTP/1.1 的探针没这个字段，dump 分不出"钉死的 HTTP1"和"后端算出来的 HTTP1"）。连接复用的计数器是 `cluster.X.http2.nghttp2_upstream_connections`（**不是** `upstream_cx_total` —— 探针不走集群的连接池） |
 | T117 | a security policy on a UDP route (client CIDRs) | UDP 上的授权（`SecurityPolicy` 挂 `UDPRoute`）：放行 Pod 网段（10.42.0.0/16）—— 集群里的客户端 Pod 的数据报**原样回来**，集群外那台机器的数据报**被悄悄丢掉**（不是 403，是**什么都没有**，客户端只能等到超时）。计数器说得很直白：`downstream_sess_no_route` **+1**，而 `downstream_sess_rx_datagrams` / `_tx_datagrams` / `_total` 和后端集群的计数器**都不动** —— 被拒的数据报**连会话都没建**，访问日志里也没有它。UDP 的授权**不是** RBAC 过滤器，是 UDP 代理自己的匹配器（`SourceIPInput` + `Ip`，只有 `on_match`、**没有** `on_no_match`）。规则只能用 `clientCIDRs`：拿请求头做 principal 的策略 **API 服务器收**（CRD 里没这条校验）、**控制面拒**（`Accepted=False`，`Invalid SecurityPolicy for UDP route: rule 0: headers not supported for UDP.`），而那条路由**因此完全没有授权** —— 同一个客户端、同一个网关：数据报发到 8111 **被丢**，发到 8112 **原样回来** |
 | T118 | a client IP allowlist (SecurityPolicy clientCIDRs) | HTTP 侧的客户端 IP 黑白名单（`principal.clientCIDRs`）：放行的网段 → 200，不在的 → **403**；规则**按顺序**比，**第一条命中的说了算**（同样的网段写两遍、先 Deny 后 Allow → 403）；一条都没命中 → 落到 `defaultAction`（显式写 Allow → 200，**不写 → 是 Deny**，不是 Allow）。但先得知道 Envoy 看到的"客户端地址"是谁：k3s 的 ServiceLB 在 TCP 上是**用户态代理**，Envoy 看到的是 ServiceLB 那个 Pod 的地址（**在 Pod 网段里**），不是外面那台机器的（`172.17.0.1`）—— 所以 IP 黑白名单在这条路上**分不出"集群内"和"集群外"**；线索只有 `X-Forwarded-For`，而它**由客户端自己写**（config_dump 里没有 `xff_num_trusted_hops`，所以头里的**最后一条**算数） |
+| T121 | the load balancer algorithms (round robin, least request, random, hash, ORCA) | `BackendTrafficPolicy.spec.loadBalancer` 的**五种算法**（五种写法，五条路由，同一批后端）：`RoundRobin` **不管忙不忙**（慢的那台照样拿它的 1/4：60 个请求里 15 个）；`LeastRequest` **照顾忙的那台**（同样 60 个请求，慢的那台只拿到 2 到 7 个 —— Envoy 从**随机抽的两台**里挑"在途请求少的"，忙的那台被抽中的概率是它份额的**平方**：四台里 1/16）；`Random` 就是**抽签**（48 个请求 21 : 27）；`ConsistentHash`（`type: Headers`）**同一个头**永远落到同一台后端（落成 Envoy 的 **maglev**）；`BackendUtilization`（ORCA）**听后端自己报的**负载（响应头 `endpoint-load-metrics`，`JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}`）—— 空闲的那台权重 **1111** 对 **10000**，40 个请求里拿了 **36** 个。**一个坑**：这些算法只在**一个 locality 内部**挑后端，而 Envoy Gateway 给**每个 backendRef 一个 locality**，所以两个 backendRef 会被 50:50 切开 —— 这一对后端必须挂在**同一个 Service** 上，比较才有意义 |
 
 ---
 
@@ -1472,6 +1473,91 @@ X-Forwarded-For** 的网关后面，等于让客户端自己决定要不要被�
 严，客户端只要把头写成放行的网段就进去了。真正的黑白名单得靠**连接的对端
 地址**（TCP 代理那条路上不可得），或者 PROXY 协议那种**由代理写**的来源信
 息。
+
+### 负载均衡的算法：策略写的是"怎么挑"，挑的是"在哪儿挑"
+
+`BackendTrafficPolicy.spec.loadBalancer` 说的是"哪个后端来回答这个请求"。手册上的
+类型有六种（`ConsistentHash`、`LeastRequest`、`Random`、`RoundRobin`、
+`BackendUtilization`、`DynamicModule`），这个用例量了其中五种，五种写法各配一
+条路由：
+
+| 算法 | 挑后端的依据 | 实测 |
+|---|---|---|
+| `RoundRobin` | 轮着来，**不看忙不忙** | 慢的那台 **15** / 60（正好 1/4） |
+| `LeastRequest` | 在途请求少的 | 慢的那台 **2 – 7** / 60 |
+| `Random` | 抽签 | 48 个请求 **19 – 30**（十六轮实测） |
+| `ConsistentHash`（`type: Headers`） | 头的哈希值 | 同一个头 → 同一台，10 次全一样 |
+| `BackendUtilization`（ORCA） | **后端自己报的**负载 | 空闲的那台 **35 – 36** / 40 |
+
+**轮着来和最少请求用的是同一批后端**（三个快的 + 一个两秒才答的慢的），差别只有一
+个：慢的那台在轮着来的时候照样拿它的 1/4，最少请求的时候只拿 2/60。
+
+**为什么差这么多？** Envoy 的 least_request 不是"挑最闲的那台"，是**随机抽两
+台**，再从这两台里挑在途请求少的。忙的那台被抽中的概率是它份额的**平方**：
+两台时是 1/4，四台时是 1/16。所以这一对里放了**三个快的 + 一个慢的** —— 只有两
+台的话（1/2 对 1/4）差得太小，淹没在抽签的噪声里。
+
+**这一对后端必须挂在同一个 Service 上。** Envoy Gateway 给规则里的**每个
+backendRef 一个 locality**，而这几个算法只在**一个 locality 内部**挑后端。两个
+backendRef 会被 locality 的权重 50:50 切开，算法写得再对也没用 —— 比较就白做了。
+
+（`/lb/hash` 挂在 `lb-random` 那个 Service 上是故意的：它的两个 Pod 答的内容不
+同（`backend-v1` / `backend-v2`），所以"同一个头是不是每次都落到同一台"看得见。）
+
+**ConsistentHash 落成的是 maglev。** config_dump 里那个集群的策略是：
+
+```json
+{"name": "envoy.load_balancing_policies.maglev",
+ "typed_config": {"@type": ".../maglev.v3.Maglev", "table_size": "65537"}}
+```
+
+（`table_size` 是默认值 65537，策略里没写。手册里 `type` 的可选值有 `SourceIP`、
+`Header`（**已废弃**，v1.11 删掉）、`Headers`、`Cookie`、`QueryParams` —— 这里用
+的是新的 `Headers`。）
+
+**ORCA 听的是后端自己说的话。** 后端在响应头 `endpoint-load-metrics` 里报自己的负
+载，手册里给了两种格式：`JSON`（JSON 编码的 OrcaLoadReport）和 `TEXT`（逗号分隔
+的键值对）：
+
+```
+endpoint-load-metrics: JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}
+```
+
+三个细节：
+
+- 值的前面必须有 **`JSON `** 这四个字（裸的 JSON 对象认不出来，那就所有端点都是权
+  重 1，流量还是平的）；
+- `rps_fractional` 得**大于零**（没有请求速率就没有权重可算）；
+- Envoy Gateway 默认把这两个头**删掉**再发给客户端（`keepResponseHeaders` 默认
+  `false`）。
+
+空闲的那台报 0.1，热闹的那台报 0.9，于是 Envoy 给它们的权重是 **1111** 和
+**10000**（admin 的 `/clusters` 里能看到 `::weight::`）：空闲的那台值九倍，40 个
+请求里拿了 **35 到 36** 个。
+
+策略里的两个旋钮也**原样**落在集群上：
+
+```json
+{"name": "envoy.load_balancing_policies.client_side_weighted_round_robin",
+ "typed_config": {"@type": ".../client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin",
+                  "blackout_period": "1s", "weight_update_period": "0.500s"}}
+```
+
+`blackoutPeriod` 是**黑屏期**：端点在这段时间里报什么都不算数（手册上的默认是
+**10 秒**，策略里写的 1 秒 —— 否则用例得等十秒才看得到权重）。`weightUpdatePeriod`
+是权重表的刷新间隔（默认 **1 秒**，写的 500 毫秒；小于 100 毫秒的值会被抬到 100
+毫秒）。
+
+**五种算法在 Envoy 那边各是什么**（config_dump 里
+`load_balancing_policy.policies[0].typed_extension_config.name`）：
+
+| 策略 | Envoy 的扩展名 |
+|---|---|
+| `RoundRobin` | `envoy.load_balancing_policies.round_robin` |
+| `LeastRequest` | `envoy.load_balancing_policies.least_request` |
+| `Random` | `envoy.load_balancing_policies.random` |
+| `ConsistentHash` | `envoy.load_balancing_policies.maglev` |
+| `BackendUtilization` | `envoy.load_balancing_policies.client_side_weighted_round_robin` |
 
 ### 被动健康检查、熔断阈值与重试的细节
 

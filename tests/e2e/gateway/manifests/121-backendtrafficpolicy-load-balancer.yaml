@@ -1,0 +1,612 @@
+# The load balancer algorithms of a BackendTrafficPolicy, measured on
+# a real cluster.
+#
+# `BackendTrafficPolicy.spec.loadBalancer` says which algorithm picks
+# the endpoint of a request. Five routes, five policies, five
+# different answers to the same question:
+#
+#   /lb/rr      RoundRobin          lb-pair    three fast pods, one slow
+#   /lb/lr      LeastRequest        lb-pair    the very same four pods
+#   /lb/random  Random              lb-random  two fast pods
+#   /lb/hash    ConsistentHash      lb-random  the very same two pods
+#   /lb/orca    BackendUtilization  lb-orca    one idle pod, one hot pod
+#
+# Every pair sits behind a *single* Service, and that is not an
+# accident: Envoy Gateway gives every backendRef of a rule a locality
+# of its own, and the host level algorithms (round robin, least
+# request, random) only balance *inside* one locality. Two backendRefs
+# would be split by the locality weights — 50:50, whatever the
+# algorithm says — and the comparison would prove nothing.
+#
+# The slow pod answers in two seconds. That is what makes a busy
+# backend visible: least request sends it fewer requests, round robin
+# does not care whether it is busy or not.
+#
+# There are three fast pods in the pair and not one, because Envoy
+# picks the host with the fewest active requests out of *two randomly
+# drawn* hosts: with two hosts a quarter of the requests still go to
+# the busy one, with four hosts only one in sixteen does.
+#
+# The two ORCA pods report their load in band, in the response header
+# `endpoint-load-metrics`. Two details matter:
+#
+#   * the value starts with "JSON " — a bare JSON object is not
+#     recognised, and then every endpoint keeps the weight 1 and the
+#     traffic stays even;
+#   * `rps_fractional` has to be greater than zero — without a
+#     request rate there is no weight to compute.
+#
+# The idle pod says 0.1, the hot one 0.9, so the idle one is worth
+# about nine times as much and has to get the lion's share.
+#
+# The labels of the pods carry the name of the case ("t121"): the
+# Services select their pods with them, and a label of its own keeps
+# the pods of this case apart from the ones of the other cases.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lb-fast-a
+  namespace: eg-poc
+  labels:
+    app: lb-fast-a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lb-fast-a
+  template:
+    metadata:
+      labels:
+        app: lb-fast-a
+        lbpair: "t121"
+        lbrand: "t121"
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-v1"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+# The second fast pod of the pair. All three fast pods answer the
+# same thing: the case counts "backend-v1" against "backend-v2", and
+# the slow pod is the only one that answers "backend-v2".
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lb-fast-b
+  namespace: eg-poc
+  labels:
+    app: lb-fast-b
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lb-fast-b
+  template:
+    metadata:
+      labels:
+        app: lb-fast-b
+        lbpair: "t121"
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-v1"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+# The third fast pod of the pair.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lb-fast-c
+  namespace: eg-poc
+  labels:
+    app: lb-fast-c
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lb-fast-c
+  template:
+    metadata:
+      labels:
+        app: lb-fast-c
+        lbpair: "t121"
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-v1"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+# The slow half of the pair: two seconds per request. The answer is
+# written by hand, because the point is the delay and not the content.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lb-slow
+  namespace: eg-poc
+  labels:
+    app: lb-slow
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lb-slow
+  template:
+    metadata:
+      labels:
+        app: lb-slow
+        lbpair: "t121"
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            - 'SYSTEM:"sleep 2; printf ''HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nbackend-v2''"'
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+# The second half of the random pair. It shares the fast pod
+# lb-fast-a with the pair above, so that one pod less is needed: the
+# random route counts "backend-v1" against "backend-v2", and this is
+# the only pod that answers "backend-v2" there.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lb-rand-b
+  namespace: eg-poc
+  labels:
+    app: lb-rand-b
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lb-rand-b
+  template:
+    metadata:
+      labels:
+        app: lb-rand-b
+        lbrand: "t121"
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-v2"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+# The idle half of the ORCA pair: it says it is running at 10% of its
+# capacity. The pod name is part of the answer, so that a request
+# can be traced back to the pod that served it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lb-orca-idle-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+        add_header endpoint-load-metrics 'JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}' always;
+        location / {
+            default_type text/plain;
+            return 200 "backend-v1 pod=$hostname\n";
+        }
+    }
+---
+# The hot half of the ORCA pair: 90% of its capacity.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lb-orca-hot-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+        add_header endpoint-load-metrics 'JSON {"cpu_utilization": 0.9, "rps_fractional": 1000}' always;
+        location / {
+            default_type text/plain;
+            return 200 "backend-v2 pod=$hostname\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lb-orca-idle
+  namespace: eg-poc
+  labels:
+    app: lb-orca-idle
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lb-orca-idle
+  template:
+    metadata:
+      labels:
+        app: lb-orca-idle
+        lborca: "t121"
+    spec:
+      volumes:
+        - name: config
+          configMap:
+            name: lb-orca-idle-config
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lb-orca-hot
+  namespace: eg-poc
+  labels:
+    app: lb-orca-hot
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lb-orca-hot
+  template:
+    metadata:
+      labels:
+        app: lb-orca-hot
+        lborca: "t121"
+    spec:
+      volumes:
+        - name: config
+          configMap:
+            name: lb-orca-hot-config
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+# The pair of the two algorithms that are compared with each other:
+# three fast pods and the slow one, behind a single Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-pair
+  namespace: eg-poc
+spec:
+  selector:
+    lbpair: "t121"
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# The pair of the random algorithm: two fast pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-random
+  namespace: eg-poc
+spec:
+  selector:
+    lbrand: "t121"
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# The pair of the ORCA algorithm: the idle pod and the hot one.
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-orca
+  namespace: eg-poc
+spec:
+  selector:
+    lborca: "t121"
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: lb-rr
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lb/rr
+      backendRefs:
+        - name: lb-pair
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: lb-lr
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lb/lr
+      backendRefs:
+        - name: lb-pair
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: lb-random
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lb/random
+      backendRefs:
+        - name: lb-random
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: lb-orca
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lb/orca
+      backendRefs:
+        - name: lb-orca
+          port: 8080
+---
+# The consistent hash: the same header value has to reach the same
+# backend every time. The route hangs on the Service of the random
+# pair, because its two pods answer with different bodies — that is
+# what makes it possible to see that the hash kept the traffic on one
+# host.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: lb-hash
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /lb/hash
+      backendRefs:
+        - name: lb-random
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: lb-rr
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: lb-rr
+  loadBalancer:
+    type: RoundRobin
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: lb-lr
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: lb-lr
+  loadBalancer:
+    type: LeastRequest
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: lb-random
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: lb-random
+  loadBalancer:
+    type: Random
+---
+# The ORCA policy. The blackout period is shortened (the default is
+# ten seconds) and the weight table is refreshed twice a second, so
+# that the case does not have to wait a quarter of a minute to see the
+# weights.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: lb-orca
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: lb-orca
+  loadBalancer:
+    type: BackendUtilization
+    backendUtilization:
+      blackoutPeriod: 1s
+      weightUpdatePeriod: 500ms
+---
+# The consistent hash policy. The hash is taken from a header, the
+# way the manual shows it: the same value of the header has to reach
+# the same backend every time.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: lb-hash
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: lb-hash
+  loadBalancer:
+    type: ConsistentHash
+    consistentHash:
+      type: Headers
+      headers:
+        - name: x-lb-hash
