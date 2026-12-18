@@ -2134,6 +2134,11 @@ setup() {
     wait_for_xroute_accepted udproute "${POC_NAMESPACE}" "${POC_UDP_POLICY_ROUTE}" 180 || return 1
     wait_for_xroute_accepted udproute "${POC_NAMESPACE}" "${POC_UDP_POLICY_ROUTE_L4}" 180 || return 1
 
+    # The client IP allowlist: four routes on the main gateway.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-client-cidr" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-client-cidr-shadow" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-client-cidr-default" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-client-cidr-implicit" 180 || return 1
 
     # The upstream connection parameters: nine routes on the main
     # gateway, one backend, one policy each.
@@ -10392,6 +10397,158 @@ EOF
 
 
 # ---------------------------------------------------------------------------
+# Client IP allowlist
+# ---------------------------------------------------------------------------
+
+# One request to a route of the client-CIDR case, with a given client
+# address.
+#
+# The address goes into the X-Forwarded-For header: the header is what
+# the ClientTrafficPolicy of the gateway takes the client address from.
+# An empty address means "no header at all" — then the address Envoy
+# sees is the one of the connection itself.
+#
+# The status code of the answer is in REQ_CODE.
+#
+# Usage: securitypolicy_client_cidr_request <url> <path> <client-address>
+securitypolicy_client_cidr_request() {
+    local url="$1" path="$2" source="$3"
+    if [ -n "${source}" ]; then
+        ext_request "${url}${path}" -H "X-Forwarded-For: ${source}"
+    else
+        ext_request "${url}${path}"
+    fi
+}
+
+# The client IP allowlist of an HTTPRoute: `principal.clientCIDRs`.
+#
+# The authorization rules of T71 used the request headers; this is the
+# other half of the principal — the address of the client, "who may
+# connect".
+#
+# The gateway of the case is the main one, and its ClientTrafficPolicy
+# takes the client address from the X-Forwarded-For header: k3s's
+# ServiceLB proxies the TCP connections in user space, so the address
+# Envoy sees is the one of the ServiceLB pod — inside the Pod CIDR,
+# whatever the client was. The header is the only thing left that says
+# who the client is, and the client writes it — so the case uses it to
+# play the different sources.
+#
+# The four routes of the case differ in exactly one thing:
+#
+#   /client-cidr          defaultAction Deny, the rules let the Pod
+#                         CIDR in
+#   /client-cidr/shadow   the same CIDR, but the first rule denies it
+#   /client-cidr/default  defaultAction Allow, the rules deny a CIDR
+#   /client-cidr/implicit no defaultAction at all
+#
+# What the case checks:
+#
+#   - a client in the allowed CIDR gets its request through;
+#   - a client outside it gets a 403;
+#   - the rules are evaluated in order: the first match decides;
+#   - a client that matches no rule falls back to defaultAction — and
+#     when defaultAction is not set, the fallback is a denial.
+case_securitypolicy_client_cidr() {
+    local url host
+    # Inside the Pod CIDR: the rules of the case let it in.
+    local allowed="10.42.0.81"
+    # In no rule at all: it only meets the default action.
+    local unmatched="198.51.100.9"
+    # The range that the rule of /client-cidr/default denies.
+    local denied_range="192.0.2.7"
+
+    host="$(gateway_address "${POC_GATEWAY}")" || {
+        echo "no load balancer address available"
+        return 1
+    }
+    url="http://${host}"
+    echo "gateway: ${url}"
+
+    # 1. The client in the allowed CIDR gets its request through.
+    securitypolicy_client_cidr_request "${url}" "/client-cidr" "${allowed}"
+    echo "the allowed source (${allowed}) -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the allowed client was not answered with 200"
+        return 1
+    fi
+
+    # 2. A client outside it gets a 403.
+    securitypolicy_client_cidr_request "${url}" "/client-cidr" "${unmatched}"
+    echo "the unmatched source (${unmatched}) -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "403" ]; then
+        echo "the unmatched client was not answered with a 403"
+        return 1
+    fi
+
+    # 3. The rules are evaluated in order: the first match decides. The
+    #    shadow route names the same CIDR twice — once denied, once
+    #    allowed — and the denied one comes first.
+    securitypolicy_client_cidr_request "${url}" "/client-cidr/shadow" "${allowed}"
+    echo "the same source on the shadow route -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "403" ]; then
+        echo "the second rule of the shadow route was used — the first match does not decide"
+        return 1
+    fi
+
+    # 4. A client that matches no rule falls back to defaultAction. The
+    #    default route allows it...
+    securitypolicy_client_cidr_request "${url}" "/client-cidr/default" "${unmatched}"
+    echo "the unmatched source on the default route -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the unmatched client was not answered with the default action"
+        return 1
+    fi
+
+    #    ...and the rule of the same route still decides for the range
+    #    it names.
+    securitypolicy_client_cidr_request "${url}" "/client-cidr/default" "${denied_range}"
+    echo "the denied range (${denied_range}) on the default route -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "403" ]; then
+        echo "the rule of the default route was not used"
+        return 1
+    fi
+
+    #    Without a defaultAction the fallback is a denial.
+    securitypolicy_client_cidr_request "${url}" "/client-cidr/implicit" "${unmatched}"
+    echo "the unmatched source without a defaultAction -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "403" ]; then
+        echo "a policy without a defaultAction let the request through"
+        return 1
+    fi
+
+    # 5. The address Envoy really sees: without the header it is the
+    #    address of the ServiceLB pod, and that one is inside the Pod
+    #    CIDR. So the IP allowlist cannot tell an outside client from
+    #    an inside one on this path.
+    securitypolicy_client_cidr_request "${url}" "/client-cidr" ""
+    echo "no X-Forwarded-For at all -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the request without the header was not answered with 200 — the peer address is not the one of the ServiceLB pod"
+        return 1
+    fi
+
+    # 6. The trusted hop of the client IP detection is the ServiceLB
+    #    proxy, so the client address is the *last* entry of the
+    #    header: the one the proxy wrote.
+    securitypolicy_client_cidr_request "${url}" "/client-cidr" "${unmatched}, ${allowed}"
+    echo "the allowed address last in the header -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the last address of the header did not decide"
+        return 1
+    fi
+    securitypolicy_client_cidr_request "${url}" "/client-cidr" "${allowed}, ${unmatched}"
+    echo "the unmatched address last in the header -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "403" ]; then
+        echo "the last address of the header did not decide"
+        return 1
+    fi
+
+    echo "the allowlist lets the allowed source in, denies the others, and the first match decides"
+}
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -10521,6 +10678,7 @@ validate() {
     run_case "T120 the ordered header mutations and the request header limit" case_client_traffic_policy_header_mutations
     run_case "T122 the protocol of the probe and its connection (BackendTrafficPolicy)" case_health_check_protocol_and_connection
     run_case "T117 a security policy on a UDP route (client CIDRs)" case_udproute_securitypolicy
+    run_case "T118 a client IP allowlist (SecurityPolicy clientCIDRs)" case_securitypolicy_client_cidr
 
     echo
     echo "=========================================="

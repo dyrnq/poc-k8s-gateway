@@ -1,0 +1,195 @@
+# HTTP 侧的客户端 IP 黑白名单。
+#
+# T71 破了 `SecurityPolicy.spec.authorization` 的**请求头**那一半，
+# 还有一个 principal 没碰过：`clientCIDRs` —— "谁能连进来"。
+#
+# 三条路由、四份策略，两两之间只差一个变量：
+#
+#   /client-cidr          defaultAction: Deny，规则放行 Pod 网段
+#   /client-cidr/shadow   同样的网段，但第一条规则是 Deny
+#   /client-cidr/default  defaultAction: Allow，规则拒绝一个网段
+#   /client-cidr/implicit 根本没有 defaultAction
+#
+# 于是：
+#
+#   - 同一个来源，/client-cidr 放行、/client-cidr/shadow 拒绝 —— 两条
+#     策略的规则一模一样，只有**顺序**不同：第一条命中的说了算；
+#   - 一个谁也匹配不上的来源，/client-cidr 拒绝、/client-cidr/default
+#     放行 —— 两条策略的规则同样匹配不上，只有 **defaultAction** 不同；
+#   - 同一个来源在 /client-cidr/default 上被规则拒绝、在
+#     /client-cidr/implicit 上被兜底拒绝 —— 兜底是 Deny，
+#     **不是** Allow（Envoy Gateway 的 API 手册这么写的）。
+#
+# 网段用的是 k3s 的 Pod 网段（10.42.0.0/16）。主网关上的
+# `ClientTrafficPolicy` 把客户端地址取自 X-Forwarded-For，所以用例用
+# 这个头来扮演不同的来源 —— 头里写什么，策略看到的就是什么。
+#
+# 客户端地址是怎么来的，得先量一量：k3s 的 ServiceLB 在 TCP 这条路上
+# 是**用户态代理**（klipper-lb 里的 socat），连接是从它自己的 Pod IP
+# 发的，所以 Envoy 看到的"客户端地址"是 ServiceLB 那个 Pod 的地址
+# （在 Pod 网段里），不是外面那台机器的地址 —— IP 黑白名单在这条路
+# 上分不出"集群里的"和"集群外的"。X-Forwarded-For 是唯一的线索，
+# 而它由客户端自己写。
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-client-cidr
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /client-cidr
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-client-cidr
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-client-cidr
+  authorization:
+    # 一条规则都没命中 → 拒绝。
+    defaultAction: Deny
+    rules:
+      - name: allow-cluster-pods
+        action: Allow
+        principal:
+          clientCIDRs:
+            - 10.42.0.0/16
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-client-cidr-shadow
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /client-cidr/shadow
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-client-cidr-shadow
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-client-cidr-shadow
+  authorization:
+    defaultAction: Deny
+    rules:
+      # 同一条规则写两遍，只是顺序反了：先命中的是第一条，
+      # 所以 Allow 那条永远轮不到。
+      - name: deny-cluster-pods
+        action: Deny
+        principal:
+          clientCIDRs:
+            - 10.42.0.0/16
+      - name: allow-cluster-pods
+        action: Allow
+        principal:
+          clientCIDRs:
+            - 10.42.0.0/16
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-client-cidr-default
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /client-cidr/default
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-client-cidr-default
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-client-cidr-default
+  authorization:
+    # 一条规则都没命中 → 放行。
+    defaultAction: Allow
+    rules:
+      # 这个网段里的来源被规则拒绝：拒绝来自规则，不是来自兜底。
+      - name: deny-doc-range
+        action: Deny
+        principal:
+          clientCIDRs:
+            - 192.0.2.0/24
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-client-cidr-implicit
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /client-cidr/implicit
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-client-cidr-implicit
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-client-cidr-implicit
+  authorization:
+    # 没有 defaultAction：Envoy Gateway 的手册说，没写的时候兜底是
+    # **Deny**（"If not specified, the default action is Deny"）。
+    rules:
+      - name: allow-cluster-pods
+        action: Allow
+        principal:
+          clientCIDRs:
+            - 10.42.0.0/16

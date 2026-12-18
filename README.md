@@ -255,6 +255,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T120 | the ordered header operations and the limit of the request headers | `ClientTrafficPolicy.spec.headers.{earlyRequestHeaders,lateResponseHeaders}.mutations` 是 v1.10 新增的**有序**操作列表：先 `write` A 再 `write` B（追加）→ 后端看到 `A,B`；先 `remove` 再 `write` C → 后端看到 `C`（客户端发的值没了）。扁平的 `set/add/addIfAbsent/remove/removeOnMatch` 在列表**之后**生效，但**一个头只能有一个动作** —— 列表碰过的头（`x-seq`），扁平的 `add` 被**丢掉**（策略仍然 `Accepted=True`，没人报错）；列表没碰过的头（`x-flat`），扁平的 `add` 照常生效。请求头的操作落在 **listener** 上（HCM 的 `early_header_mutation_extensions`），响应的落在 `envoy.filters.http.header_mutation` 过滤器里（`response_mutations`）。`maxRequestHeaderLimit: 1Ki` → config_dump 里是 `max_request_headers_kb: 1`，超了是 **431**（实测一个 930 字节的头就超了，一个 920 字节的还在限额之内） |
 | T122 | the protocol of the probe and its connection (BackendTrafficPolicy) | 探针的**两个新旋钮**（都是 v1.10 才有的）：`healthCheck.active.http.protocol`（探针用哪种 HTTP 版本 —— 默认 `Auto`，**跟着后端走**：h2c 后端 → HTTP/2，别的 → HTTP/1.1；`HTTP1`/`HTTP2` 钉死）和 `healthCheck.active.disableConnectionReuse`（每次探针都开自己的连接）。后端会**说出来**：h2c 端口收到不是 h2c 的请求回 `400 Expected h2c request`，所以探针用哪种协议不是猜的。config_dump 里 `codec_client_type` **只有 HTTP/2 才写**（HTTP/1.1 的探针没这个字段，dump 分不出"钉死的 HTTP1"和"后端算出来的 HTTP1"）。连接复用的计数器是 `cluster.X.http2.nghttp2_upstream_connections`（**不是** `upstream_cx_total` —— 探针不走集群的连接池） |
 | T117 | a security policy on a UDP route (client CIDRs) | UDP 上的授权（`SecurityPolicy` 挂 `UDPRoute`）：放行 Pod 网段（10.42.0.0/16）—— 集群里的客户端 Pod 的数据报**原样回来**，集群外那台机器的数据报**被悄悄丢掉**（不是 403，是**什么都没有**，客户端只能等到超时）。计数器说得很直白：`downstream_sess_no_route` **+1**，而 `downstream_sess_rx_datagrams` / `_tx_datagrams` / `_total` 和后端集群的计数器**都不动** —— 被拒的数据报**连会话都没建**，访问日志里也没有它。UDP 的授权**不是** RBAC 过滤器，是 UDP 代理自己的匹配器（`SourceIPInput` + `Ip`，只有 `on_match`、**没有** `on_no_match`）。规则只能用 `clientCIDRs`：拿请求头做 principal 的策略 **API 服务器收**（CRD 里没这条校验）、**控制面拒**（`Accepted=False`，`Invalid SecurityPolicy for UDP route: rule 0: headers not supported for UDP.`），而那条路由**因此完全没有授权** —— 同一个客户端、同一个网关：数据报发到 8111 **被丢**，发到 8112 **原样回来** |
+| T118 | a client IP allowlist (SecurityPolicy clientCIDRs) | HTTP 侧的客户端 IP 黑白名单（`principal.clientCIDRs`）：放行的网段 → 200，不在的 → **403**；规则**按顺序**比，**第一条命中的说了算**（同样的网段写两遍、先 Deny 后 Allow → 403）；一条都没命中 → 落到 `defaultAction`（显式写 Allow → 200，**不写 → 是 Deny**，不是 Allow）。但先得知道 Envoy 看到的"客户端地址"是谁：k3s 的 ServiceLB 在 TCP 上是**用户态代理**，Envoy 看到的是 ServiceLB 那个 Pod 的地址（**在 Pod 网段里**），不是外面那台机器的（`172.17.0.1`）—— 所以 IP 黑白名单在这条路上**分不出"集群内"和"集群外"**；线索只有 `X-Forwarded-For`，而它**由客户端自己写**（config_dump 里没有 `xff_num_trusted_hops`，所以头里的**最后一条**算数） |
 
 ---
 
@@ -1407,6 +1408,70 @@ config_dump 里 8112 那个 listener 的 `udp_proxy_config` 里**一个匹配器
 掉**；发到 8112 → **原样回来**。策略被拒的时候，Envoy Gateway 站在**放行**
 的那一侧，不是拒绝的那一侧 —— 想要"配不出来就关上"，得自己在清单里保证每
 条 UDP 路由都有配得出来的策略。
+
+### 客户端 IP 黑白名单：先得知道 Envoy 看到的是谁
+
+`principal.clientCIDRs` 是授权规则的另一半：**"谁能连进来"**（另一半是 T71
+用的请求头）。
+
+**第一个坑：Envoy 看到的"客户端地址"不是外面那台机器的地址。** k3s 的
+ServiceLB 在 **TCP** 上是**用户态代理**（klipper-lb 里的 socat），它从**自
+己的 Pod IP** 去连 Envoy —— 所以 Envoy 看到的对端地址是 ServiceLB 那个 Pod
+的地址（`10.42.0.x`，**在 Pod 网段里**），跟客户端是谁没关系。用例量的就是
+这个：不带 `X-Forwarded-For` 的请求，规则里那个放行 Pod 网段的策略**放行
+了**（200）—— 外面那台机器的地址是 `172.17.0.1`，**不在**网段里。
+
+也就是说：**在这条路上，IP 黑白名单分不出"集群里的"和"集群外的"**。
+
+**线索只有 `X-Forwarded-For`**，而它**是客户端自己写的**。主网关上的
+`ClientTrafficPolicy`（T51 那个）把客户端地址取自这个头，所以用例就用这个
+头扮演不同的来源：
+
+| 来源（头里的地址） | `/client-cidr` | `/client-cidr/shadow` | `/client-cidr/default` | `/client-cidr/implicit` |
+|---|---|---|---|---|
+| `10.42.0.81`（在放行的网段里） | 200 | **403** | 200 | 200 |
+| `198.51.100.9`（哪条规则都不匹配） | **403** | 403 | **200** | **403** |
+| `192.0.2.7`（在 `/client-cidr/default` 规则拒绝的网段里） | 403 | 403 | **403** | 403 |
+| 不带头 | 200 | 403 | 200 | 200 |
+
+四条路由**两两之间只差一个变量**：
+
+- `/client-cidr`：`defaultAction: Deny`，规则放行 Pod 网段；
+- `/client-cidr/shadow`：同样的网段写两遍，**先 Deny 后 Allow** → 403
+  （**第一条命中的说了算**，跟 T71 用请求头时一个规矩）；
+- `/client-cidr/default`：`defaultAction: Allow`，规则拒绝一个网段；
+- `/client-cidr/implicit`：**没有 `defaultAction`**。
+
+**没写 `defaultAction` 的兜底是 Deny，不是 Allow**。这一点值得再说一遍，
+因为容易读反；实测和 config_dump 都一样：没写的时候，Envoy 那边落下来的是
+`on_no_match` → **DENY**。
+
+config_dump 里 `/client-cidr/shadow` 那条策略长这样：
+
+```json
+"matcher_list": {"matchers": [
+  {"predicate": {... "cidr_ranges": [{"address_prefix": "10.42.0.0", "prefix_len": 16}]},
+   "on_match": {"action": {"name": "deny-cluster-pods",
+                           "typed_config": {"action": "DENY"}}}},
+  {"predicate": {... 同一个网段 ...},
+   "on_match": {"action": {"name": "allow-cluster-pods",
+                           "typed_config": {"name": "ALLOW"}}}}]},
+"on_no_match": {"action": {"name": "default", "typed_config": {"action": "DENY"}}}
+```
+
+两条规则**网段完全一样**，顺序不一样，答案就反过来。
+
+**头里的哪一条算数？最后一条。** 主网关的客户端地址检测落成 config_dump 里
+的 `use_remote_address: false` + `skip_xff_append: true`（**没有**
+`xff_num_trusted_hops`），于是客户端地址 = 头里的**最后一条**。实测：头是
+`198.51.100.9, 10.42.0.81` → 放行（200）；头是 `10.42.0.81, 198.51.100.9`
+→ 拒绝（403）。
+
+**这是"客户端自己写的头"的另一面**：IP 黑白名单挂在一个**相信客户端所写的
+X-Forwarded-For** 的网关后面，等于让客户端自己决定要不要被放行 —— 策略再
+严，客户端只要把头写成放行的网段就进去了。真正的黑白名单得靠**连接的对端
+地址**（TCP 代理那条路上不可得），或者 PROXY 协议那种**由代理写**的来源信
+息。
 
 ### 被动健康检查、熔断阈值与重试的细节
 
