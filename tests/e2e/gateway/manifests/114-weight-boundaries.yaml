@@ -1,0 +1,186 @@
+# The edges of the weight.
+#
+# `backendRefs[].weight` is a share, and the shares of a rule are
+# relative to each other. This case looks at the four corners of that
+# arithmetic:
+#
+#   /wa   90 : 10   — the ordinary split
+#   /wb   50 : 50   — the even split
+#   /wc  100 :  0   — a share of zero next to the share of everything
+#   /wd    0       — the *only* backendRef of the rule has the weight 0
+#
+# The last one is the interesting one. A rule whose only backendRef has
+# the weight 0 does not mean "this rule gets no traffic" — it means the
+# rule has **no backend at all**. Envoy Gateway builds no route to a
+# cluster for it: the answer is a 500 with an empty body, written by
+# the gateway itself.
+#
+# The two backends answer with different bodies ("backend-w1" and
+# "backend-w2"), so a test can tell which one served a request.
+#
+# The route hangs on the `http` listener of the main gateway; its paths
+# (/wa, /wb, /wc, /wd) collide with nothing else.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-w1
+  namespace: eg-poc
+  labels:
+    app: echo-w1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-w1
+  template:
+    metadata:
+      labels:
+        app: echo-w1
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-w1"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-w1
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-w1
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-w2
+  namespace: eg-poc
+  labels:
+    app: echo-w2
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-w2
+  template:
+    metadata:
+      labels:
+        app: echo-w2
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-w2"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-w2
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-w2
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-weight
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # 90 : 10 — the ordinary split.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /wa
+      backendRefs:
+        - name: echo-w1
+          port: 8080
+          weight: 90
+        - name: echo-w2
+          port: 8080
+          weight: 10
+    # 50 : 50 — the even split.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /wb
+      backendRefs:
+        - name: echo-w1
+          port: 8080
+          weight: 50
+        - name: echo-w2
+          port: 8080
+          weight: 50
+    # 100 : 0 — a share of zero next to the share of everything.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /wc
+      backendRefs:
+        - name: echo-w1
+          port: 8080
+          weight: 100
+        - name: echo-w2
+          port: 8080
+          weight: 0
+    # The only backendRef of the rule has the weight 0: the rule has
+    # no backend at all.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /wd
+      backendRefs:
+        - name: echo-w1
+          port: 8080
+          weight: 0

@@ -248,6 +248,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T111 | a UDP route round-trips its payload (UDPRoute) | UDP 路由（`UDPRoute`）：数据报原样回来（后端是个 socat，读到什么写回什么）。计数器 `udp.service.downstream_sess_rx_datagrams` / `_tx_datagrams` 各 +1，`downstream_sess_no_route` 不动 |
 | T112 | a canary release (header match and weighted split) | 金丝雀的**两件事**：**定向**（`matches[].headers` → 带 `x-canary: true` 的请求**确定**走新后端，20 次请求 20 次都是 backend-v2）和**放量**（兜底规则按 `weight` 90:10 分摊，200 次请求新后端拿到约 20 次）。两者不是一回事：定向是确定性的，放量是按请求抽签的。config_dump 里定向规则是 `match.headers`（`x-canary` = `true`），放量的权重落在 **EDS 的 locality** 上（`backend/0=90`、`backend/1=10`），不是 `weighted_clusters` |
 | T113 | the active health check (criterion, thresholds, probe timeout) | 主动健康检查（`BackendTrafficPolicy.spec.healthCheck.active`）的**五件事**：**判据**（不写 `expectedStatuses` 时，config_dump 里是 `expected_statuses: 200-201`，**只认 200** —— Envoy 自己会认 200-399）、**阈值**（答复的状态码一旦不在判据里，**阈值被忽略**，实测 1 次失败就出池，阈值写的是 3）、**探针超时**（超时算一次失败，**也算**一次"没有答复"的失败：`health_check.failure` 和 `health_check.network_failure` 一起涨）、**恢复**（要连续 `healthyThreshold` 次成功才回池，实测 3 次）、**探针类型**（TCP 探针**只看连接**：后端答 302、答 5 秒，它一次都没失败过）。证据是**计数器**不是流量 —— 出池的主机照样接请求 |
+| T114 | the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend) | 权重的**四个边界**：90:10 的普通分流、50:50 的对半分、100:0（份额是 0 的后端**根本不在 EDS 的 locality 里**），以及一条**只有一个 backendRef、而它的权重是 0** 的规则 —— 那不是"这条规则不分到流量"，而是"这条规则**没有后端**"：网关自己回 **500**，响应体是空的（不是 404，也不是 503） |
 
 ---
 
@@ -990,6 +991,42 @@ Envoy 没有单独的"超时"计数器：网络失败就是它。
 `-tcp`。admin 接口的 `filter` 是**正则**，要匹配整个名字，所以过滤器停在
 `/rule/0` 就**只找得到 HTTP 那个**集群的计数器，TCP 的一直是 0，看起来像"探针
 根本没跑"。
+
+### 权重的边界：份额是零不是没有份额，而是没有后端
+
+`backendRefs[].weight` 是**份额**，一条规则里的份额是彼此相对的。用例（T114）把
+它的四个角都量了一遍：
+
+| 路径 | 份额 | 实测 |
+|------|------|------|
+| `/wa` | 90 : 10 | 200 次请求，第二个后端 19–21 次 |
+| `/wb` | 50 : 50 | 200 次请求，第二个后端 100 次上下 |
+| `/wc` | 100 : 0 | 100 次请求，第二个后端 **0** 次 |
+| `/wd` | 只有 **0** | **500，响应体是空的** |
+
+**份额是零的后端根本不在配置里**。`/wc` 那条规则的 cluster 只有**一个** locality
+（`backend/0=100`）—— 权重为 0 的那个 endpoint 连 locality 都没有，Envoy Gateway
+在生成 EDS 的时候就把它丢了。（对照：`/wa` 的 cluster 有两个 locality，
+`backend/0=90` 和 `backend/1=10`。）
+
+**一条规则只有一个 backendRef、而它的权重是 0，这条规则就没有后端**。这不是"这条
+规则不分到流量"，而是"这条规则**没有后端**"：Envoy Gateway 根本没有为它建
+cluster，路由条目变成了一条 **direct_response，状态码 500**，响应体是空的。
+
+所以这个 500：
+
+- 不是 **404** —— 路径是**匹配上了**的（404 的意思是"没有路由匹配"）；
+- 不是 **503** —— 没有 cluster 可以"没有健康的主机"（503 才是那个意思）。
+
+**Envoy Gateway 不用 `weighted_clusters`**（T112 已经说过）：份额落在 **EDS 的
+locality** 上，一个 backendRef 一个 locality，权重写在 `load_balancing_weight`
+里，locality 里面的那个 endpoint 权重是 1。
+
+**份额是抽签，不是每十个里固定一个**。90:10 那一栏给的是区间（200 次里 5 到 45
+次），不是精确值 —— 实测每次都在 20 上下，但那是这条链路的运气，不是它的保证。
+
+**流量是从 runner 那边发出去的**：这个用例要发五百个请求，五百次 `kubectl exec`
+要好几分钟，所以走的是 LoadBalancer 地址（跟外部访问那两条用例同一条路）。
 
 ### 被动健康检查、熔断阈值与重试的细节
 

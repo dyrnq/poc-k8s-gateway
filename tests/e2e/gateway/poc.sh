@@ -186,6 +186,9 @@ POC_MERGE_PORT="${POC_MERGE_PORT:-8109}"
 POC_UDP_GATEWAY="${POC_UDP_GATEWAY:-eg-poc-udp}"
 POC_UDP_PORT="${POC_UDP_PORT:-8110}"
 POC_UDP_ROUTE="${POC_UDP_ROUTE:-eg-poc-udp}"
+# The weight case: one route on the main gateway, four rules, four
+# corners of the weight.
+POC_WEIGHT_ROUTE="${POC_WEIGHT_ROUTE:-eg-poc-weight}"
 # The names of the Envoy clusters of the timeout routes. Envoy Gateway
 # names a cluster after the route it belongs to:
 # "httproute/<namespace>/<route>/rule/<n>".
@@ -1521,6 +1524,7 @@ wait_for_workloads() {
         deployment/echo-sni deployment/echo-selector \
         deployment/auth-service-failopen \
         deployment/echo-udp \
+        deployment/echo-w1 deployment/echo-w2 \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -2092,6 +2096,9 @@ setup() {
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_UDP_GATEWAY}" 300 || return 1
     wait_for_envoy_proxy_ready "${POC_UDP_GATEWAY}" 300 || return 1
     wait_for_xroute_accepted udproute "${POC_NAMESPACE}" "${POC_UDP_ROUTE}" 180 || return 1
+
+    # The weight case: one route on the main gateway.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_WEIGHT_ROUTE}" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -8430,6 +8437,251 @@ case_active_health_check() (
     echo "a wrong status code takes the host out at once, a timeout is a failure, and it takes ${healthy} successes to get it back"
 )
 
+# The edges of the weight.
+#
+# `backendRefs[].weight` is a share, and the shares of a rule are
+# relative to each other. The case looks at the four corners of that
+# arithmetic:
+#
+#   /wa   90 : 10   — the ordinary split
+#   /wb   50 : 50   — the even split
+#   /wc  100 :  0   — a share of zero next to the share of everything
+#   /wd    0       — the *only* backendRef of the rule has the weight 0
+#
+# The last one is the interesting one. A rule whose only backendRef has
+# the weight 0 does not mean "this rule gets no traffic" — it means the
+# rule has **no backend at all**. Envoy Gateway builds no route to a
+# cluster for it: the answer is a 500 with an empty body, written by the
+# gateway itself. Not a 404 (the path *is* matched) and not a 503 (there
+# is no cluster that could run out of healthy hosts).
+#
+# The traffic goes out from the runner, through the LoadBalancer
+# address of the gateway — the same path the external access cases use.
+# The case sends five hundred requests, and five hundred `kubectl exec`
+# calls would take minutes.
+#
+# The bodies of the two backends differ ("backend-w1" and "backend-w2"),
+# so the case can tell which one served a request.
+
+# A loop of requests against the gateway: one line per request, the
+# body of the answer and its status code ("backend-w1|200").
+#
+# The status code is part of the line on purpose: a request that never
+# reached a backend (a 500 with an empty body) answers with nothing but
+# the code, and the line "|500" says exactly that.
+#
+# Usage: weight_request_loop <url> <count> [curl args...]
+weight_request_loop() {
+    local url="$1" count="$2"; shift 2
+    local i
+    for ((i = 0; i < count; i++)); do
+        curl -sS --max-time 10 -w '|%{http_code}' "$@" "${url}" 2>/dev/null | tr -d '\n'
+        echo
+    done
+}
+
+# Count the answers of a request loop: one line per request, the body
+# and the status code of the request ("backend-w1|200").
+#
+# The same shape as count_responses, but for the two backends of the
+# weight case — it looks for "backend-w1" and "backend-w2".
+#
+# Usage: weight_count_responses <output-of-the-loop>
+# Sets:
+#   RESP_W1       the requests that the first backend answered
+#   RESP_W2       the requests that the second backend answered
+#   RESP_BAD      the requests that answered with anything else — a
+#                 status code that is not 200, or a body of neither
+#                 backend
+#   RESP_BAD_LINE the first of them, for the message of the case
+weight_count_responses() {
+    local out="$1" line code body
+    RESP_W1=0
+    RESP_W2=0
+    RESP_BAD=0
+    RESP_BAD_LINE=""
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        code="${line##*|}"
+        body="${line%%|*}"
+        if [ "$code" != "200" ]; then
+            RESP_BAD=$((RESP_BAD + 1))
+            [ -z "${RESP_BAD_LINE}" ] && RESP_BAD_LINE="${line}"
+            continue
+        fi
+        case "$body" in
+            *backend-w1*) RESP_W1=$((RESP_W1 + 1)) ;;
+            *backend-w2*) RESP_W2=$((RESP_W2 + 1)) ;;
+            *)
+                RESP_BAD=$((RESP_BAD + 1))
+                [ -z "${RESP_BAD_LINE}" ] && RESP_BAD_LINE="${line}"
+                ;;
+        esac
+    done <<< "$out"
+}
+
+# The edges of the weight: 90:10, 50:50, 100:0 and a rule whose only
+# backendRef has the weight 0.
+#
+# The traffic is measured (a share is a lottery, request by request)
+# and the configuration is read from the data plane (what the weights
+# really became): the weight of a backendRef is the weight of an *EDS
+# locality*, and a backendRef with the weight 0 is not in the
+# localities at all.
+case_weight_boundaries() {
+    local addr url out dump eds weights code lines
+    local i count=200
+
+    # The backends and the route have to be there before the case
+    # measures anything.
+    kubectl -n "${POC_NAMESPACE}" wait --for=condition=Available \
+        deployment/echo-w1 deployment/echo-w2 --timeout=120s >/dev/null || {
+        echo "the backends of the weight case did not come up"
+        return 1
+    }
+    wait_for_httproute_accepted "${POC_NAMESPACE}" eg-poc-weight 60 || {
+        echo "the route of the weight case was not accepted"
+        return 1
+    }
+
+    addr="$(gateway_address "${POC_GATEWAY}")" || {
+        echo "no load balancer address available"
+        return 1
+    }
+    url="http://${addr}"
+
+    # The ServiceLB of k3s binds the host port a moment after the
+    # Service exists — retry instead of failing on the first attempt.
+    code=""
+    for i in $(seq 1 20); do
+        code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}/wa" 2>/dev/null)"
+        [ "$code" = "200" ] && break
+        sleep 2
+    done
+    if [ "$code" != "200" ]; then
+        echo "the gateway did not answer on ${url} (last code '${code}')"
+        return 1
+    fi
+
+    # 90 : 10 — a tenth of the requests belong to the second backend.
+    out="$(weight_request_loop "${url}/wa" "${count}")"
+    weight_count_responses "${out}"
+    echo "/wa (90:10): backend-w1=${RESP_W1}, backend-w2=${RESP_W2}, failed=${RESP_BAD} (of ${count})"
+    # Every request has to have answered: a request that never got an
+    # answer leaves no line behind, and that must not pass for a
+    # smaller sample.
+    lines="$(printf '%s\n' "${out}" | grep -c .)"
+    if [ "${lines}" -ne "${count}" ]; then
+        echo "only ${lines} of ${count} requests answered"
+        return 1
+    fi
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    # A tenth of 200 is 20. The bound is wide because the split is a
+    # lottery — the weights say "about 20", not "exactly 20".
+    if [ "${RESP_W2}" -lt 5 ] || [ "${RESP_W2}" -gt 45 ]; then
+        echo "the second backend got ${RESP_W2} of ${count} requests, expected about 20"
+        return 1
+    fi
+
+    # 50 : 50 — the even split.
+    out="$(weight_request_loop "${url}/wb" "${count}")"
+    weight_count_responses "${out}"
+    echo "/wb (50:50): backend-w1=${RESP_W1}, backend-w2=${RESP_W2}, failed=${RESP_BAD} (of ${count})"
+    lines="$(printf '%s\n' "${out}" | grep -c .)"
+    if [ "${lines}" -ne "${count}" ]; then
+        echo "only ${lines} of ${count} requests answered"
+        return 1
+    fi
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    if [ "${RESP_W2}" -lt 70 ] || [ "${RESP_W2}" -gt 130 ]; then
+        echo "the second backend got ${RESP_W2} of ${count} requests, expected about 100"
+        return 1
+    fi
+
+    # 100 : 0 — the second backend gets nothing, and it is not in the
+    # configuration either: the cluster of that rule has exactly one
+    # locality, the one of the backend with the weight 100.
+    out="$(weight_request_loop "${url}/wc" 100)"
+    weight_count_responses "${out}"
+    echo "/wc (100:0): backend-w1=${RESP_W1}, backend-w2=${RESP_W2}, failed=${RESP_BAD} (of 100)"
+    lines="$(printf '%s\n' "${out}" | grep -c .)"
+    if [ "${lines}" -ne 100 ]; then
+        echo "only ${lines} of 100 requests answered"
+        return 1
+    fi
+    if [ "${RESP_BAD}" -ne 0 ]; then
+        echo "a request did not answer with a backend: ${RESP_BAD_LINE}"
+        return 1
+    fi
+    if [ "${RESP_W2}" -ne 0 ]; then
+        echo "the backend with the weight 0 got ${RESP_W2} requests"
+        return 1
+    fi
+
+    # What Envoy was told to do: the weight of a backendRef is the
+    # weight of an EDS locality, one locality per backendRef. The
+    # backendRef with the weight 0 has no locality at all.
+    eds="$(envoy_admin_fetch "/config_dump?include_eds" "${POC_GATEWAY}")" || {
+        echo "cannot read the endpoints of ${POC_GATEWAY}"
+        return 1
+    }
+    weights="$(printf '%s' "${eds}" | jq -r \
+        --arg c "httproute/${POC_NAMESPACE}/eg-poc-weight/rule/2" \
+        --arg p "httproute/${POC_NAMESPACE}/eg-poc-weight/rule/2/" '
+        [ .. | objects | select(.cluster_name? == $c) | .endpoints[]?
+          | {region: (.locality.region | ltrimstr($p)), w: .load_balancing_weight} ]
+        | unique_by(.region) | sort_by(.region)
+        | map("\(.region)=\(.w)") | join(" ")')"
+    echo "the localities of the third rule: ${weights}"
+    if [ "${weights}" != "backend/0=100" ]; then
+        echo "the localities of the third rule are '${weights}', expected 'backend/0=100'"
+        return 1
+    fi
+
+    # The rule whose only backendRef has the weight 0 has no backend
+    # at all: the gateway answers the request itself, with a 500 and an
+    # empty body. The line of the loop is "|500" — the body is empty
+    # and the status code is 500.
+    out="$(weight_request_loop "${url}/wd" 1)"
+    echo "/wd (weight 0 only): '${out}'"
+    if [ "${out}" != "|500" ]; then
+        echo "the rule answered '${out}', expected '|500' — a 500 with an empty body"
+        return 1
+    fi
+
+    # The same fact in the configuration: the route of that rule is a
+    # direct response with the status 500, and there is no cluster for
+    # it at all.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    code="$(printf '%s' "${dump}" | jq -r \
+        --arg n "httproute/${POC_NAMESPACE}/eg-poc-weight/rule/3/match/0" '
+        [ .. | objects | select(.name? | type == "string" and startswith($n))
+          | select(.match? != null) ] | .[0].direct_response.status // "none"')"
+    echo "the fourth rule answers itself with the status ${code}"
+    if [ "${code}" != "500" ]; then
+        echo "the fourth rule answers itself with the status '${code}', expected '500'"
+        return 1
+    fi
+    code="$(printf '%s' "${dump}" | jq -r \
+        --arg n "httproute/${POC_NAMESPACE}/eg-poc-weight/rule/3" '
+        [ .. | objects | select(.name? == $n) ] | length')"
+    if [ "${code}" != "0" ]; then
+        echo "there is a cluster for the rule with the weight 0 (${code} object(s) named after it)"
+        return 1
+    fi
+
+    echo "the shares are lotteries, a share of zero is no share at all, and a rule without a backend is a 500"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -8553,6 +8805,7 @@ validate() {
     run_case "T111 a UDP route round-trips its payload (UDPRoute)" case_udproute
     run_case "T112 a canary release (header match and weighted split)" case_httproute_canary_routing
     run_case "T113 the active health check (criterion, thresholds, probe timeout)" case_active_health_check
+    run_case "T114 the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend)" case_weight_boundaries
 
     echo
     echo "=========================================="
