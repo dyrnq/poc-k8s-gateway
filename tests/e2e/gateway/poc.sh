@@ -186,6 +186,17 @@ POC_MERGE_PORT="${POC_MERGE_PORT:-8109}"
 POC_UDP_GATEWAY="${POC_UDP_GATEWAY:-eg-poc-udp}"
 POC_UDP_PORT="${POC_UDP_PORT:-8110}"
 POC_UDP_ROUTE="${POC_UDP_ROUTE:-eg-poc-udp}"
+# The security policy on a UDP route: a Gateway of its own with two UDP
+# listeners (8111 — a policy that works, 8112 — a policy the control
+# plane rejects), and a client Pod of its own.
+POC_UDP_POLICY_GATEWAY="${POC_UDP_POLICY_GATEWAY:-eg-poc-udp-policy}"
+POC_UDP_POLICY_PORT="${POC_UDP_POLICY_PORT:-8111}"
+POC_UDP_POLICY_L4_PORT="${POC_UDP_POLICY_L4_PORT:-8112}"
+POC_UDP_POLICY_ROUTE="${POC_UDP_POLICY_ROUTE:-eg-poc-udp-policy}"
+POC_UDP_POLICY_ROUTE_L4="${POC_UDP_POLICY_ROUTE_L4:-eg-poc-udp-policy-l4}"
+POC_UDP_POLICY_AUTHZ="${POC_UDP_POLICY_AUTHZ:-eg-poc-udp-policy-authz}"
+POC_UDP_POLICY_AUTHZ_L4="${POC_UDP_POLICY_AUTHZ_L4:-eg-poc-udp-policy-authz-l4}"
+POC_UDP_POLICY_CLIENT="${POC_UDP_POLICY_CLIENT:-poc-udp-policy-client}"
 # The weight case: one route on the main gateway, four rules, four
 # corners of the weight.
 POC_WEIGHT_ROUTE="${POC_WEIGHT_ROUTE:-eg-poc-weight}"
@@ -1540,6 +1551,7 @@ wait_for_workloads() {
         deployment/echo-order-plain deployment/echo-order-canary \
         deployment/grpc-health \
         deployment/echo-upstream deployment/echo-h2c-upstream deployment/echo-seq \
+        deployment/echo-udp-policy \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -2114,6 +2126,14 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-noreuse" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-auto-ws" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-http2-ws" 180 || return 1
+
+    # The security policy on a UDP route: a Gateway of its own with two
+    # UDP listeners, two routes and a client Pod.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_UDP_POLICY_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_UDP_POLICY_GATEWAY}" 300 || return 1
+    wait_for_xroute_accepted udproute "${POC_NAMESPACE}" "${POC_UDP_POLICY_ROUTE}" 180 || return 1
+    wait_for_xroute_accepted udproute "${POC_NAMESPACE}" "${POC_UDP_POLICY_ROUTE_L4}" 180 || return 1
+
 
     # The upstream connection parameters: nine routes on the main
     # gateway, one backend, one policy each.
@@ -10156,6 +10176,222 @@ case_client_traffic_policy_header_mutations() {
 }
 
 # ---------------------------------------------------------------------------
+# UDP security policy
+# ---------------------------------------------------------------------------
+
+# The log of the client pod of the UDP policy case.
+#
+# The pod sends its datagram over and over until it gets an answer —
+# the proxy of the gateway may not be up yet — and writes what came
+# back into its log. "client-done" is its last line.
+#
+# Usage: udproute_securitypolicy_client_log <pod> <timeout>
+udproute_securitypolicy_client_log() {
+    local pod="$1" timeout="${2:-120}" log="" i=0
+    while [ "${i}" -lt "${timeout}" ]; do
+        log="$(kubectl -n "${POC_NAMESPACE}" logs "${pod}" 2>/dev/null)" || true
+        case "${log}" in
+            *client-done*) printf '%s' "${log}"; return 0 ;;
+        esac
+        i=$((i + 3))
+        sleep 3
+    done
+    printf '%s' "${log}"
+    return 1
+}
+
+# Send one UDP datagram and print what came back.
+#
+# The runner does not need socat for that: bash can talk UDP on its
+# own, /dev/udp is a socket. The read waits three seconds — a
+# datagram that is dropped is never answered, so the wait is what
+# tells the two apart. Nothing is printed when the datagram was
+# dropped.
+#
+# Usage: udproute_securitypolicy_udp_send <host> <port> <payload>
+udproute_securitypolicy_udp_send() {
+    local host="$1" port="$2" payload="$3" reply=""
+    exec 3<>"/dev/udp/${host}/${port}" 2>/dev/null || return 1
+    printf '%s' "${payload}" >&3 2>/dev/null || true
+    reply="$(timeout 3 cat <&3 2>/dev/null)" || true
+    exec 3<&- 2>/dev/null || true
+    exec 3>&- 2>/dev/null || true
+    printf '%s' "${reply}"
+}
+
+# A SecurityPolicy on a UDPRoute: who may send datagrams.
+#
+# The policy allows one CIDR — the Pod CIDR of the cluster — and two
+# clients send datagrams: the client pod of the case, from inside the
+# cluster, and the runner, from outside. The first one gets its
+# payload back, the second one gets nothing at all: a denied datagram
+# is dropped, not answered. There is no 403 on the UDP path — the
+# client waits until its timeout.
+#
+# The counters say it outright: the denied datagram is counted as a
+# datagram without a route, and it never becomes a session — so
+# neither the number of received datagrams nor the number of sent ones
+# moves, and the backend does not see the datagram at all.
+#
+# The case looks at a second route as well: its policy uses an HTTP
+# header as its principal, and a datagram has no headers. The API
+# server takes that policy (the CRD does not care what the target is),
+# the control plane does not ("headers not supported for UDP") — and
+# the route it was meant for is left without any authorization at all.
+case_udproute_securitypolicy() {
+    local gateway="${POC_UDP_POLICY_GATEWAY}"
+    local route="${POC_UDP_POLICY_ROUTE}"
+    local policy="${POC_UDP_POLICY_AUTHZ}"
+    local l4_policy="${POC_UDP_POLICY_AUTHZ_L4}"
+    local client="${POC_UDP_POLICY_CLIENT}"
+    local host log reply out before after
+    local rx_before rx_after tx_before tx_after
+    local no_route_before no_route_after sess_before sess_after
+    local crx_before crx_after ctx_before ctx_after
+    local reason message
+
+    # The address of the LoadBalancer: k3s's ServiceLB opens it on the
+    # node, and it is the only path to the proxy that a client outside
+    # the cluster can use.
+    host="$(gateway_address "${gateway}")" || {
+        echo "the LoadBalancer address of gateway/${gateway} was not found"
+        return 1
+    }
+    echo "LoadBalancer address: ${host}"
+
+    # 1. The client inside the cluster: its source address is in the
+    #    Pod CIDR the policy allows, so the datagram goes through and
+    #    the payload comes back.
+    log="$(udproute_securitypolicy_client_log "${client}" 120)" || {
+        echo "the client pod did not finish"
+        return 1
+    }
+    echo "client log: $(printf '%s' "${log}" | tr '\n' '|')"
+    if ! grep -q "reply=\[poc-udp-policy\]" <<<"${log}"; then
+        echo "the datagram of the client pod did not come back"
+        return 1
+    fi
+
+    # The counters of the proxy before the denied datagram. The stats
+    # of both UDP listeners share their names, so the sums are of the
+    # whole proxy — but only one listener is used here.
+    before="$(envoy_admin_all_pods "/stats?filter=udp" \
+        "udp.service.downstream_sess|udp.sess_(rx|tx)_datagrams" "${gateway}")"
+    rx_before="$(stat_sum "${before}" "udp.service.downstream_sess_rx_datagrams")"
+    tx_before="$(stat_sum "${before}" "udp.service.downstream_sess_tx_datagrams")"
+    no_route_before="$(stat_sum "${before}" "udp.service.downstream_sess_no_route")"
+    sess_before="$(stat_sum "${before}" "udp.service.downstream_sess_total")"
+    crx_before="$(route_cluster_stat "${before}" "${route}" "udp.sess_rx_datagrams")"
+    ctx_before="$(route_cluster_stat "${before}" "${route}" "udp.sess_tx_datagrams")"
+
+    # 2. The client outside the cluster: its source address is not in
+    #    the Pod CIDR, so the datagram is dropped. Nothing comes back —
+    #    not an error, not a reply: the client waits until its timeout.
+    reply="$(udproute_securitypolicy_udp_send "${host}" "${POC_UDP_POLICY_PORT}" "poc-udp-denied")"
+    echo "the denied datagram was answered with: [${reply}]"
+    if [ -n "${reply}" ]; then
+        echo "the denied datagram was answered"
+        return 1
+    fi
+
+    after="$(envoy_admin_all_pods "/stats?filter=udp" \
+        "udp.service.downstream_sess|udp.sess_(rx|tx)_datagrams" "${gateway}")"
+    rx_after="$(stat_sum "${after}" "udp.service.downstream_sess_rx_datagrams")"
+    tx_after="$(stat_sum "${after}" "udp.service.downstream_sess_tx_datagrams")"
+    no_route_after="$(stat_sum "${after}" "udp.service.downstream_sess_no_route")"
+    sess_after="$(stat_sum "${after}" "udp.service.downstream_sess_total")"
+    crx_after="$(route_cluster_stat "${after}" "${route}" "udp.sess_rx_datagrams")"
+    ctx_after="$(route_cluster_stat "${after}" "${route}" "udp.sess_tx_datagrams")"
+    echo "counters: no_route ${no_route_before} → ${no_route_after}, rx ${rx_before} → ${rx_after}, tx ${tx_before} → ${tx_after}, sessions ${sess_before} → ${sess_after}, backend ${crx_before} → ${crx_after}"
+
+    # The datagram was dropped before a session was made: the proxy
+    # counted it as a datagram without a route, and nothing else moved.
+    if [ "${no_route_after}" -ne "$((no_route_before + 1))" ]; then
+        echo "the denied datagram was not counted as a datagram without a route (${no_route_before} → ${no_route_after})"
+        return 1
+    fi
+    if [ "${rx_after}" -ne "${rx_before}" ] || [ "${tx_after}" -ne "${tx_before}" ]; then
+        echo "the denied datagram was counted as a session (rx ${rx_before} → ${rx_after}, tx ${tx_before} → ${tx_after})"
+        return 1
+    fi
+    if [ "${sess_after}" -ne "${sess_before}" ]; then
+        echo "the denied datagram opened a session (${sess_before} → ${sess_after})"
+        return 1
+    fi
+    if [ "${crx_after}" -ne "${crx_before}" ] || [ "${ctx_after}" -ne "${ctx_before}" ]; then
+        echo "the denied datagram reached the backend (${crx_before} → ${crx_after})"
+        return 1
+    fi
+
+    # 3. The policy that cannot work on a UDP route: the API server
+    #    takes it, the control plane does not.
+    if ! wait_for_policy_condition "${policy}" "Accepted" "True" 60; then
+        echo "the policy with a client CIDR was not accepted"
+        return 1
+    fi
+    if ! wait_for_policy_condition "${l4_policy}" "Accepted" "False" 60; then
+        echo "the policy with a header principal was accepted on a UDP route"
+        return 1
+    fi
+    reason="$(security_policy_condition "${l4_policy}" "Accepted" reason)"
+    message="$(security_policy_condition "${l4_policy}" "Accepted" message)"
+    echo "the rejected policy says: ${reason} — ${message}"
+    if [ "${reason}" != "Invalid" ]; then
+        echo "the policy was rejected for another reason: ${reason}"
+        return 1
+    fi
+    if ! grep -q "headers not supported for UDP" <<<"${message}"; then
+        echo "unexpected message: ${message}"
+        return 1
+    fi
+
+    # The API server takes the same policy: the CRD has no rule that
+    # says "a header principal does not work on a UDP route" — the
+    # control plane is the one that finds out.
+    out="$(kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: ${l4_policy}-probe
+  namespace: ${POC_NAMESPACE}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: UDPRoute
+      name: ${POC_UDP_POLICY_ROUTE_L4}
+  authorization:
+    defaultAction: Deny
+    rules:
+      - name: allow-by-header
+        action: Allow
+        principal:
+          headers:
+            - name: x-poc-user
+              values:
+                - alice
+EOF
+)"
+    echo "the API server says: ${out}"
+    if ! grep -q "created" <<<"${out}"; then
+        echo "the API server refused a policy with a header principal: ${out}"
+        return 1
+    fi
+
+    # 4. The route whose policy was rejected is left without any
+    #    authorization: a datagram from the same client that was denied
+    #    a moment ago goes through.
+    reply="$(udproute_securitypolicy_udp_send "${host}" "${POC_UDP_POLICY_L4_PORT}" "poc-udp-l4")"
+    echo "the datagram to the route without a policy was answered with: [${reply}]"
+    if [ "${reply}" != "poc-udp-l4" ]; then
+        echo "the route without a policy did not answer"
+        return 1
+    fi
+
+    echo "the datagram of the client in the cluster came back, the one from outside was dropped, and the route whose policy was rejected is open"
+}
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -10284,6 +10520,7 @@ validate() {
     run_case "T119 the upstream connection parameters (http1, http2, dns, compressor)" case_backend_traffic_policy_upstream_params
     run_case "T120 the ordered header mutations and the request header limit" case_client_traffic_policy_header_mutations
     run_case "T122 the protocol of the probe and its connection (BackendTrafficPolicy)" case_health_check_protocol_and_connection
+    run_case "T117 a security policy on a UDP route (client CIDRs)" case_udproute_securitypolicy
 
     echo
     echo "=========================================="

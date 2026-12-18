@@ -254,6 +254,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T119 | the upstream connection parameters (http1, http2, dns, compressor) | `BackendTrafficPolicy.spec.http1/http2/dns/compressor` 四件事：**协议不归策略管** —— `http1: {}` 落在说 h2c 的后端上，上游**还是** HTTP/2（后端报 `HTTP/2.0`），`http2` 落在说 HTTP/1.1 的后端上**整块被丢掉**（cluster 里只剩 `http_protocol_options: {}`）；同名协议的设置才有效（`http1.enableTrailers` → `enable_trailers: true`，`http2.maxConcurrentStreams: 42` → `max_concurrent_streams: 42`）。**dns** 三项都不是默认值（`90s` / `ALL` / `respectDnsTtl: false` **不出现**；默认是 `30s` / `V4_PREFERRED` / `true`）。**compressor**：`minContentLength` 落在**整个 listener** 的压缩过滤器里（路由自己的 per-route 配置是空的），所以一个 listener 上两个策略的两个阈值**只能活一个**，输的那个路由的阈值**被忽略**（两条路由对同一个 80 字节的答复行为一致）；没有压缩策略的路由**永远**不被压缩 |
 | T120 | the ordered header operations and the limit of the request headers | `ClientTrafficPolicy.spec.headers.{earlyRequestHeaders,lateResponseHeaders}.mutations` 是 v1.10 新增的**有序**操作列表：先 `write` A 再 `write` B（追加）→ 后端看到 `A,B`；先 `remove` 再 `write` C → 后端看到 `C`（客户端发的值没了）。扁平的 `set/add/addIfAbsent/remove/removeOnMatch` 在列表**之后**生效，但**一个头只能有一个动作** —— 列表碰过的头（`x-seq`），扁平的 `add` 被**丢掉**（策略仍然 `Accepted=True`，没人报错）；列表没碰过的头（`x-flat`），扁平的 `add` 照常生效。请求头的操作落在 **listener** 上（HCM 的 `early_header_mutation_extensions`），响应的落在 `envoy.filters.http.header_mutation` 过滤器里（`response_mutations`）。`maxRequestHeaderLimit: 1Ki` → config_dump 里是 `max_request_headers_kb: 1`，超了是 **431**（实测一个 930 字节的头就超了，一个 920 字节的还在限额之内） |
 | T122 | the protocol of the probe and its connection (BackendTrafficPolicy) | 探针的**两个新旋钮**（都是 v1.10 才有的）：`healthCheck.active.http.protocol`（探针用哪种 HTTP 版本 —— 默认 `Auto`，**跟着后端走**：h2c 后端 → HTTP/2，别的 → HTTP/1.1；`HTTP1`/`HTTP2` 钉死）和 `healthCheck.active.disableConnectionReuse`（每次探针都开自己的连接）。后端会**说出来**：h2c 端口收到不是 h2c 的请求回 `400 Expected h2c request`，所以探针用哪种协议不是猜的。config_dump 里 `codec_client_type` **只有 HTTP/2 才写**（HTTP/1.1 的探针没这个字段，dump 分不出"钉死的 HTTP1"和"后端算出来的 HTTP1"）。连接复用的计数器是 `cluster.X.http2.nghttp2_upstream_connections`（**不是** `upstream_cx_total` —— 探针不走集群的连接池） |
+| T117 | a security policy on a UDP route (client CIDRs) | UDP 上的授权（`SecurityPolicy` 挂 `UDPRoute`）：放行 Pod 网段（10.42.0.0/16）—— 集群里的客户端 Pod 的数据报**原样回来**，集群外那台机器的数据报**被悄悄丢掉**（不是 403，是**什么都没有**，客户端只能等到超时）。计数器说得很直白：`downstream_sess_no_route` **+1**，而 `downstream_sess_rx_datagrams` / `_tx_datagrams` / `_total` 和后端集群的计数器**都不动** —— 被拒的数据报**连会话都没建**，访问日志里也没有它。UDP 的授权**不是** RBAC 过滤器，是 UDP 代理自己的匹配器（`SourceIPInput` + `Ip`，只有 `on_match`、**没有** `on_no_match`）。规则只能用 `clientCIDRs`：拿请求头做 principal 的策略 **API 服务器收**（CRD 里没这条校验）、**控制面拒**（`Accepted=False`，`Invalid SecurityPolicy for UDP route: rule 0: headers not supported for UDP.`），而那条路由**因此完全没有授权** —— 同一个客户端、同一个网关：数据报发到 8111 **被丢**，发到 8112 **原样回来** |
 
 ---
 
@@ -1337,6 +1338,75 @@ set:x-seq add:x-seq remove:x-reset set:x-reset match:x-drop add:x-flat
 `envoy.filters.http.header_mutation` 这个过滤器的 `response_mutations` 里；路由
 自己的 `request_headers_to_add` 和 `typed_per_filter_config` 都是空的。所以换一条
 路由换不掉这些操作 —— 换 listener 才行。
+
+### UDP 上的授权：被拒的数据报是"没有回答"，不是 403
+
+HTTP 侧的授权规则（T71）是一套 RBAC 过滤器，拒绝了会回 **403**。UDP 这边
+（T117）**不是**那一套：被拒的数据报是**悄悄丢掉**的 —— 不报错、不回话，
+客户端只能等到超时。
+
+用例需要**两个不同的源地址**才看得出区别，所以这个网关自己有一份
+EnvoyProxy，Service 是 **LoadBalancer**（k3s 的 ServiceLB 把地址开在节点
+上，那是集群外唯一走得通的路），另外带一个自己的客户端 Pod：
+
+- 集群里的客户端 Pod（源地址在 Pod 网段 `10.42.0.0/16` 里）→ 放行，数据
+  报**原样回来**（后端是个 socat，读到什么写回什么）；
+- 集群外的 runner（源地址 `172.17.0.1`，**不在**那个网段里）→ **什么都没有**。
+
+**计数器说得很直白**。被拒的那一个：
+
+| 计数器 | 变化 |
+|--------|------|
+| `udp.service.downstream_sess_no_route` | **+1** |
+| `udp.service.downstream_sess_rx_datagrams` | 不动 |
+| `udp.service.downstream_sess_tx_datagrams` | 不动 |
+| `udp.service.downstream_sess_total` | 不动 |
+| `cluster.udproute/eg-poc/eg-poc-udp-policy/rule/-1.udp.sess_rx_datagrams` | 不动 |
+
+也就是说：**被拒的数据报连会话都没建**。不是"建了会话再把数据报丢掉"，是
+**根本没有会话** —— 后端那边什么也没看见（后端集群的计数器不动），访问
+日志里也**没有它**（UDP 的访问日志是会话结束（空闲 60 秒）时才写的，没有会
+话就没有日志）。
+
+**UDP 的授权不是 RBAC 过滤器，是 UDP 代理自己的匹配器**。config_dump 里，
+8111 那个 listener 的 `udp_proxy_config` 是这样的：
+
+```json
+"matcher": {"matcher_list": {"matchers": [{
+  "predicate": {"single_predicate": {
+    "input": {"name": "client_ip",
+              "typed_config": {"@type": ".../network.v3.SourceIPInput"}},
+    "custom_match": {"name": "ip_matcher",
+      "typed_config": {"@type": ".../input_matchers.ip.v3.Ip",
+                       "cidr_ranges": [{"address_prefix": "10.42.0.0", "prefix_len": 16}]}}}},
+  "on_match": {"action": {"name": "route",
+    "typed_config": {"cluster": "udproute/eg-poc/eg-poc-udp-policy/rule/-1"}}}}]}}
+```
+
+**没有 `on_no_match`** —— 匹配不上就没有路由，数据报到此为止。
+
+**规则只能用 `clientCIDRs`**。拿请求头做 principal 的策略在 UDP 上是**配不
+出来**的：数据报里没有请求头。用例故意留了这样一份策略挂在另一条路由
+（8112）上，看**谁**会拒绝它：
+
+- **API 服务器收**。`kubectl apply --dry-run=server` 建的出来（"created
+  (server dry run)"）—— CRD 里没有"这个 principal 用在 UDP 上不行"的校验。
+- **控制面拒**。策略的状态是 `Accepted=False`、`reason=Invalid`、消息是
+  `Invalid SecurityPolicy for UDP route: rule 0: headers not supported for UDP.`。
+
+**被拒的策略不等于"这条路被关上了"** —— 恰恰相反：那条路由**完全没有授权**。
+config_dump 里 8112 那个 listener 的 `udp_proxy_config` 里**一个匹配器都没有**，
+只有一句 `on_no_match`（直接路由到后端）：
+
+```json
+"matcher": {"on_no_match": {"action": {"name": "route",
+  "typed_config": {"cluster": "udproute/eg-poc/eg-poc-udp-policy-l4/rule/-1"}}}}
+```
+
+于是**同一个客户端**（同一个源地址、同一个网关）：数据报发到 8111 → **被丢
+掉**；发到 8112 → **原样回来**。策略被拒的时候，Envoy Gateway 站在**放行**
+的那一侧，不是拒绝的那一侧 —— 想要"配不出来就关上"，得自己在清单里保证每
+条 UDP 路由都有配得出来的策略。
 
 ### 被动健康检查、熔断阈值与重试的细节
 

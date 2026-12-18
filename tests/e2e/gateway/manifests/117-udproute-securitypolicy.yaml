@@ -1,0 +1,265 @@
+# UDP 上的安全策略：谁能连进来。
+#
+# T111 证明了 UDP 路由能把数据报原样送回来，T71 证明了 HTTP 侧的授权
+# 规则。这一条问的是 UDP 侧的那一半：`SecurityPolicy` 挂在 `UDPRoute`
+# 上时，`authorization.rules[].principal.clientCIDRs` 对数据报是有效的。
+#
+# 三点跟前两个用例都不一样：
+#
+#   1. UDP 的代理跟 HTTP 的不是一回事，得有自己的一份 EnvoyProxy；
+#   2. Service 必须是 LoadBalancer —— 这个用例要**两个不同的源地址**：
+#      集群里的客户端 Pod 和集群外的 runner。走 k3s ServiceLB 的那条
+#      路是集群外唯一走得通的路（T111 的客户端在集群里，用不着）；
+#   3. 被拒的数据报是**悄悄丢掉**的：不报错、不回话，客户端只能等到
+#      超时。这跟 HTTP 侧的 403 完全不同。
+#
+# 放行的是 Pod 网段（10.42.0.0/16，k3s 的默认）：集群里的客户端 Pod
+# 连得进来，集群外的那台机器连不进来。
+#
+# 网关有两个监听器，各挂一条路由，各挂一份策略：
+#
+#   8111  clientCIDRs   —— 合法的 L4 策略，管用
+#   8112  请求头         —— 非法：数据报里没有请求头
+#
+# 后端是 socat：读到什么写回什么，于是"数据报有没有被放行"看得见。
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-udp-policy-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: LoadBalancer
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-udp-policy
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-udp-policy-proxy
+  listeners:
+    - name: udp
+      protocol: UDP
+      port: 8111
+      allowedRoutes:
+        kinds:
+          - kind: UDPRoute
+        namespaces:
+          from: Same
+    - name: udp-l4
+      protocol: UDP
+      port: 8112
+      allowedRoutes:
+        kinds:
+          - kind: UDPRoute
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata:
+  name: eg-poc-udp-policy
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-udp-policy
+      namespace: eg-poc
+      sectionName: udp
+  rules:
+    - backendRefs:
+        - name: echo-udp-policy
+          port: 5301
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata:
+  name: eg-poc-udp-policy-l4
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-udp-policy
+      namespace: eg-poc
+      sectionName: udp-l4
+  rules:
+    - backendRefs:
+        - name: echo-udp-policy
+          port: 5301
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-udp-policy-authz
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: UDPRoute
+      name: eg-poc-udp-policy
+  authorization:
+    # 一条规则都没命中 → 拒绝（不写 defaultAction 也是拒绝）。
+    defaultAction: Deny
+    rules:
+      - name: allow-cluster-pods
+        action: Allow
+        principal:
+          clientCIDRs:
+            # k3s 的 Pod 网段。集群里的客户端在这个网段里，集群外
+            # 的那台机器不在。
+            - 10.42.0.0/16
+---
+# 故意写错的一份策略：用请求头做 principal。
+#
+# 请求头是 HTTP 才有的东西，UDP 的数据报里没有 —— Envoy Gateway 的
+# API 手册说，这样的一份策略在 L4 上是**被拒绝**的（rejected）。谁
+# 拒绝它、什么时候拒绝，是这个用例要看的：API server 不管目标是不是
+# L4，是控制面在翻译成 xDS 的时候才发现配不出来。
+#
+# 它挂在另一条路由上（8112），好让两条路由的策略互不干扰：一份策略
+# 只能挂在一个目标上，两份策略挂同一条路由会先撞上"另一个策略已经挂
+# 在这里"（Conflicted），那个理由会盖住真正要看的那个。
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-udp-policy-authz-l4
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: UDPRoute
+      name: eg-poc-udp-policy-l4
+  authorization:
+    defaultAction: Deny
+    rules:
+      - name: allow-by-header
+        action: Allow
+        principal:
+          headers:
+            - name: x-poc-user
+              values:
+                - alice
+---
+# 这个用例自己的 UDP 客户端。
+#
+# 需要**两个不同的源地址**：集群里的 Pod（10.42.x.x）和集群外的那台
+# 机器。集群里的那个地址是放行规则认的那个，所以它必须是 Pod 发出去的
+# —— 自己带一个客户端，这个用例就不依赖别的用例的客户端是不是还活着。
+#
+# Pod 自己发的数据报，源地址就是它的 Pod IP。目标地址用 Downward API
+# 拿节点地址（status.hostIP）：k3s 的 ServiceLB 把 LoadBalancer 的
+# 地址开在节点上，节点地址就是那个地址，端口是 Gateway 监听器的端口。
+# 这样客户端不需要知道 Envoy 的 Service 叫什么（那个名字是 Envoy
+# Gateway 自己生成的，带一串哈希）。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: poc-udp-policy-client
+  namespace: eg-poc
+  labels:
+    app: poc-udp-policy-client
+spec:
+  containers:
+    - name: socat
+      image: alpine/socat:1.7.4.3-r0
+      env:
+        - name: POC_UDP_POLICY_HOST
+          valueFrom:
+            fieldRef:
+              fieldPath: status.hostIP
+        - name: POC_UDP_POLICY_PORT
+          value: "8111"
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          # 发到有回音为止：代理刚起来的时候数据报会被丢掉，
+          # 那不是策略的问题。
+          i=0
+          while [ "$i" -lt 30 ]; do
+            reply="$(printf 'poc-udp-policy' | socat -T3 - \
+              UDP4-DATAGRAM:"${POC_UDP_POLICY_HOST}":"${POC_UDP_POLICY_PORT}" 2>/dev/null)"
+            if [ -n "${reply}" ]; then
+              echo "reply=[${reply}]"
+              break
+            fi
+            echo "attempt ${i}: no reply"
+            i=$((i + 1))
+            sleep 3
+          done
+          echo "client-done"
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+  restartPolicy: Never
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-udp-policy
+  namespace: eg-poc
+  labels:
+    app: echo-udp-policy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-udp-policy
+  template:
+    metadata:
+      labels:
+        app: echo-udp-policy
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "UDP4-RECVFROM:5301,fork,reuseaddr"
+            - 'SYSTEM:"cat"'
+          ports:
+            - name: udp
+              containerPort: 5301
+              protocol: UDP
+          # No readiness probe: a UDP socket cannot be probed with TCP
+          # (the probe would never connect) and the API server of this
+          # cluster does not know the udpSocket probe either.
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-udp-policy
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-udp-policy
+  ports:
+    - name: udp
+      port: 5301
+      targetPort: 5301
+      protocol: UDP
