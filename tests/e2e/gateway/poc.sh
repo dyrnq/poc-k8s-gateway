@@ -189,6 +189,13 @@ POC_UDP_ROUTE="${POC_UDP_ROUTE:-eg-poc-udp}"
 # The weight case: one route on the main gateway, four rules, four
 # corners of the weight.
 POC_WEIGHT_ROUTE="${POC_WEIGHT_ROUTE:-eg-poc-weight}"
+# The rule order case: a gateway of its own, because
+# preserveRouteOrder is a data plane setting — the main gateway's
+# EnvoyProxy must not carry it, or there is nothing to compare.
+POC_ORDER_GATEWAY="${POC_ORDER_GATEWAY:-eg-poc-order}"
+POC_ORDER_PORT="${POC_ORDER_PORT:-8111}"
+POC_ORDER_ROUTE="${POC_ORDER_ROUTE:-eg-poc-order}"
+POC_ORDER_ROUTE_DEFAULT="${POC_ORDER_ROUTE_DEFAULT:-eg-poc-order-default}"
 # The names of the Envoy clusters of the timeout routes. Envoy Gateway
 # names a cluster after the route it belongs to:
 # "httproute/<namespace>/<route>/rule/<n>".
@@ -1525,6 +1532,7 @@ wait_for_workloads() {
         deployment/auth-service-failopen \
         deployment/echo-udp \
         deployment/echo-w1 deployment/echo-w2 \
+        deployment/echo-order-plain deployment/echo-order-canary \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -2099,6 +2107,13 @@ setup() {
 
     # The weight case: one route on the main gateway.
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_WEIGHT_ROUTE}" 180 || return 1
+
+    # The rule order case: a Gateway of its own, plus the two routes
+    # that hang on it.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_ORDER_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_ORDER_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ORDER_ROUTE}" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ORDER_ROUTE_DEFAULT}" 180 || return 1
 
     local ref
     ref="$(envoy_service_ref "${POC_GATEWAY}" || true)"
@@ -8682,6 +8697,201 @@ case_weight_boundaries() {
     echo "the shares are lotteries, a share of zero is no share at all, and a rule without a backend is a 500"
 }
 
+# The order of the rules of a route.
+#
+# Envoy Gateway sorts the rules of an HTTPRoute by specificity (path
+# type, path length, headers, cookie, query parameters) — so a rule
+# that matches on a header has to be written *first* to ever be
+# reached. That is what the canary case (T112) found.
+# `EnvoyProxy.spec.preserveRouteOrder: true` turns the sorting off: the
+# rules are then checked in the order they were written.
+#
+# The case builds the same two rules twice — once on the main gateway
+# (the sorting is on) and once on a Gateway of its own, whose
+# EnvoyProxy has `preserveRouteOrder: true` (the sorting is off):
+#
+#   rule 0: /order, nothing else      → echo-order-plain
+#   rule 1: /order + x-canary: true   → echo-order-canary
+#
+# Both rules answer on the same path, so the header rule is the more
+# specific one — it is the only thing that tells the two rules apart.
+# With the sorting on, the header rule is checked first and a marked
+# request reaches the canary backend; with the sorting off, the
+# catch-all rule is checked first and swallows the marked request.
+#
+# The order in the configuration is the evidence: in the virtual host
+# of the main gateway the header rule comes first, in the virtual host
+# of the Gateway with `preserveRouteOrder` the catch-all does.
+
+# The position of a route in the virtual host of a config dump.
+#
+# The routes of an HTTPRoute are named after it
+# ("httproute/<ns>/<route>/rule/<n>/match/<m>/*") and they sit in the
+# route list of their virtual host. The position is found by the path
+# of the route and the number of its rule — never by an absolute
+# index: the virtual host of the main gateway holds the routes of
+# every HTTPRoute of the POC, and the two rules of this case are not
+# the first two of them.
+#
+# Usage: order_route_position <config-dump> <route> <path> <rule>
+# Prints the index of the route, or nothing when it is not there.
+order_route_position() {
+    local dump="$1" route="$2" path="$3" rule="$4"
+    printf '%s' "${dump}" | jq -r --arg p "httproute/${POC_NAMESPACE}/${route}/" \
+        --arg path "${path}" --arg rule "/rule/${rule}/" '
+        [ .configs[]? | select(."@type" == "type.googleapis.com/envoy.admin.v3.RoutesConfigDump")
+          | (.dynamic_route_configs[]?.route_config, .static_route_configs[]?.route_config)
+          | .virtual_hosts[]? | .routes | to_entries[]
+          | select(.value.name? | type == "string" and startswith($p))
+          | select(.value.name | contains($rule))
+          | select(.value.match.path_separated_prefix? == $path) ]
+        | .[0].key // empty'
+}
+
+# The order of the rules of a route.
+#
+# The same two rules on two Gateways: the main one, where Envoy
+# Gateway sorts the rules by specificity, and one of its own, whose
+# EnvoyProxy says `preserveRouteOrder: true` — so the rules are
+# checked in the order they were written.
+case_preserve_route_order() {
+    local addr_main addr_order url_main url_order
+    local dump_main dump_order pos_main_0 pos_main_1 pos_order_0 pos_order_1
+    local code i
+
+    # The Gateway of its own, its backends and its routes have to be
+    # there before the case asks anything.
+    kubectl -n "${POC_NAMESPACE}" wait --for=condition=Available \
+        deployment/echo-order-plain deployment/echo-order-canary --timeout=120s >/dev/null || {
+        echo "the backends of the order case did not come up"
+        return 1
+    }
+    wait_for_gateway_programmed "${POC_NAMESPACE}" eg-poc-order 120 || {
+        echo "gateway/eg-poc-order was not programmed"
+        return 1
+    }
+    wait_for_envoy_proxy_ready eg-poc-order 120 || {
+        echo "the proxy fleet of gateway/eg-poc-order is not ready"
+        return 1
+    }
+    wait_for_httproute_accepted "${POC_NAMESPACE}" eg-poc-order 60 || {
+        echo "the route of the order gateway was not accepted"
+        return 1
+    }
+    wait_for_httproute_accepted "${POC_NAMESPACE}" eg-poc-order-default 60 || {
+        echo "the route of the main gateway was not accepted"
+        return 1
+    }
+
+    # The comparison is only a comparison if the two Gateways really
+    # differ in this one setting: the main gateway must not have it.
+    code="$(kubectl -n "${POC_NAMESPACE}" get envoyproxy eg-poc-proxy \
+        -o jsonpath='{.spec.preserveRouteOrder}' 2>/dev/null)"
+    if [ "${code}" = "true" ]; then
+        echo "the EnvoyProxy of the main gateway has preserveRouteOrder: true — nothing to compare"
+        return 1
+    fi
+    code="$(kubectl -n "${POC_NAMESPACE}" get envoyproxy eg-poc-order-proxy \
+        -o jsonpath='{.spec.preserveRouteOrder}' 2>/dev/null)"
+    if [ "${code}" != "true" ]; then
+        echo "the EnvoyProxy of the order gateway has preserveRouteOrder: '${code}', expected 'true'"
+        return 1
+    fi
+
+    addr_main="$(gateway_address "${POC_GATEWAY}")" || {
+        echo "no load balancer address available"
+        return 1
+    }
+    addr_order="$(gateway_address eg-poc-order)" || {
+        echo "no load balancer address for gateway/eg-poc-order"
+        return 1
+    }
+    url_main="http://${addr_main}"
+    url_order="http://${addr_order}:8111"
+
+    # The ServiceLB of k3s binds the host port a moment after the
+    # Service exists — retry instead of failing on the first attempt.
+    code=""
+    for i in $(seq 1 20); do
+        code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url_order}/order" 2>/dev/null)"
+        [ "$code" = "200" ] && break
+        sleep 2
+    done
+    if [ "$code" != "200" ]; then
+        echo "the order gateway did not answer on ${url_order} (last code '${code}')"
+        return 1
+    fi
+
+    # The main gateway: the rules are sorted, so the header rule is
+    # checked first and the marked request reaches the canary backend.
+    ext_request "${url_main}/order" -H 'x-canary: true' || true
+    echo "main gateway, x-canary: true → ${REQ_BODY}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the main gateway answered with ${REQ_CODE}"
+        return 1
+    fi
+    case "${REQ_BODY}" in
+        *backend-canary*) ;;
+        *)
+            echo "the marked request reached '${REQ_BODY}', expected the canary backend"
+            return 1
+            ;;
+    esac
+
+    # The Gateway with preserveRouteOrder: the catch-all rule is
+    # written first, so it is checked first and swallows the request.
+    ext_request "${url_order}/order" -H 'x-canary: true' || true
+    echo "order gateway, x-canary: true → ${REQ_BODY}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the order gateway answered with ${REQ_CODE}"
+        return 1
+    fi
+    case "${REQ_BODY}" in
+        *backend-plain*) ;;
+        *)
+            echo "the marked request reached '${REQ_BODY}', expected the plain backend"
+            return 1
+            ;;
+    esac
+
+    # And the order in the configuration. The positions are found by
+    # the path of the routes — the index of a route in the virtual
+    # host says nothing on its own.
+    dump_main="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+    dump_order="$(envoy_admin_fetch "/config_dump" eg-poc-order)" || {
+        echo "cannot read the config dump of eg-poc-order"
+        return 1
+    }
+    pos_main_0="$(order_route_position "${dump_main}" eg-poc-order-default /order 0)"
+    pos_main_1="$(order_route_position "${dump_main}" eg-poc-order-default /order 1)"
+    pos_order_0="$(order_route_position "${dump_order}" eg-poc-order /order 0)"
+    pos_order_1="$(order_route_position "${dump_order}" eg-poc-order /order 1)"
+    echo "main gateway:  catch-all=${pos_main_0}, header=${pos_main_1}"
+    echo "order gateway: catch-all=${pos_order_0}, header=${pos_order_1}"
+
+    if [ -z "${pos_main_0}" ] || [ -z "${pos_main_1}" ]; then
+        echo "the two /order routes of the main gateway were not found in its config dump"
+        return 1
+    fi
+    if [ -z "${pos_order_0}" ] || [ -z "${pos_order_1}" ]; then
+        echo "the two /order routes of the order gateway were not found in its config dump"
+        return 1
+    fi
+    if [ "${pos_main_1}" -ge "${pos_main_0}" ]; then
+        echo "on the main gateway the header rule is not checked before the catch-all (${pos_main_1} vs ${pos_main_0})"
+        return 1
+    fi
+    if [ "${pos_order_0}" -ge "${pos_order_1}" ]; then
+        echo "on the order gateway the catch-all is not checked before the header rule (${pos_order_0} vs ${pos_order_1})"
+        return 1
+    fi
+
+    echo "the rules are sorted by default and kept in the written order with preserveRouteOrder"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -8806,6 +9016,7 @@ validate() {
     run_case "T112 a canary release (header match and weighted split)" case_httproute_canary_routing
     run_case "T113 the active health check (criterion, thresholds, probe timeout)" case_active_health_check
     run_case "T114 the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend)" case_weight_boundaries
+    run_case "T115 the order of the rules of a route (preserveRouteOrder)" case_preserve_route_order
 
     echo
     echo "=========================================="

@@ -249,6 +249,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T112 | a canary release (header match and weighted split) | 金丝雀的**两件事**：**定向**（`matches[].headers` → 带 `x-canary: true` 的请求**确定**走新后端，20 次请求 20 次都是 backend-v2）和**放量**（兜底规则按 `weight` 90:10 分摊，200 次请求新后端拿到约 20 次）。两者不是一回事：定向是确定性的，放量是按请求抽签的。config_dump 里定向规则是 `match.headers`（`x-canary` = `true`），放量的权重落在 **EDS 的 locality** 上（`backend/0=90`、`backend/1=10`），不是 `weighted_clusters` |
 | T113 | the active health check (criterion, thresholds, probe timeout) | 主动健康检查（`BackendTrafficPolicy.spec.healthCheck.active`）的**五件事**：**判据**（不写 `expectedStatuses` 时，config_dump 里是 `expected_statuses: 200-201`，**只认 200** —— Envoy 自己会认 200-399）、**阈值**（答复的状态码一旦不在判据里，**阈值被忽略**，实测 1 次失败就出池，阈值写的是 3）、**探针超时**（超时算一次失败，**也算**一次"没有答复"的失败：`health_check.failure` 和 `health_check.network_failure` 一起涨）、**恢复**（要连续 `healthyThreshold` 次成功才回池，实测 3 次）、**探针类型**（TCP 探针**只看连接**：后端答 302、答 5 秒，它一次都没失败过）。证据是**计数器**不是流量 —— 出池的主机照样接请求 |
 | T114 | the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend) | 权重的**四个边界**：90:10 的普通分流、50:50 的对半分、100:0（份额是 0 的后端**根本不在 EDS 的 locality 里**），以及一条**只有一个 backendRef、而它的权重是 0** 的规则 —— 那不是"这条规则不分到流量"，而是"这条规则**没有后端**"：网关自己回 **500**，响应体是空的（不是 404，也不是 503） |
+| T115 | the order of the rules of a route (preserveRouteOrder) | 规则的**顺序**：Envoy Gateway 默认按"匹配条件多少"给规则排序（路径类型 → 路径长度 → 头 → cookie → 查询参数），所以**带头的规则必须写在前面**才轮得到；`EnvoyProxy.spec.preserveRouteOrder: true` 把排序关掉，规则按**写下来的顺序**检查。同样的两条规则放在两个网关上：默认的那个**带头的规则先被检查**（带 `x-canary: true` 的请求到新后端），开了设置的那个**兜底规则先被检查**（同一个请求到旧后端）。config_dump 里两条 `/order` 路由的**相对位置**正好相反 |
 
 ---
 
@@ -1027,6 +1028,59 @@ locality** 上，一个 backendRef 一个 locality，权重写在 `load_balancin
 
 **流量是从 runner 那边发出去的**：这个用例要发五百个请求，五百次 `kubectl exec`
 要好几分钟，所以走的是 LoadBalancer 地址（跟外部访问那两条用例同一条路）。
+
+### 规则的顺序：排序出来的 vs 写下来的
+
+Envoy Gateway 默认**给规则的顺序排个序**（路径类型 → 路径长度 → 头 → cookie →
+查询参数），匹配条件多的排前面。所以**带头的规则必须写在第一条**才轮得到它 ——
+这是 T112（金丝雀）发现的。
+
+`EnvoyProxy.spec.preserveRouteOrder: true`（v1.10 的 API 参考里它是
+`EnvoyProxySpec` 的一个布尔字段，默认 `false`）把这个排序关掉：规则按**写下来的
+顺序**检查。
+
+用例（T115）把同样的两条规则放在两个网关上：
+
+```yaml
+rules:
+  - matches: [{path: {type: PathPrefix, value: /order}}]      # 兜底
+    backendRefs: [{name: echo-order-plain, port: 8080}]
+  - matches:
+      - path: {type: PathPrefix, value: /order}
+        headers: [{name: x-canary, value: "true"}]             # 带头的
+    backendRefs: [{name: echo-order-canary, port: 8080}]
+```
+
+| 网关 | 排序 | 带 `x-canary: true` 的请求到哪儿 |
+|------|------|-----------------------------------|
+| `eg-poc`（主网关） | 开（默认） | **新后端**（带头的规则先被检查） |
+| `eg-poc-order` | 关（`preserveRouteOrder: true`） | **旧后端**（兜底的规则先被检查） |
+
+**位置是相对的，不是绝对的**。config_dump 里那个虚拟主机装着 POC 的**所有**路由，
+两条 `/order` 路由不在最前面：
+
+| 虚拟主机 | 兜底规则 | 带头的规则 |
+|----------|----------|------------|
+| 主网关 `eg-poc/eg-poc/http/*` | 第 100 条 | **第 92 条**（在前） |
+| `eg-poc-order` 的虚拟主机 | **第 0 条**（在前） | 第 1 条 |
+
+用例是按**路径**（再加上规则的名字）把这两条路由找出来的，不是按固定的序号 ——
+主网关的虚拟主机里有一百多条路由，序号每次都不一样。
+
+**第二个网关要自己的一份 EnvoyProxy**（`eg-poc-order-proxy`），通过 Gateway 自己的
+`spec.infrastructure.parametersRef` 挂上去：`preserveRouteOrder` 是**数据面**的设置，
+主网关的那一份不能带（带了就没什么可对比的了）。用例会先问一句：主网关的
+EnvoyProxy 确实**没有**这个设置，第二个网关的确实**有**。
+
+**LoadBalancer 的端口是节点的，不能重**。第二个网关的 Service 是 LoadBalancer 的
+（用例要从集群外问它两次），端口选了 **8111**：主网关的 Service 已经在用
+**8081**（gRPC listener），而 k3s 的 ServiceLB 给每个 LoadBalancer Service 建一个
+svclb Pod，端口是节点的 hostPort —— 第二个 Service 也要 8081 的话，那个 Pod 一直
+**Pending**：
+
+```
+0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports.
+```
 
 ### 被动健康检查、熔断阈值与重试的细节
 

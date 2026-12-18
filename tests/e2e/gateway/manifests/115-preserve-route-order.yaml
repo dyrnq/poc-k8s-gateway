@@ -1,0 +1,240 @@
+# The order of the rules of a route.
+#
+# Envoy Gateway sorts the rules of an HTTPRoute by specificity (path
+# type, path length, headers, cookie, query parameters) — so a rule
+# that matches on a header has to be written *first* to ever be
+# reached: that is what the canary case (T112) found.
+# `EnvoyProxy.spec.preserveRouteOrder: true` turns that sorting off —
+# the rules are then checked in the order they were written.
+#
+# The case builds the same two rules twice:
+#
+#   rule 0: /order, nothing else      → echo-order-plain
+#   rule 1: /order + x-canary: true   → echo-order-canary
+#
+# Once on the main gateway (the sorting is on) and once on a Gateway
+# of its own, whose EnvoyProxy has `preserveRouteOrder: true` (the
+# sorting is off). Both rules answer on the same path, so the header
+# rule is the more specific one — the only thing that tells the two
+# rules apart.
+#
+# The Gateway of its own needs a LoadBalancer Service: the case
+# compares the two answers, and it has to be able to ask both of them.
+# Its port (8111) is one that no other Gateway of the POC uses — the
+# host port of a LoadBalancer Service belongs to the node, and two
+# Services cannot have the same one.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-order-plain
+  namespace: eg-poc
+  labels:
+    app: echo-order-plain
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-order-plain
+  template:
+    metadata:
+      labels:
+        app: echo-order-plain
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-plain"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-order-plain
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-order-plain
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-order-canary
+  namespace: eg-poc
+  labels:
+    app: echo-order-canary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-order-canary
+  template:
+    metadata:
+      labels:
+        app: echo-order-canary
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0
+          args:
+            - "-listen=:8080"
+            - "-text=backend-canary"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-order-canary
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-order-canary
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-order-proxy
+  namespace: eg-poc
+spec:
+  # The whole point of this EnvoyProxy: the rules of a route are
+  # checked in the order they were written, instead of being sorted by
+  # specificity.
+  preserveRouteOrder: true
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # The case has to reach this Gateway from outside the cluster:
+        # it compares its answer with the answer of the main gateway.
+        type: LoadBalancer
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-order
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-order-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8111
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-order
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-order
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # The catch-all — written first, so it wins when the order of the
+    # rules is preserved.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /order
+      backendRefs:
+        - name: echo-order-plain
+          port: 8080
+    # The header match — written second, so it is only reached when
+    # the rules are sorted by specificity.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /order
+          headers:
+            - name: x-canary
+              value: "true"
+      backendRefs:
+        - name: echo-order-canary
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-order-default
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    # The same two rules, on the main gateway — where the sorting is
+    # on.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /order
+      backendRefs:
+        - name: echo-order-plain
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /order
+          headers:
+            - name: x-canary
+              value: "true"
+      backendRefs:
+        - name: echo-order-canary
+          port: 8080
