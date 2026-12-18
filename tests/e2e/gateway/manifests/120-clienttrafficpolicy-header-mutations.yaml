@@ -1,0 +1,264 @@
+# The ordered header operations and the limit of the request headers —
+# `ClientTrafficPolicy.spec.headers`.
+#
+# v1.10 added two things to the header settings of a listener:
+#
+#   mutations              an **ordered** list of header operations
+#                          (`write` with an action, `remove`,
+#                          `removeOnMatch`). The list is applied in
+#                          exactly the order it is written in, and it
+#                          is applied **before** the flat fields
+#                          (`set`, `add`, `addIfAbsent`, `remove`,
+#                          `removeOnMatch`), which keep their own
+#                          order among themselves (Add, then Set, then
+#                          AddIfAbsent, then Remove, then
+#                          RemoveOnMatch).
+#   maxRequestHeaderLimit  how much request header the listener
+#                          accepts. Beyond it the request is answered
+#                          with 431. The value is rounded up to the
+#                          nearest KiB, has to be at least 1Ki and
+#                          cannot be more than 8192Ki. The default is
+#                          60Ki.
+#
+# The header settings belong to a **listener**, not to a route: a
+# ClientTrafficPolicy hangs on a Gateway, and a Gateway takes exactly
+# one policy of each kind. The main Gateway of the POC has a policy of
+# its own already, and a 1 KiB header limit on the shared Gateway
+# would refuse every request that carries a token. So this case brings
+# a Gateway of its own, with its own proxy fleet (one replica, a
+# ClusterIP Service), like the other cases that need a listener of
+# their own.
+#
+# The backend is a plain nginx that reflects the headers the case
+# looks at. It separates its fields with ";" and not with a space,
+# because a header with two values comes as "A, B" — with a space in
+# it — and a space would break the reading of the fields.
+#
+# The mutations of the case:
+#
+#   x-seq    write "A" (overwrite), then write "B" (append) — the
+#            backend has to see "A,B". The order is what makes the
+#            difference: the "A" has to survive the "B".
+#   x-reset  remove, then write "C" — the backend has to see "C" and
+#            not the value the client sent. The value the client sent
+#            has to be gone, so the "remove" has to be before the
+#            "write".
+#   x-drop   removed by `removeOnMatch` (every header whose name
+#            starts with "x-drop") — the backend must not see it.
+#   x-late   a late response header: write "L", then append "M" — the
+#            client has to see "L,M".
+#
+# The flat fields of the case:
+#
+#   x-flat   a flat `add` on a header **no** mutation touches — it
+#            reaches the backend, so the flat fields are not dead.
+#   x-seq    a flat `add` on a header a mutation **does** touch — it
+#            is dropped. Envoy Gateway allows only one action per
+#            header name, and the ordered list comes first, so the
+#            flat action on "x-seq" is lost. The policy is still
+#            Accepted; nobody is told.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-seq-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+
+        location / {
+            default_type text/plain;
+            # The headers the case looks at. A header that is not
+            # there is an empty value, which is how the case sees
+            # that a header was removed.
+            return 200 "seq=$http_x_seq;reset=$http_x_reset;drop=$http_x_drop;flat=$http_x_flat\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-seq
+  namespace: eg-poc
+  labels:
+    app: echo-seq
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-seq
+  template:
+    metadata:
+      labels:
+        app: echo-seq
+    spec:
+      volumes:
+        - name: config
+          configMap:
+            name: echo-seq-config
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-seq
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-seq
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-hdr-mutations-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-hdr-mutations
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-hdr-mutations-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8120
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-hdr-mutations
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-hdr-mutations
+  headers:
+    # One KiB of request headers. The listener's default is 60 KiB.
+    maxRequestHeaderLimit: 1Ki
+    earlyRequestHeaders:
+      # The ordered list. Every entry is one operation, and the list
+      # is applied in this order.
+      mutations:
+        # Overwrite "x-seq" with "A" ...
+        - write:
+            action: Set
+            header:
+              name: x-seq
+              value: A
+        # ... and then append "B" to it. The backend has to see
+        # "A,B" — if the list were not ordered, the "A" would be
+        # gone.
+        - write:
+            action: Add
+            header:
+              name: x-seq
+              value: B
+        # Take "x-reset" away ...
+        - remove: x-reset
+        # ... and write it again. The backend has to see "C" and not
+        # the value the client sent.
+        - write:
+            action: Set
+            header:
+              name: x-reset
+              value: C
+        # Every header whose name starts with "x-drop" goes away.
+        - removeOnMatch:
+            type: Prefix
+            value: x-drop
+      # The flat fields are applied **after** the mutations ...
+      add:
+        # ... on a header no mutation touches, so it survives: the
+        # backend sees "flat=F".
+        - name: x-flat
+          value: F
+        # ... and on a header a mutation does touch ("x-seq"), so it
+        # is dropped: the backend does not see a "D".
+        - name: x-seq
+          value: D
+    lateResponseHeaders:
+      mutations:
+        # Write "L" into the response header ...
+        - write:
+            action: Set
+            header:
+              name: x-late
+              value: L
+        # ... and then append "M" to it. The client has to see "L,M".
+        - write:
+            action: Add
+            header:
+              name: x-late
+              value: M
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hdr-mutations
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-hdr-mutations
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /mutations
+      backendRefs:
+        - name: echo-seq
+          port: 8080

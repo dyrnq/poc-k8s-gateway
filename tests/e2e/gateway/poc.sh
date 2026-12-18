@@ -196,6 +196,11 @@ POC_ORDER_GATEWAY="${POC_ORDER_GATEWAY:-eg-poc-order}"
 POC_ORDER_PORT="${POC_ORDER_PORT:-8111}"
 POC_ORDER_ROUTE="${POC_ORDER_ROUTE:-eg-poc-order}"
 POC_ORDER_ROUTE_DEFAULT="${POC_ORDER_ROUTE_DEFAULT:-eg-poc-order-default}"
+# The header mutations: the policy is attached to a listener, so the
+# case needs a Gateway of its own.
+POC_MUTATIONS_GATEWAY="${POC_MUTATIONS_GATEWAY:-eg-poc-hdr-mutations}"
+POC_MUTATIONS_PORT="${POC_MUTATIONS_PORT:-8120}"
+POC_MUTATIONS_ROUTE="${POC_MUTATIONS_ROUTE:-eg-poc-hdr-mutations}"
 # The names of the Envoy clusters of the timeout routes. Envoy Gateway
 # names a cluster after the route it belongs to:
 # "httproute/<namespace>/<route>/rule/<n>".
@@ -2122,6 +2127,11 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-compress" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-compress-big" 180 || return 1
 
+    # The header mutations: a Gateway of its own, because the policy is
+    # attached to the listener.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_MUTATIONS_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_MUTATIONS_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_MUTATIONS_ROUTE}" 180 || return 1
 
     # The UDP route has a Gateway of its own — a proxy that speaks UDP
     # needs a fleet of its own.
@@ -9941,6 +9951,211 @@ case_backend_traffic_policy_upstream_params() {
 }
 
 # ---------------------------------------------------------------------------
+# The ordered header operations of a ClientTrafficPolicy
+# ---------------------------------------------------------------------------
+
+# One field of the answer of the echo backend of the header mutations
+# case.
+#
+# The backend separates its fields with ";" and not with a space,
+# because a header with two values comes as "A, B" — with a space in
+# it — and a space would break the reading of the fields.
+#
+# Usage: t120_field <body> <name>
+t120_field() {
+    local body="$1" name="$2" value
+    value="$(printf '%s\n' "${body}" | tr ';' '\n' | grep -E "^${name}=" | head -1 | cut -d= -f2-)" || true
+    printf '%s' "${value}"
+}
+
+# The connection manager of the data plane listener of a Gateway.
+#
+# The proxy has listeners of its own besides the one of the Gateway —
+# the readiness one — and they keep the defaults, so the listener of
+# the case is picked by its name: "<namespace>/<gateway>/<listener>".
+#
+# Usage: t120_listener_hcm <config-dump> <gateway>
+t120_listener_hcm() {
+    local dump="$1" gw="$2"
+    printf '%s' "${dump}" | jq -c --arg g "${gw}" '
+        [ .configs[] | select(.["@type"]? | test("ListenersConfigDump"))
+          | .dynamic_listeners[]
+          | select(.name | test("/" + $g + "/"))
+          | .active_state.listener.default_filter_chain.filters[]?
+          | .typed_config
+          | select(.["@type"]? | test("HttpConnectionManager")) ]
+        | .[0] // empty' 2>/dev/null
+}
+
+# The limit of the request headers of the listener, in KiB.
+#
+# Usage: t120_max_request_headers_kb <config-dump> <gateway>
+t120_max_request_headers_kb() {
+    local dump="$1" gw="$2" value
+    value="$(t120_listener_hcm "${dump}" "${gw}" | jq -r '.max_request_headers_kb // "none"' 2>/dev/null)"
+    printf '%s' "${value:-none}"
+}
+
+# The ordered list of the request header operations of a Gateway — one
+# word per operation, in the order the policy wrote them:
+#
+#   set:<name>      the header is overwritten
+#   add:<name>      the header is appended to
+#   absent:<name>   the header is written only if it is not there
+#   remove:<name>   the header is removed
+#   match:<prefix>  every header whose name starts with the prefix is
+#                   removed
+#
+# Usage: t120_request_mutations <config-dump> <gateway>
+t120_request_mutations() {
+    local dump="$1" gw="$2"
+    t120_listener_hcm "${dump}" "${gw}" | jq -r '
+        [ .early_header_mutation_extensions[]?
+          | .typed_config.mutations[]?
+          | if .remove? then "remove:" + .remove
+            elif .remove_on_match? then "match:" + (.remove_on_match.key_matcher.prefix // "")
+            elif .append.append_action == "OVERWRITE_IF_EXISTS_OR_ADD" then "set:" + .append.header.key
+            elif .append.append_action == "ADD_IF_ABSENT" then "absent:" + .append.header.key
+            else "add:" + .append.header.key
+            end ]
+        | join(" ")' 2>/dev/null
+}
+
+# The ordered list of the response header operations of a Gateway — the
+# same words as the request ones.
+#
+# Usage: t120_response_mutations <config-dump> <gateway>
+t120_response_mutations() {
+    local dump="$1" gw="$2"
+    t120_listener_hcm "${dump}" "${gw}" | jq -r '
+        [ .http_filters[]?
+          | select(.name == "envoy.filters.http.header_mutation")
+          | .typed_config.mutations.response_mutations[]?
+          | if .remove? then "remove:" + .remove
+            elif .append.append_action == "OVERWRITE_IF_EXISTS_OR_ADD" then "set:" + .append.header.key
+            else "add:" + .append.header.key
+            end ]
+        | join(" ")' 2>/dev/null
+}
+
+# The ordered header operations of a ClientTrafficPolicy and the limit
+# of the request headers.
+#
+# v1.10 added an ordered list of header operations to the header
+# settings of a listener:
+#
+#   ClientTrafficPolicy.spec.headers.earlyRequestHeaders.mutations
+#   ClientTrafficPolicy.spec.headers.lateResponseHeaders.mutations
+#
+# The list is applied in the order it is written in, so a header can be
+# written, appended to, removed and written again — every step in the
+# order the policy says. The flat fields (set, add, addIfAbsent,
+# remove, removeOnMatch) are applied after the list, and only one
+# action per header name is allowed: a flat field on a header that the
+# list touches is dropped.
+#
+# The settings belong to a listener, not to a route, so this case has
+# a Gateway of its own — the same reason the header case (T74) has
+# one.
+case_client_traffic_policy_header_mutations() {
+    local url dump seq reset drop flat muts late headers big mid
+
+    url="$(gateway_service_url_for "${POC_MUTATIONS_GATEWAY}" "${POC_MUTATIONS_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+
+    # The ordered list of the request headers: "write A" and then
+    # "append B" — the backend has to see both, in that order; and
+    # "remove" and then "write C" — the value the client sent has to
+    # be gone; and "remove every header that starts with x-drop".
+    gw_request "${url}/mutations" \
+        -H "x-seq: original" -H "x-reset: original" -H "x-drop: gone" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for the request with the headers, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    seq="$(t120_field "${REQ_BODY}" seq)"
+    reset="$(t120_field "${REQ_BODY}" reset)"
+    drop="$(t120_field "${REQ_BODY}" drop)"
+    flat="$(t120_field "${REQ_BODY}" flat)"
+    echo "the backend saw: ${REQ_BODY}"
+    if [ "${seq}" != "A, B" ]; then
+        echo "expected the backend to see the header as \"A, B\", got \"${seq}\""
+        return 1
+    fi
+    if [ "${reset}" != "C" ]; then
+        echo "expected the backend to see the reset header as \"C\", got \"${reset}\""
+        return 1
+    fi
+    if [ -n "${drop}" ]; then
+        echo "the header that had to be removed is still there: \"${drop}\""
+        return 1
+    fi
+    # The flat field on a header that no operation of the list touches
+    # reaches the backend — the flat fields are not dead.
+    if [ "${flat}" != "F" ]; then
+        echo "expected the flat header to reach the backend as \"F\", got \"${flat}\""
+        return 1
+    fi
+
+    # The late response headers: the list is applied there too, and
+    # the client sees both values of the header.
+    headers="$(gw_response_headers "${url}/mutations")"
+    echo "the response headers of the request:"
+    printf '%s\n' "${headers}" | grep -iE '^x-late' | sed 's/^/  /'
+    if ! grep -qiE "^x-late:[[:space:]]*L[[:space:]]*$" <<<"${headers}"; then
+        echo "the response header is not \"L\": ${headers}"
+        return 1
+    fi
+    if ! grep -qiE "^x-late:[[:space:]]*M[[:space:]]*$" <<<"${headers}"; then
+        echo "the response header is not \"M\" as well: ${headers}"
+        return 1
+    fi
+
+    # The limit of the request headers: 1 KiB on this listener, and
+    # the default is 60 KiB. A request with more than the limit is
+    # answered with 431 (not 400 and not 413).
+    big="$(printf '%2048s' '' | tr ' ' 'x')"
+    gw_request "${url}/mutations" -H "x-poc-big: ${big}" || true
+    if [ "${REQ_CODE}" != "431" ]; then
+        echo "expected 431 for 2 KiB of request headers, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    mid="$(printf '%512s' '' | tr ' ' 'x')"
+    gw_request "${url}/mutations" -H "x-poc-mid: ${mid}" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 for 512 bytes of request headers, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+
+    # The configuration of the listener: the limit, the order of the
+    # operations and the late response headers.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_MUTATIONS_GATEWAY}")" || {
+        echo "no config dump for ${POC_MUTATIONS_GATEWAY}"
+        return 1
+    }
+    if [ "$(t120_max_request_headers_kb "${dump}" "${POC_MUTATIONS_GATEWAY}")" != "1" ]; then
+        echo "the listener does not carry the limit of 1 KiB: $(t120_max_request_headers_kb "${dump}" "${POC_MUTATIONS_GATEWAY}")"
+        return 1
+    fi
+    # The order of the operations, and the flat field on the header
+    # that the list touches: it is not there — it was dropped.
+    muts="$(t120_request_mutations "${dump}" "${POC_MUTATIONS_GATEWAY}")"
+    if [ "${muts}" != "set:x-seq add:x-seq remove:x-reset set:x-reset match:x-drop add:x-flat" ]; then
+        echo "the request operations are not the ones of the policy, in the order of the policy: ${muts}"
+        return 1
+    fi
+    late="$(t120_response_mutations "${dump}" "${POC_MUTATIONS_GATEWAY}")"
+    if [ "${late}" != "set:x-late add:x-late" ]; then
+        echo "the response operations are not the ones of the policy, in the order of the policy: ${late}"
+        return 1
+    fi
+
+    echo "the operations are applied in the order of the policy, the flat field on an untouched header is kept and the one on a touched header is dropped, and the limit of the headers is 1 KiB"
+}
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -10067,6 +10282,7 @@ validate() {
     run_case "T115 the order of the rules of a route (preserveRouteOrder)" case_preserve_route_order
     run_case "T116 the GRPC health check (the third probe type)" case_active_health_check_grpc
     run_case "T119 the upstream connection parameters (http1, http2, dns, compressor)" case_backend_traffic_policy_upstream_params
+    run_case "T120 the ordered header mutations and the request header limit" case_client_traffic_policy_header_mutations
     run_case "T122 the protocol of the probe and its connection (BackendTrafficPolicy)" case_health_check_protocol_and_connection
 
     echo

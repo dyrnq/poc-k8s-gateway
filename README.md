@@ -252,6 +252,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T115 | the order of the rules of a route (preserveRouteOrder) | 规则的**顺序**：Envoy Gateway 默认按"匹配条件多少"给规则排序（路径类型 → 路径长度 → 头 → cookie → 查询参数），所以**带头的规则必须写在前面**才轮得到；`EnvoyProxy.spec.preserveRouteOrder: true` 把排序关掉，规则按**写下来的顺序**检查。同样的两条规则放在两个网关上：默认的那个**带头的规则先被检查**（带 `x-canary: true` 的请求到新后端），开了设置的那个**兜底规则先被检查**（同一个请求到旧后端）。config_dump 里两条 `/order` 路由的**相对位置**正好相反 |
 | T116 | the GRPC health check (the third probe type) | 第三种探针（`healthCheck.active.type: GRPC`）：探针说的是 gRPC 的健康协议（`grpc.health.v1.Health/Check`），后端答 SERVING 或 NOT_SERVING。config_dump 里是 `grpc_health_check`，**不是** `http_health_check`。**阈值还是不算**：后端答一次 NOT_SERVING 主机就出池（策略写的 `unhealthyThreshold: 3` 没用），**恢复的阈值照算**（连续 3 次 SERVING 才回池）—— GRPC 探针没有 `retriableStatuses` 这个字段，想让阈值算数都没有办法。后端是 Go 写的：一个端口同时说 h2c HTTP 和 gRPC 健康服务，按 content-type 分流；它用 HTTP 请求换自己的答复（`/control/break`、`/control/heal`），地址不变、计数器不清零 |
 | T119 | the upstream connection parameters (http1, http2, dns, compressor) | `BackendTrafficPolicy.spec.http1/http2/dns/compressor` 四件事：**协议不归策略管** —— `http1: {}` 落在说 h2c 的后端上，上游**还是** HTTP/2（后端报 `HTTP/2.0`），`http2` 落在说 HTTP/1.1 的后端上**整块被丢掉**（cluster 里只剩 `http_protocol_options: {}`）；同名协议的设置才有效（`http1.enableTrailers` → `enable_trailers: true`，`http2.maxConcurrentStreams: 42` → `max_concurrent_streams: 42`）。**dns** 三项都不是默认值（`90s` / `ALL` / `respectDnsTtl: false` **不出现**；默认是 `30s` / `V4_PREFERRED` / `true`）。**compressor**：`minContentLength` 落在**整个 listener** 的压缩过滤器里（路由自己的 per-route 配置是空的），所以一个 listener 上两个策略的两个阈值**只能活一个**，输的那个路由的阈值**被忽略**（两条路由对同一个 80 字节的答复行为一致）；没有压缩策略的路由**永远**不被压缩 |
+| T120 | the ordered header operations and the limit of the request headers | `ClientTrafficPolicy.spec.headers.{earlyRequestHeaders,lateResponseHeaders}.mutations` 是 v1.10 新增的**有序**操作列表：先 `write` A 再 `write` B（追加）→ 后端看到 `A,B`；先 `remove` 再 `write` C → 后端看到 `C`（客户端发的值没了）。扁平的 `set/add/addIfAbsent/remove/removeOnMatch` 在列表**之后**生效，但**一个头只能有一个动作** —— 列表碰过的头（`x-seq`），扁平的 `add` 被**丢掉**（策略仍然 `Accepted=True`，没人报错）；列表没碰过的头（`x-flat`），扁平的 `add` 照常生效。请求头的操作落在 **listener** 上（HCM 的 `early_header_mutation_extensions`），响应的落在 `envoy.filters.http.header_mutation` 过滤器里（`response_mutations`）。`maxRequestHeaderLimit: 1Ki` → config_dump 里是 `max_request_headers_kb: 1`，超了是 **431**（实测一个 930 字节的头就超了，一个 920 字节的还在限额之内） |
 | T122 | the protocol of the probe and its connection (BackendTrafficPolicy) | 探针的**两个新旋钮**（都是 v1.10 才有的）：`healthCheck.active.http.protocol`（探针用哪种 HTTP 版本 —— 默认 `Auto`，**跟着后端走**：h2c 后端 → HTTP/2，别的 → HTTP/1.1；`HTTP1`/`HTTP2` 钉死）和 `healthCheck.active.disableConnectionReuse`（每次探针都开自己的连接）。后端会**说出来**：h2c 端口收到不是 h2c 的请求回 `400 Expected h2c request`，所以探针用哪种协议不是猜的。config_dump 里 `codec_client_type` **只有 HTTP/2 才写**（HTTP/1.1 的探针没这个字段，dump 分不出"钉死的 HTTP1"和"后端算出来的 HTTP1"）。连接复用的计数器是 `cluster.X.http2.nghttp2_upstream_connections`（**不是** `upstream_cx_total` —— 探针不走集群的连接池） |
 
 ---
@@ -1277,6 +1278,65 @@ threshold will not be compressed"），没说它其实是 listener 的。
 对照组还说了另一件事：**没有压缩策略的路由永远不会被压缩**，答复多大都不会 ——
 同样的 nginx 后端、同样的 150 字节答复，`/u-dns-plain` 没有 `content-encoding`，
 而两条带压缩策略的路由有。
+
+### 请求头的有序操作：一个头只能有一个动作，扁平的字段会被丢掉
+
+v1.10 给 listener 的请求头设置加了一个**有序列表**：
+
+```yaml
+headers:
+  earlyRequestHeaders:
+    mutations:
+      - write: {action: Set, header: {name: x-seq, value: A}}
+      - write: {action: Add, header: {name: x-seq, value: B}}
+      - remove: x-reset
+      - write: {action: Set, header: {name: x-reset, value: C}}
+      - removeOnMatch: {type: Prefix, value: x-drop}
+  lateResponseHeaders:
+    mutations:
+      - write: {action: Set, header: {name: x-late, value: L}}
+      - write: {action: Add, header: {name: x-late, value: M}}
+```
+
+用例（T120）量三件事：**顺序**、**列表和扁平字段的关系**、**请求头上限**。
+
+**顺序是真的**。后端（一个 nginx，把请求头照抄回来）看到的是 `seq=A, B` ——
+"先写 A 再追加 B"，两个值都在，顺序也对；`x-reset` 是"先删再写"，后端看到 `C`，
+客户端发来的值没了；`removeOnMatch` 匹配的 `x-drop` 干脆不见了。响应那边一样：
+客户端看到**两个** `x-late` 头，一个 `L` 一个 `M`。
+
+**扁平的字段在列表之后，但碰了同一个头的那个动作会被丢掉。** API 文档
+（[HeaderSettings](https://gateway.envoyproxy.io/v1.10/api/extension_types/)）
+说 "Mutations are always applied FIRST, in list order. The Set, Add, AddIfAbsent,
+Remove and RemoveOnMatch fields below are then applied after the mutations" ——
+实测**不完全是**。清单里的策略同时写了扁平的 `add`：
+
+- `add: {name: x-flat, value: F}` —— 列表没碰过 `x-flat` → 后端看到 `flat=F`，
+  扁平的字段**有效**；
+- `add: {name: x-seq, value: D}` —— 列表碰过 `x-seq` → 后端**没有**看到 `D`，
+  config_dump 里也**没有**这一条。
+
+config_dump 里那个 listener 的有序列表一共六条：
+
+```
+set:x-seq add:x-seq remove:x-reset set:x-reset match:x-drop add:x-flat
+```
+
+前五条是清单里的五条，第六条是扁平的 `x-flat`；扁平的 `x-seq` 不在里面。**一个
+头只能有一个动作**，列表优先，扁平的字段让位 —— 而且**没有人报错**：策略的
+`Accepted` 还是 `True`。（响应那边也一样：给 `x-late` 再加一个扁平的 `set`，那个
+动作也没有落地。）
+
+**请求头上限**。`maxRequestHeaderLimit: 1Ki` 落在 HCM 的
+`max_request_headers_kb: 1`（默认 60 KiB）。超了是 **431**（不是 400，也不是
+413）：一个 930 字节的头就被拒了，一个 920 字节的还在限额之内 —— 限额算的是
+**整个请求头**，请求自己带的 host、user-agent 这些也要算进去。
+
+**这些设置是 listener 的，不是路由的。** 请求头的操作落在 HCM 的
+`early_header_mutation_extensions`（listener 级，路由之前），响应的落在
+`envoy.filters.http.header_mutation` 这个过滤器的 `response_mutations` 里；路由
+自己的 `request_headers_to_add` 和 `typed_per_filter_config` 都是空的。所以换一条
+路由换不掉这些操作 —— 换 listener 才行。
 
 ### 被动健康检查、熔断阈值与重试的细节
 
