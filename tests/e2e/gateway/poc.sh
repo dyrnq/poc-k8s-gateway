@@ -1534,6 +1534,7 @@ wait_for_workloads() {
         deployment/echo-w1 deployment/echo-w2 \
         deployment/echo-order-plain deployment/echo-order-canary \
         deployment/grpc-health \
+        deployment/echo-upstream deployment/echo-h2c-upstream deployment/echo-seq \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -2108,6 +2109,19 @@ setup() {
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-noreuse" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-auto-ws" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-hc-proto-http2-ws" 180 || return 1
+
+    # The upstream connection parameters: nine routes on the main
+    # gateway, one backend, one policy each.
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-http1" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-http1-plain" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-http1-opts" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-http2" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-http2-force" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-dns" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-dns-plain" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-compress" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-upstream-compress-big" 180 || return 1
+
 
     # The UDP route has a Gateway of its own — a proxy that speaks UDP
     # needs a fleet of its own.
@@ -9581,6 +9595,352 @@ hc_proto_delta() {
 #   run_case "T122 the protocol of the probe and its connection (BackendTrafficPolicy)" case_health_check_protocol_and_connection
 
 # ---------------------------------------------------------------------------
+# The upstream connection parameters of a BackendTrafficPolicy
+# ---------------------------------------------------------------------------
+
+# The cluster of one of the routes of the upstream parameters case.
+#
+# The name of a cluster follows the route it belongs to:
+# "httproute/<namespace>/<route>/rule/<index>".
+#
+# Usage: t119_cluster <config-dump> <route-name>
+t119_cluster() {
+    local dump="$1" route="$2"
+    printf '%s' "${dump}" | jq -c --arg c "httproute/${POC_NAMESPACE}/${route}/rule/0" '
+        [ .. | objects
+          | select(.["@type"]? == "type.googleapis.com/envoy.config.cluster.v3.Cluster")
+          | select(.name? == $c) ] | .[0] // empty' 2>/dev/null
+}
+
+# A field of the cluster of one of the routes of the upstream
+# parameters case. A field that is not there reads "none".
+#
+# Usage: t119_cluster_field <config-dump> <route-name> <jq-path>
+t119_cluster_field() {
+    local dump="$1" route="$2" path="$3" value
+    value="$(t119_cluster "${dump}" "${route}" |
+        jq -r "${path} | if . == null then \"none\" else tostring end" 2>/dev/null)"
+    printf '%s' "${value:-none}"
+}
+
+# The threshold of the compressor filter of the listener.
+#
+# Envoy Gateway writes the compressor filter once for the whole
+# listener, so this is the threshold of the *listener* — not of a
+# route. A listener without a compressor has no such filter, and the
+# threshold reads "none".
+#
+# Usage: t119_compressor_threshold <config-dump>
+t119_compressor_threshold() {
+    printf '%s' "$1" | jq -r '
+        [ .configs[] | select(.["@type"]? | test("ListenersConfigDump"))
+          | .dynamic_listeners[] | .active_state.listener.default_filter_chain.filters[]?
+          | .typed_config.http_filters[]?
+          | select(.typed_config?["@type"]? == "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor")
+          | .typed_config.response_direction_config.common_config.min_content_length ]
+        | .[0] // "none"' 2>/dev/null
+}
+
+# The compressor settings of one route — the per-route config of the
+# filter. An empty one reads "{}".
+#
+# Usage: t119_route_compressor <config-dump> <route-name>
+t119_route_compressor() {
+    local dump="$1" route="$2"
+    printf '%s' "${dump}" | jq -r --arg r "${route}" '
+        [ .. | objects
+          | select(.name? | type == "string" and contains($r))
+          | .route?.typed_per_filter_config?["envoy.filters.http.compressor.gzip"]?
+          | .overrides?.response_direction_config? ]
+        | map(select(. != null)) | .[0] // "{}"' 2>/dev/null
+}
+
+# The path that makes the answer of the nginx backend of the case
+# exactly <size> bytes long. The answer is "len=" + the path + a
+# newline, so the path has to be <size> - 5 characters long.
+#
+# The prefix is followed by a slash: a `PathPrefix` of the Gateway API
+# matches on the element boundaries, so "/u-compress" does not match
+# "/u-compressabc" — only "/u-compress/" and what follows it.
+#
+# Usage: t119_path <path-prefix> <size>
+t119_path() {
+    local prefix="$1" size="$2" len
+    len=$(( size - 6 - ${#prefix} ))
+    printf '%s/%*s' "${prefix}" "${len}" '' | tr ' ' 'a'
+}
+
+# The upstream connection parameters of a BackendTrafficPolicy.
+#
+# Four settings of the policy end up in the cluster of the route:
+# `http1` and `http2` (the settings of the upstream connection),
+# `dns` (the resolver of the name of an FQDN backend) and
+# `compressor` (the compressor of the response).
+#
+# The measurement says two things the API reference does not promise:
+#
+#   * the policy does **not** choose the protocol of the upstream
+#     connection — the backendRef does. The `http1`/`http2` blocks
+#     carry the settings of the protocol that was chosen anyway, and a
+#     block that names the other protocol is dropped without a word.
+#   * the threshold of the compressor (`minContentLength`) is a setting
+#     of the *listener*, not of the route. Two policies with two
+#     thresholds on one listener cannot both be in force, and the route
+#     whose threshold lost behaves as if its policy had no threshold.
+#
+# The evidence is the cluster in the config dump and the protocol the
+# backend reports in its answer.
+case_backend_traffic_policy_upstream_params() {
+    local url dump policy headers path value a b threshold
+    local proto='.typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".explicit_http_config'
+
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+
+    # A policy that was not accepted never reaches the data plane: the
+    # routes would then behave the same for a reason that has nothing
+    # to do with the settings under test.
+    for policy in eg-poc-upstream-http1 eg-poc-upstream-http1-opts \
+        eg-poc-upstream-http2 eg-poc-upstream-http2-force \
+        eg-poc-upstream-dns eg-poc-upstream-compress \
+        eg-poc-upstream-compress-big; do
+        if [ "$(backend_traffic_policy_accepted "${policy}" status)" != "True" ]; then
+            echo "the policy ${policy} was not accepted: $(backend_traffic_policy_accepted "${policy}" reason) — $(backend_traffic_policy_accepted "${policy}" message)"
+            return 1
+        fi
+    done
+
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_GATEWAY}"
+        return 1
+    }
+
+    # 1. `http1` on a backend that speaks h2c.
+    #
+    # The policy says HTTP/1.1, the Service says h2c. The upstream
+    # stays HTTP/2: the backend reports the protocol it saw, and the
+    # cluster of the route still holds the options of HTTP/2.
+    gw_request "${url}/u-http1" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the h2c backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "HTTP/2.0" <<<"${REQ_BODY}"; then
+        echo "the upstream did not speak HTTP/2 — the policy asked for HTTP/1.1: ${REQ_BODY}"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-http1 "${proto}.http_protocol_options")"
+    if [ "${value}" != "none" ]; then
+        echo "the cluster of the http1 route holds the options of HTTP/1 (${value})"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-http1 "${proto}.http2_protocol_options")"
+    if [ "${value}" = "none" ]; then
+        echo "the cluster of the http1 route has no options of HTTP/2 — the upstream is not HTTP/2"
+        return 1
+    fi
+    echo "http1: {} on an h2c backend: the upstream stayed HTTP/2"
+
+    # The control: the same backend, without a policy. Without it the
+    # line above could be the answer of the backend and not of the
+    # policy.
+    gw_request "${url}/u-http1-plain" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the h2c backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "HTTP/2.0" <<<"${REQ_BODY}"; then
+        echo "the control route did not speak HTTP/2: ${REQ_BODY}"
+        return 1
+    fi
+
+    # 2. The `http1` block *is* translated — when the protocol of the
+    # upstream is HTTP/1.1 anyway.
+    #
+    # The backend of this route says HTTP/1.1 (`appProtocol:
+    # kubernetes.io/ws`), and the setting of the policy (the trailers
+    # of the response are passed on) shows up in the cluster.
+    gw_request "${url}/u-http1-opts" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the HTTP/1.1 backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "HTTP/1.1" <<<"${REQ_BODY}"; then
+        echo "the upstream did not speak HTTP/1.1: ${REQ_BODY}"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-http1-opts "${proto}.http_protocol_options.enable_trailers")"
+    if [ "${value}" != "true" ]; then
+        echo "the setting of HTTP/1 did not reach the cluster (enable_trailers=${value})"
+        return 1
+    fi
+    echo "http1: {enableTrailers: true} on an HTTP/1.1 backend: the setting reached the cluster"
+
+    # 3. `http2` on a backend that speaks h2c: the settings arrive.
+    gw_request "${url}/u-http2" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the h2c backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "HTTP/2.0" <<<"${REQ_BODY}"; then
+        echo "the upstream did not speak HTTP/2: ${REQ_BODY}"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-http2 "${proto}.http2_protocol_options.max_concurrent_streams")"
+    if [ "${value}" != "42" ]; then
+        echo "the cluster holds max_concurrent_streams=${value}, expected 42"
+        return 1
+    fi
+    echo "http2: {maxConcurrentStreams: 42} on an h2c backend: the setting reached the cluster"
+
+    # 4. `http2` on a backend that speaks HTTP/1.1: the block is
+    # dropped — the upstream stays HTTP/1.1 and the settings are gone.
+    gw_request "${url}/u-http2-force" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the HTTP/1.1 backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if ! grep -q "HTTP/1.1" <<<"${REQ_BODY}"; then
+        echo "the upstream did not speak HTTP/1.1: ${REQ_BODY}"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-http2-force "${proto}.http2_protocol_options.max_concurrent_streams")"
+    if [ "${value}" != "none" ]; then
+        echo "the cluster holds max_concurrent_streams=${value}, expected the block to be dropped"
+        return 1
+    fi
+    echo "http2: {maxConcurrentStreams: 7} on an HTTP/1.1 backend: the block was dropped"
+
+    # 5. `dns`: the resolver of the name of an FQDN backend.
+    #
+    # The three settings are all not the default: the defaults are 30s,
+    # true and V4_PREFERRED, and a setting that equals the default
+    # would prove nothing.
+    gw_request "${url}/u-dns" || true
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "expected 200 from the FQDN backend, got ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-dns '.cluster_type.typed_config.dns_refresh_rate')"
+    if [ "${value}" != "90s" ]; then
+        echo "the cluster refreshes the name every ${value}, expected 90s"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-dns '.cluster_type.typed_config.dns_lookup_family')"
+    if [ "${value}" != "ALL" ]; then
+        echo "the cluster resolves with ${value}, expected ALL"
+        return 1
+    fi
+    # `respectDnsTtl: false` is the default of the protobuf, so it is
+    # not written at all — the control writes it out as true.
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-dns '.cluster_type.typed_config.respect_dns_ttl')"
+    if [ "${value}" != "none" ]; then
+        echo "the cluster respects the TTL of the name (${value}), expected it not to"
+        return 1
+    fi
+    # The control: the same backend without a policy.
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-dns-plain '.cluster_type.typed_config.dns_refresh_rate')"
+    if [ "${value}" != "30s" ]; then
+        echo "the control cluster refreshes the name every ${value}, expected 30s"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-dns-plain '.cluster_type.typed_config.dns_lookup_family')"
+    if [ "${value}" != "V4_PREFERRED" ]; then
+        echo "the control cluster resolves with ${value}, expected V4_PREFERRED"
+        return 1
+    fi
+    value="$(t119_cluster_field "${dump}" eg-poc-upstream-dns-plain '.cluster_type.typed_config.respect_dns_ttl')"
+    if [ "${value}" != "true" ]; then
+        echo "the control cluster respects the TTL of the name (${value}), expected true"
+        return 1
+    fi
+    echo "dns: 90s, ALL and no TTL — against the defaults 30s, V4_PREFERRED and the TTL"
+
+    # 6. `compressor`: the threshold of the policy.
+    #
+    # The compressor filter of Envoy is *one* filter for the whole
+    # listener, and the threshold of the policy lands in it. Two
+    # policies with two thresholds on one listener therefore cannot
+    # both be in force — and the route whose threshold lost behaves as
+    # if its policy had no threshold at all.
+    #
+    # The two thresholds of the case are 60 and 100 bytes. Which one
+    # is in force depends on the order the two policies were written
+    # in, so the case does not ask for a specific one: it asks that
+    # the listener holds *one* of them, that both routes behave the
+    # same, and that the behaviour contradicts one of the two
+    # policies.
+    value="$(t119_compressor_threshold "${dump}")"
+    threshold="${value}"
+    echo "the threshold of the listener: ${threshold}"
+    if [ "${threshold}" != "60" ] && [ "${threshold}" != "100" ]; then
+        echo "the listener holds a threshold of ${threshold}, expected one of the two of the policies (60, 100)"
+        return 1
+    fi
+    # The per-route config of the two routes: neither of them carries
+    # a threshold of its own — the threshold is the listener's.
+    for route in eg-poc-upstream-compress eg-poc-upstream-compress-big; do
+        value="$(t119_route_compressor "${dump}" "${route}")"
+        if [ "${value}" != "{}" ]; then
+            echo "the route ${route} carries a threshold of its own: ${value}"
+            return 1
+        fi
+    done
+
+    # An answer below both thresholds: not compressed on either route.
+    for route in u-compress u-compress-big; do
+        path="$(t119_path "/${route}" 40)"
+        headers="$(gw_response_headers "${url}${path}" -H 'Accept-Encoding: gzip')"
+        if grep -qi "^content-encoding: gzip" <<<"${headers}"; then
+            echo "the 40 byte answer of ${path} was compressed"
+            return 1
+        fi
+    done
+
+    # An answer above both thresholds: compressed on both routes.
+    for route in u-compress u-compress-big; do
+        path="$(t119_path "/${route}" 150)"
+        headers="$(gw_response_headers "${url}${path}" -H 'Accept-Encoding: gzip')"
+        if ! grep -qi "^content-encoding: gzip" <<<"${headers}"; then
+            echo "the 150 byte answer of ${path} was not compressed"
+            return 1
+        fi
+    done
+
+    # An answer between the two thresholds: the same on both routes.
+    #
+    # If the listener holds 100, the route whose policy says 60 does
+    # not compress an answer of 80 bytes — its own threshold is gone.
+    # If the listener holds 60, the route whose policy says 100 does
+    # compress it — that threshold is gone. Either way one of the two
+    # policies is not in force.
+    a="$(gw_response_headers "${url}$(t119_path "/u-compress" 80)" -H 'Accept-Encoding: gzip')"
+    b="$(gw_response_headers "${url}$(t119_path "/u-compress-big" 80)" -H 'Accept-Encoding: gzip')"
+    if grep -qi "^content-encoding: gzip" <<<"${a}" && ! grep -qi "^content-encoding: gzip" <<<"${b}"; then
+        echo "the two routes answered the 80 byte answer differently — the threshold is not the listener's"
+        return 1
+    fi
+    if ! grep -qi "^content-encoding: gzip" <<<"${a}" && grep -qi "^content-encoding: gzip" <<<"${b}"; then
+        echo "the two routes answered the 80 byte answer differently — the threshold is not the listener's"
+        return 1
+    fi
+    if grep -qi "^content-encoding: gzip" <<<"${a}"; then
+        echo "the 80 byte answer is compressed on both routes — the threshold of 100 is not in force"
+    else
+        echo "the 80 byte answer is not compressed on either route — the threshold of 60 is not in force"
+    fi
+
+    # The compressor is a setting of the route: a route without a
+    # compressor policy is never compressed, however big its answer.
+    path="$(t119_path "/u-dns-plain" 150)"
+    headers="$(gw_response_headers "${url}${path}" -H 'Accept-Encoding: gzip')"
+    if grep -qi "^content-encoding: gzip" <<<"${headers}"; then
+        echo "the 150 byte answer of ${path} was compressed — the route has no compressor policy"
+        return 1
+    fi
+    echo "compressor: the threshold is the listener's (${threshold}), and a route without a policy is never compressed"
+}
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -9706,6 +10066,7 @@ validate() {
     run_case "T114 the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend)" case_weight_boundaries
     run_case "T115 the order of the rules of a route (preserveRouteOrder)" case_preserve_route_order
     run_case "T116 the GRPC health check (the third probe type)" case_active_health_check_grpc
+    run_case "T119 the upstream connection parameters (http1, http2, dns, compressor)" case_backend_traffic_policy_upstream_params
     run_case "T122 the protocol of the probe and its connection (BackendTrafficPolicy)" case_health_check_protocol_and_connection
 
     echo

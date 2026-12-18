@@ -1,0 +1,521 @@
+# Upstream connection parameters — `BackendTrafficPolicy.spec.http1`,
+# `.http2`, `.dns` and `.compressor`.
+#
+# The protocol towards the backend (T89 `useClientProtocol`, T104
+# `appProtocols`) and the compression of the response (T59) are
+# already in the matrix. What is left of the *upstream connection* is
+# the four settings that Envoy Gateway hands down to the cluster:
+#
+#   http1      the settings of HTTP/1 on the upstream connection
+#              (`enableTrailers`, `preserveHeaderCase`).
+#   http2      the settings of HTTP/2 on the upstream connection
+#              (`maxConcurrentStreams`, the window sizes, the keepalive
+#              PINGs).
+#   dns        how the name of an FQDN backend is resolved:
+#              `dnsRefreshRate`, `respectDnsTtl` and `lookupFamily`.
+#   compressor the compressor of the response, with its own tuning
+#              (`minContentLength` — a response shorter than that is
+#              **not** compressed).
+#
+# Each setting hangs on a policy, and a policy hangs on one target —
+# so every sub-case is a route of its own with a policy of its own.
+# The routes live on the main Gateway: the settings are a property of
+# the *cluster*, and a cluster belongs to a route.
+#
+# Two backends:
+#
+#   echo-h2c-upstream  the conformance echo image on its h2c port
+#                     (3001). It answers a request that is not h2c
+#                     with "400 Expected h2c request" — and it says
+#                     in its answer which protocol it saw.
+#   echo-ws-upstream   the same image on its plain HTTP port (3000),
+#                     behind a Service that says `appProtocol:
+#                     kubernetes.io/ws` — that is HTTP/1.1.
+#   echo-upstream      a plain nginx that answers with the path it
+#                     got. The length of the answer is therefore the
+#                     length of the path, which is what makes the
+#                     compressor threshold measurable: a short path
+#                     gives an answer below the threshold, a long
+#                     path one above it.
+#
+# The compressor sub-case brings **two** routes with two thresholds
+# (60 and 100 bytes). The compressor filter of Envoy is one filter for
+# the whole listener, so the two thresholds of the two policies have
+# to end up in the same place — and only one of them can be in force.
+# The case asks which one, and what happens to the route whose
+# threshold lost.
+#
+# The DNS case needs a name to resolve: the FQDN endpoint of a
+# Backend CRD (the cluster is a STRICT_DNS one, the only kind that
+# has a `dns_lookup_family` at all).
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-upstream-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+
+        location / {
+            default_type text/plain;
+            # The answer is as long as the path: "len=" + the path +
+            # a newline. The compressor threshold is measured against
+            # the size of the answer, so the size has to be
+            # controllable from the outside — the path is the only
+            # thing the test controls.
+            return 200 "len=$request_uri\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-upstream
+  namespace: eg-poc
+  labels:
+    app: echo-upstream
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-upstream
+  template:
+    metadata:
+      labels:
+        app: echo-upstream
+    spec:
+      volumes:
+        - name: config
+          configMap:
+            name: echo-upstream-config
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-upstream
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-upstream
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# The backend of the HTTP/1.1 and HTTP/2 sub-cases: the conformance
+# echo image, which speaks h2c on port 3001 and answers a request
+# that is not h2c with "400 Expected h2c request".
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-h2c-upstream
+  namespace: eg-poc
+  labels:
+    app: echo-h2c-upstream
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-h2c-upstream
+  template:
+    metadata:
+      labels:
+        app: echo-h2c-upstream
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: h2c
+              containerPort: 3001
+          readinessProbe:
+            tcpSocket:
+              port: 3001
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-h2c-upstream
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-h2c-upstream
+  ports:
+    - name: h2c
+      port: 3001
+      targetPort: 3001
+      # What tells Envoy Gateway that this backend speaks HTTP/2
+      # cleartext — the default of the upstream connection.
+      appProtocol: kubernetes.io/h2c
+---
+# The same echo image, but on its plain HTTP port — and the Service
+# says so with an `appProtocol` that means HTTP/1.1.
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-ws-upstream
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-h2c-upstream
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+      # "ws" means HTTP/1.1 — the upstream connection of this backend
+      # is HTTP/1.1 unless something says otherwise.
+      appProtocol: kubernetes.io/ws
+---
+# The name the DNS sub-case resolves: the Service of the nginx above,
+# by its name inside the cluster.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-upstream-dns
+  namespace: eg-poc
+spec:
+  endpoints:
+    - fqdn:
+        hostname: echo-upstream.eg-poc.svc.cluster.local
+        port: 8080
+---
+# The upstream speaks HTTP/1.1 — the backendRef asks for h2c, the
+# policy says otherwise.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-http1
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-http1
+      backendRefs:
+        - name: echo-h2c-upstream
+          port: 3001
+---
+# The same backend, without a policy: the upstream speaks h2c, as the
+# Service asks it to. This is the control of the case above.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-http1-plain
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-http1-plain
+      backendRefs:
+        - name: echo-h2c-upstream
+          port: 3001
+---
+# The settings of HTTP/1 on a backend whose upstream connection is
+# HTTP/1.1 anyway: they have to show up in the cluster.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-http1-opts
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-http1-opts
+      backendRefs:
+        - name: echo-ws-upstream
+          port: 3000
+---
+# The upstream speaks HTTP/2, with the settings of the policy.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-http2
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-http2
+      backendRefs:
+        - name: echo-h2c-upstream
+          port: 3001
+---
+# The upstream speaks HTTP/2 — the backendRef asks for HTTP/1.1.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-http2-force
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-http2-force
+      backendRefs:
+        - name: echo-ws-upstream
+          port: 3000
+---
+# The name of the backend is resolved with the settings of the policy.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-dns
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-dns
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-upstream-dns
+---
+# The same backend, without a policy: the defaults of the resolver.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-dns-plain
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-dns-plain
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-upstream-dns
+---
+# The compressor with a threshold: an answer shorter than 60 bytes is
+# not compressed.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-compress
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-compress
+      backendRefs:
+        - name: echo-upstream
+          port: 8080
+---
+# A second compressor, with a threshold of its own (100 bytes). The
+# compressor filter of Envoy is one filter for the whole listener, so
+# two routes with two thresholds are a question the case has to
+# answer: whose threshold wins — and what happens to the route whose
+# threshold lost?
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-upstream-compress-big
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /u-compress-big
+      backendRefs:
+        - name: echo-upstream
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-upstream-http1
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-upstream-http1
+  # An empty object is enough to say "the upstream speaks HTTP/1.1".
+  http1: {}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-upstream-http1-opts
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-upstream-http1-opts
+  http1:
+    # A setting of HTTP/1 that has to show up in the cluster: the
+    # trailers of the response are passed on.
+    enableTrailers: true
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-upstream-http2
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-upstream-http2
+  http2:
+    # A number that is not the default (100): the config dump has to
+    # show it, otherwise "the settings arrived" is just a guess.
+    maxConcurrentStreams: 42
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-upstream-http2-force
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-upstream-http2-force
+  http2:
+    maxConcurrentStreams: 7
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-upstream-dns
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-upstream-dns
+  dns:
+    # Not the default of any of the three: the defaults are 30s, true
+    # and V4_PREFERRED, and a setting that equals the default proves
+    # nothing.
+    dnsRefreshRate: 90s
+    respectDnsTtl: false
+    lookupFamily: IPv4AndIPv6
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-upstream-compress
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-upstream-compress
+  compressor:
+    - type: Gzip
+      gzip: {}
+      # An answer shorter than 60 bytes is not compressed.
+      minContentLength: 60
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-upstream-compress-big
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-upstream-compress-big
+  compressor:
+    - type: Gzip
+      gzip: {}
+      # A threshold of its own: a bigger one than the route above.
+      minContentLength: 100

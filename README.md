@@ -251,6 +251,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T114 | the boundaries of the weight (90:10, 50:50, 100:0 and a rule without a backend) | 权重的**四个边界**：90:10 的普通分流、50:50 的对半分、100:0（份额是 0 的后端**根本不在 EDS 的 locality 里**），以及一条**只有一个 backendRef、而它的权重是 0** 的规则 —— 那不是"这条规则不分到流量"，而是"这条规则**没有后端**"：网关自己回 **500**，响应体是空的（不是 404，也不是 503） |
 | T115 | the order of the rules of a route (preserveRouteOrder) | 规则的**顺序**：Envoy Gateway 默认按"匹配条件多少"给规则排序（路径类型 → 路径长度 → 头 → cookie → 查询参数），所以**带头的规则必须写在前面**才轮得到；`EnvoyProxy.spec.preserveRouteOrder: true` 把排序关掉，规则按**写下来的顺序**检查。同样的两条规则放在两个网关上：默认的那个**带头的规则先被检查**（带 `x-canary: true` 的请求到新后端），开了设置的那个**兜底规则先被检查**（同一个请求到旧后端）。config_dump 里两条 `/order` 路由的**相对位置**正好相反 |
 | T116 | the GRPC health check (the third probe type) | 第三种探针（`healthCheck.active.type: GRPC`）：探针说的是 gRPC 的健康协议（`grpc.health.v1.Health/Check`），后端答 SERVING 或 NOT_SERVING。config_dump 里是 `grpc_health_check`，**不是** `http_health_check`。**阈值还是不算**：后端答一次 NOT_SERVING 主机就出池（策略写的 `unhealthyThreshold: 3` 没用），**恢复的阈值照算**（连续 3 次 SERVING 才回池）—— GRPC 探针没有 `retriableStatuses` 这个字段，想让阈值算数都没有办法。后端是 Go 写的：一个端口同时说 h2c HTTP 和 gRPC 健康服务，按 content-type 分流；它用 HTTP 请求换自己的答复（`/control/break`、`/control/heal`），地址不变、计数器不清零 |
+| T119 | the upstream connection parameters (http1, http2, dns, compressor) | `BackendTrafficPolicy.spec.http1/http2/dns/compressor` 四件事：**协议不归策略管** —— `http1: {}` 落在说 h2c 的后端上，上游**还是** HTTP/2（后端报 `HTTP/2.0`），`http2` 落在说 HTTP/1.1 的后端上**整块被丢掉**（cluster 里只剩 `http_protocol_options: {}`）；同名协议的设置才有效（`http1.enableTrailers` → `enable_trailers: true`，`http2.maxConcurrentStreams: 42` → `max_concurrent_streams: 42`）。**dns** 三项都不是默认值（`90s` / `ALL` / `respectDnsTtl: false` **不出现**；默认是 `30s` / `V4_PREFERRED` / `true`）。**compressor**：`minContentLength` 落在**整个 listener** 的压缩过滤器里（路由自己的 per-route 配置是空的），所以一个 listener 上两个策略的两个阈值**只能活一个**，输的那个路由的阈值**被忽略**（两条路由对同一个 80 字节的答复行为一致）；没有压缩策略的路由**永远**不被压缩 |
 | T122 | the protocol of the probe and its connection (BackendTrafficPolicy) | 探针的**两个新旋钮**（都是 v1.10 才有的）：`healthCheck.active.http.protocol`（探针用哪种 HTTP 版本 —— 默认 `Auto`，**跟着后端走**：h2c 后端 → HTTP/2，别的 → HTTP/1.1；`HTTP1`/`HTTP2` 钉死）和 `healthCheck.active.disableConnectionReuse`（每次探针都开自己的连接）。后端会**说出来**：h2c 端口收到不是 h2c 的请求回 `400 Expected h2c request`，所以探针用哪种协议不是猜的。config_dump 里 `codec_client_type` **只有 HTTP/2 才写**（HTTP/1.1 的探针没这个字段，dump 分不出"钉死的 HTTP1"和"后端算出来的 HTTP1"）。连接复用的计数器是 `cluster.X.http2.nghttp2_upstream_connections`（**不是** `upstream_cx_total` —— 探针不走集群的连接池） |
 
 ---
@@ -1190,6 +1191,92 @@ grep），两个数不会串。
 钉死的是**探针**的协议，流量照旧。路由的答复（200 还是 400）和健康检查的计数器
 要分开量：出池的主机照样接请求（T113），绿着的健康检查也可能配上一条全是 400 的
 路由（这里）。
+
+### 上游连接的四件事：协议不归策略管，压缩阈值归 listener 管
+
+`BackendTrafficPolicy` 里有四块是关于**上游连接**的：`http1`、`http2`、`dns` 和
+`compressor`。用例（T119）把它们拆开量 —— 一份策略只能挂一个目标，所以要量四件
+事就得有四条路由，每条路由一条策略。
+
+**协议不归策略管：后端说了算，策略只是"顺带"把设置带上了**。
+
+`http1: {}` 挂在说 h2c 的后端上（Service 端口写 `appProtocol:
+kubernetes.io/h2c`），上游**还是** HTTP/2：后端在答复里报 `HTTP/2.0`，cluster 里
+的也还是 HTTP/2 的选项：
+
+```json
+"explicit_http_config": {"http2_protocol_options": {"initial_stream_window_size": 65536, "initial_connection_window_size": 1048576}}
+```
+
+对照组是同一个后端、**没有**策略的那条路由 —— 一样是 HTTP/2，所以"没变"是策略
+没用，不是因为后端本来就这样。手册里 `http1` / `http2` 说的是"上游连接的设置"，
+没说是"选协议"；选协议的是 `useClientProtocol`（T89）和 `appProtocols`（T104）。
+
+反过来的方向：**块里同名协议**的设置是有效的。
+
+- `http1: {enableTrailers: true}` 挂在说 HTTP/1.1 的后端上（`appProtocol:
+  kubernetes.io/ws`）→ cluster 里是 `"http_protocol_options": {"enable_trailers":
+  true}`，后端报 `HTTP/1.1`。
+- `http2: {maxConcurrentStreams: 42}` 挂在 h2c 后端上 → `"max_concurrent_streams":
+  42`。
+- `http2: {maxConcurrentStreams: 7}` 挂在 HTTP/1.1 后端上 → **整块被丢掉**：
+  cluster 里只剩 `"http_protocol_options": {}`，没有 `max_concurrent_streams`，
+  后端报 `HTTP/1.1`。策略是 `Accepted=True`，**没有人报错**。
+
+**dns 的三项都不是默认值，所以都量得出来**。
+
+`dnsRefreshRate: 90s` / `respectDnsTtl: false` / `lookupFamily: IPv4AndIPv6` 写进
+cluster 的 STRICT_DNS 集群是：
+
+```json
+{"dns_refresh_rate": "90s", "dns_lookup_family": "ALL"}
+```
+
+`respectDnsTtl: false` **不出现** —— false 是 protobuf 的默认值，Envoy Gateway
+不写它。对照组（同一个 FQDN 后端、没有策略）是 `"dns_refresh_rate": "30s"`、
+`"respect_dns_ttl": true`、`"dns_lookup_family": "V4_PREFERRED"` —— 三个默认值
+都在。
+
+顺带一提：`lookupFamily: IPv4Preferred` **量不出任何东西** —— 它就是 Envoy Gateway
+的默认值（`V4_PREFERRED`）。要证明"这项设置到了数据面"，得挑一个**不是**默认值的
+写。
+
+**压缩器的阈值是整个 listener 的，不是路由的**。
+
+这是四件事里唯一一件"文档没写、实测才知道"的。Envoy 的压缩过滤器是 HCM 上的**一个**
+过滤器，整个 listener 共用；Envoy Gateway 把 `minContentLength` 写进了这个过滤器：
+
+```json
+"response_direction_config": {"common_config": {"min_content_length": 100}}
+```
+
+而**每条**带压缩策略的路由，per-route 配置是**空的**：
+
+```json
+"envoy.filters.http.compressor.gzip": {"overrides": {"response_direction_config": {}}}
+```
+
+阈值**不在路由里**，路由继承的是 listener 的那一份。手册
+（[Response Compression](https://gateway.envoyproxy.io/v1.10/tasks/traffic/response-compression/)）
+把 `minContentLength` 写成每份策略自己的设置（"Responses smaller than this
+threshold will not be compressed"），没说它其实是 listener 的。
+
+后果：一个 listener 上挂两份压缩策略、两个不同阈值（用例里是 60 和 100），**只能
+活一个**。实测 listener 上活下来的是 100，于是：
+
+| 答复大小 | `/u-compress`（策略说 60） | `/u-compress-big`（策略说 100） |
+|---|---|---|
+| 40 字节 | 不压缩 | 不压缩 |
+| 80 字节 | **不压缩**（策略说该压缩） | 不压缩 |
+| 150 字节 | 压缩 | 压缩 |
+
+两条路由对同一个 80 字节的答复**行为一致** —— 谁的阈值输了，那条路由就当自己的
+策略里没有阈值。哪一份赢取决于两个策略谁后写进去（用例里是后写的那个），API
+服务器不会说，策略的 `Accepted` 也是 `True`。
+
+对照组还说了另一件事：**没有压缩策略的路由永远不会被压缩**，答复多大都不会 ——
+同样的 nginx 后端、同样的 150 字节答复，`/u-dns-plain` 没有 `content-encoding`，
+而两条带压缩策略的路由有。
 
 ### 被动健康检查、熔断阈值与重试的细节
 
