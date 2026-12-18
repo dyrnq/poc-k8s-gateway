@@ -207,6 +207,17 @@ POC_ORDER_GATEWAY="${POC_ORDER_GATEWAY:-eg-poc-order}"
 POC_ORDER_PORT="${POC_ORDER_PORT:-8111}"
 POC_ORDER_ROUTE="${POC_ORDER_ROUTE:-eg-poc-order}"
 POC_ORDER_ROUTE_DEFAULT="${POC_ORDER_ROUTE_DEFAULT:-eg-poc-order-default}"
+# The compression case: the compressor of Envoy is one filter per
+# listener (T119), and Envoy has one filter per algorithm — so the
+# lists with a different order need listeners of their own. The
+# threshold below the floor of Envoy gets a Gateway of its own: a
+# configuration that Envoy refuses must not take the other listeners
+# with it.
+POC_COMPRESS_GATEWAY="${POC_COMPRESS_GATEWAY:-eg-poc-compress}"
+POC_COMPRESS_PORT="${POC_COMPRESS_PORT:-8113}"
+POC_COMPRESS_GZIP_PORT="${POC_COMPRESS_GZIP_PORT:-8114}"
+POC_COMPRESS_MIN_GATEWAY="${POC_COMPRESS_MIN_GATEWAY:-eg-poc-compress-min}"
+POC_COMPRESS_MIN_PORT="${POC_COMPRESS_MIN_PORT:-8115}"
 # The header mutations: the policy is attached to a listener, so the
 # case needs a Gateway of its own.
 POC_MUTATIONS_GATEWAY="${POC_MUTATIONS_GATEWAY:-eg-poc-hdr-mutations}"
@@ -2176,6 +2187,17 @@ setup() {
     wait_for_envoy_proxy_ready "${POC_ORDER_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ORDER_ROUTE}" 180 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_ORDER_ROUTE_DEFAULT}" 180 || return 1
+
+    # The compression case: two Gateways — the one with the listeners
+    # that carry the different lists of algorithms, and the one with
+    # the threshold below the floor of Envoy.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_COMPRESS_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_COMPRESS_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-compress-all" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-compress-gzip-first" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_COMPRESS_MIN_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_COMPRESS_MIN_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-compress-min" 180 || return 1
 
     # The load balancer algorithms: five routes on the main gateway, one
     # policy each, three Services.
@@ -9987,6 +10009,275 @@ case_backend_traffic_policy_upstream_params() {
 }
 
 # ---------------------------------------------------------------------------
+# The compression of the response: the algorithms and the choice
+# ---------------------------------------------------------------------------
+
+# The answer of the gateway: the headers it came with, the size of the
+# body and the ETag.
+#
+# The body of a compressed answer is binary, so it is written to a
+# file and only its size is kept.
+#
+# Usage: compress_probe <url> <accept-encoding>
+#   COMP_ENCODING — the content-encoding of the answer ("" if none)
+#   COMP_ETAG     — the ETag of the answer ("" if none)
+#   COMP_SIZE     — the size of the body that came back
+COMP_ENCODING=""
+COMP_ETAG=""
+COMP_SIZE=""
+compress_probe() {
+    local url="$1" ae="$2" body headers
+    body="$(mktemp)"
+    headers="$(curl -sS --max-time 15 -D - -o "${body}" \
+        -H "Accept-Encoding: ${ae}" "${url}" 2>/dev/null | tr -d '\r')"
+    COMP_ENCODING="$(printf '%s\n' "${headers}" | grep -i '^content-encoding:' |
+        head -1 | sed 's/^[^:]*: *//')"
+    COMP_ETAG="$(printf '%s\n' "${headers}" | grep -i '^etag:' |
+        head -1 | sed 's/^[^:]*: *//')"
+    COMP_SIZE="$(wc -c < "${body}" | tr -d ' ')"
+    rm -f "${body}"
+}
+
+# The path that makes the answer of the nginx backend of the
+# compression case exactly <size> bytes long. The answer is "len=" +
+# the path + a newline, so the path has to be <size> - 5 characters
+# long.
+#
+# Usage: compress_path <size>
+compress_path() {
+    printf '/%*s' "$(( $1 - 6 ))" '' | tr ' ' 'a'
+}
+
+# The compressor filters of a listener, in the order they are in the
+# chain: the algorithm of each of them and whether it is the one that
+# wins the tie between two algorithms with the same q-value.
+#
+# Usage: compress_filters <config-dump> <port>
+compress_filters() {
+    printf '%s' "$1" | jq -r --argjson p "$2" '
+        [ .configs[] | select(.["@type"]? | test("ListenersConfigDump"))
+          | .dynamic_listeners[]
+          | select(.active_state.listener.address.socket_address.port_value == $p)
+          | .active_state.listener.default_filter_chain.filters[]?.typed_config.http_filters[]?
+          | select(.typed_config?["@type"]? == "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor")
+          | "\(.name | split(".") | last)=\(.typed_config.choose_first // false)" ]
+        | join(" ")' 2>/dev/null
+}
+
+# The tuning of the algorithm of a route — the per-route config of the
+# compressor filter.
+#
+# Usage: compress_route_library <config-dump> <route-name> <filter>
+compress_route_library() {
+    printf '%s' "$1" | jq -r --arg r "$2" --arg f "$3" '
+        [ .. | objects
+          | select(.name? | type == "string" and contains($r))
+          | (.route?.typed_per_filter_config? // .typed_per_filter_config?) as $tpc
+          | $tpc[$f]?.overrides?.compressor_library?.typed_config ]
+        | map(select(. != null)) | .[0] // "{}"' 2>/dev/null
+}
+
+# The compression of the response: the algorithms, the choice between
+# them, and the two rules that decide whether an answer is compressed
+# at all.
+#
+# The measurement says five things:
+#
+#   * Envoy Gateway knows **three** algorithms — Gzip, Brotli and
+#     Zstd — and each of them is a compressor filter of its own in
+#     the chain of the listener. The answer says which one was used.
+#   * the q-value of `Accept-Encoding` decides: the algorithm with the
+#     highest q-value that the policy knows wins.
+#   * when two of them have the **same** q-value, the **order of the
+#     list** of the policy decides — the order of the header does
+#     not. The listener with [Brotli, Gzip] answers br, the one with
+#     [Gzip, Brotli] answers gzip, and both get the same header.
+#   * the **threshold** is the size of the answer: 30 bytes by
+#     default. The documentation says that 30 is the smallest value
+#     that can be configured ("enforced by Envoy Proxy") — it is not:
+#     10 is configured, and a 10 byte answer is compressed.
+#   * the **ETag**: a strong one is dropped when the answer is
+#     compressed (the body changed), a weak one is kept.
+case_response_compression_algorithms() {
+    local addr url_all url_gzip url_min
+    local code path want ae filters lib dump
+
+    # 1. The Gateways of the case and their routes.
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_COMPRESS_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_COMPRESS_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-compress-all" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-compress-gzip-first" 180 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_COMPRESS_MIN_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_COMPRESS_MIN_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-compress-min" 180 || return 1
+
+    addr="$(gateway_address "${POC_COMPRESS_GATEWAY}")" || {
+        echo "no load balancer address for gateway/${POC_COMPRESS_GATEWAY}"
+        return 1
+    }
+    url_all="http://${addr}:${POC_COMPRESS_PORT}"
+    url_gzip="http://${addr}:${POC_COMPRESS_GZIP_PORT}"
+    addr="$(gateway_address "${POC_COMPRESS_MIN_GATEWAY}")" || {
+        echo "no load balancer address for gateway/${POC_COMPRESS_MIN_GATEWAY}"
+        return 1
+    }
+    url_min="http://${addr}:${POC_COMPRESS_MIN_PORT}"
+
+    # The ServiceLB of k3s binds the host port a moment after the
+    # Service exists — retry instead of failing on the first attempt.
+    code=""
+    for i in $(seq 1 20); do
+        code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url_all}/" 2>/dev/null)"
+        [ "${code}" = "200" ] && break
+        sleep 2
+    done
+    if [ "${code}" != "200" ]; then
+        echo "the compress gateway did not answer (last code '${code}')"
+        return 1
+    fi
+
+    # 2. The three algorithms. The answer is 200 bytes long, so it is
+    #    over the threshold of the compressor.
+    path="$(compress_path 200)"
+    for pair in "br br" "gzip gzip" "zstd zstd"; do
+        want="${pair%% *}"
+        ae="${pair##* }"
+        compress_probe "${url_all}${path}" "${ae}"
+        echo "Accept-Encoding: ${ae} -> content-encoding: '${COMP_ENCODING}' (${COMP_SIZE} bytes)"
+        if [ "${COMP_ENCODING}" != "${want}" ]; then
+            echo "expected content-encoding: ${want}, got '${COMP_ENCODING}'"
+            return 1
+        fi
+    done
+
+    # 3. The q-value decides which of them is used.
+    compress_probe "${url_all}${path}" "br;q=1.0, gzip;q=0.8"
+    echo "Accept-Encoding: br;q=1.0, gzip;q=0.8 -> content-encoding: '${COMP_ENCODING}'"
+    if [ "${COMP_ENCODING}" != "br" ]; then
+        echo "the higher q-value (br) did not win: '${COMP_ENCODING}'"
+        return 1
+    fi
+    compress_probe "${url_all}${path}" "br;q=0.8, gzip;q=1.0"
+    echo "Accept-Encoding: br;q=0.8, gzip;q=1.0 -> content-encoding: '${COMP_ENCODING}'"
+    if [ "${COMP_ENCODING}" != "gzip" ]; then
+        echo "the higher q-value (gzip) did not win: '${COMP_ENCODING}'"
+        return 1
+    fi
+
+    # 4. The tie between two algorithms with the same q-value is
+    #    broken by the order of the list of the policy — the same
+    #    header goes to both listeners, and they answer differently.
+    compress_probe "${url_all}${path}" "gzip, br"
+    echo "[Brotli, Gzip] with 'gzip, br' -> content-encoding: '${COMP_ENCODING}'"
+    if [ "${COMP_ENCODING}" != "br" ]; then
+        echo "the first algorithm of the list (Brotli) did not win the tie: '${COMP_ENCODING}'"
+        return 1
+    fi
+    compress_probe "${url_gzip}${path}" "gzip, br"
+    echo "[Gzip, Brotli] with 'gzip, br' -> content-encoding: '${COMP_ENCODING}'"
+    if [ "${COMP_ENCODING}" != "gzip" ]; then
+        echo "the first algorithm of the list (Gzip) did not win the tie: '${COMP_ENCODING}'"
+        return 1
+    fi
+
+    # 5. The ETag. A strong one says the answer is exactly this — and
+    #    the compression changes the answer, so the tag has to go. A
+    #    weak one says the answer is *like* this, and that survives.
+    compress_probe "${url_all}/etag-strong${path}" "gzip"
+    echo "a strong ETag, compressed -> content-encoding: '${COMP_ENCODING}', ETag: '${COMP_ETAG}'"
+    if [ "${COMP_ENCODING}" != "gzip" ]; then
+        echo "the answer was not compressed: '${COMP_ENCODING}'"
+        return 1
+    fi
+    if [ -n "${COMP_ETAG}" ]; then
+        echo "the strong ETag survived the compression: '${COMP_ETAG}'"
+        return 1
+    fi
+    compress_probe "${url_all}/etag-strong${path}" "identity"
+    echo "a strong ETag, not compressed -> ETag: '${COMP_ETAG}'"
+    if [ "${COMP_ETAG}" != '"poc-strong-etag"' ]; then
+        echo "the backend did not send its strong ETag: '${COMP_ETAG}'"
+        return 1
+    fi
+    compress_probe "${url_all}/etag-weak${path}" "gzip"
+    echo "a weak ETag, compressed -> content-encoding: '${COMP_ENCODING}', ETag: '${COMP_ETAG}'"
+    if [ "${COMP_ETAG}" != 'W/"poc-weak-etag"' ]; then
+        echo "the weak ETag did not survive the compression: '${COMP_ETAG}'"
+        return 1
+    fi
+
+    # 6. The threshold is the size of the answer. 30 bytes by
+    #    default — and the threshold of the policy is 10 bytes, which
+    #    the documentation says cannot be configured at all.
+    compress_probe "${url_all}$(compress_path 30)" "gzip"
+    echo "a 30 byte answer -> content-encoding: '${COMP_ENCODING}'"
+    if [ "${COMP_ENCODING}" != "gzip" ]; then
+        echo "the 30 byte answer was not compressed"
+        return 1
+    fi
+    compress_probe "${url_all}$(compress_path 29)" "gzip"
+    echo "a 29 byte answer -> content-encoding: '${COMP_ENCODING}'"
+    if [ -n "${COMP_ENCODING}" ]; then
+        echo "the 29 byte answer was compressed"
+        return 1
+    fi
+    compress_probe "${url_min}$(compress_path 10)" "gzip"
+    echo "a 10 byte answer, threshold 10 -> content-encoding: '${COMP_ENCODING}'"
+    if [ "${COMP_ENCODING}" != "gzip" ]; then
+        echo "the 10 byte answer was not compressed — the threshold of 10 is not in force"
+        return 1
+    fi
+    compress_probe "${url_min}$(compress_path 9)" "gzip"
+    echo "a 9 byte answer, threshold 10 -> content-encoding: '${COMP_ENCODING}'"
+    if [ -n "${COMP_ENCODING}" ]; then
+        echo "the 9 byte answer was compressed — the threshold of 10 is not in force"
+        return 1
+    fi
+
+    # 7. The configuration behind the answers: one filter per
+    #    algorithm, and the filter that wins the tie — the one of the
+    #    algorithm that is first in the list.
+    #
+    #    The order of the filters in the chain is *not* the order of
+    #    the list: the chain is always written in the same order
+    #    (brotli, gzip, zstd), and the list only decides which filter
+    #    is marked with `choose_first`.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_COMPRESS_GATEWAY}")" || {
+        echo "cannot read the config dump of ${POC_COMPRESS_GATEWAY}"
+        return 1
+    }
+    filters="$(compress_filters "${dump}" "${POC_COMPRESS_PORT}")"
+    echo "the filters of the listener ${POC_COMPRESS_PORT}: ${filters}"
+    if [ "${filters}" != "brotli=true gzip=false zstd=false" ]; then
+        echo "expected 'brotli=true gzip=false zstd=false', got '${filters}'"
+        return 1
+    fi
+    filters="$(compress_filters "${dump}" "${POC_COMPRESS_GZIP_PORT}")"
+    echo "the filters of the listener ${POC_COMPRESS_GZIP_PORT}: ${filters}"
+    if [ "${filters}" != "brotli=false gzip=true" ]; then
+        echo "expected 'brotli=false gzip=true', got '${filters}'"
+        return 1
+    fi
+
+    # The tuning of an algorithm is a setting of the *route*: the
+    # policy of the "all" route asks for the fastest level of zlib.
+    lib="$(compress_route_library "${dump}" "eg-poc-compress-all" "envoy.filters.http.compressor.gzip")"
+    echo "the tuning of gzip on the route: ${lib}"
+    if ! printf '%s' "${lib}" | grep -q "BEST_SPEED"; then
+        echo "the compression level of the policy did not reach Envoy: ${lib}"
+        return 1
+    fi
+    lib="$(compress_route_library "${dump}" "eg-poc-compress-gzip-first" "envoy.filters.http.compressor.gzip")"
+    echo "the tuning of gzip on the other route: ${lib}"
+    if printf '%s' "${lib}" | grep -q "compression_level"; then
+        echo "the route without a level in its policy carries one anyway: ${lib}"
+        return 1
+    fi
+
+    echo "compression: three algorithms, the q-value and the order of the list choose one, the threshold is the size of the answer, a strong ETag does not survive the compression"
+}
+
+# ---------------------------------------------------------------------------
 # The ordered header operations of a ClientTrafficPolicy
 # ---------------------------------------------------------------------------
 
@@ -11343,6 +11634,7 @@ validate() {
     run_case "T117 a security policy on a UDP route (client CIDRs)" case_udproute_securitypolicy
     run_case "T118 a client IP allowlist (SecurityPolicy clientCIDRs)" case_securitypolicy_client_cidr
     run_case "T121 the load balancer algorithms (round robin, least request, random, hash, ORCA)" case_load_balancer_algorithms
+    run_case "T123 the compression of the response (the algorithms, the q-value, the order, the threshold, the ETag)" case_response_compression_algorithms
 
     echo
     echo "=========================================="

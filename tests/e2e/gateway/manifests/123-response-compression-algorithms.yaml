@@ -1,0 +1,357 @@
+# The compression of the response — the algorithms, the choice between
+# them, and the two rules that decide whether an answer is compressed at
+# all.
+#
+# T59 shows that the gateway compresses the answer for a client that
+# says it can handle gzip; T119 shows where the threshold of the
+# compressor lives (the listener). What is left is the part around it:
+#
+#   * the **algorithms**: Envoy Gateway knows three of them — Gzip,
+#     Brotli and Zstd (`BackendTrafficPolicy.spec.compressor[].type`).
+#   * the **choice**: the q-value of `Accept-Encoding` decides which
+#     one is used; when two of them have the same q-value, the **order
+#     of the list** decides ("Order matters: The first compressor in
+#     the list is preferred when q-values in Accept-Encoding are
+#     equal." — the CRD says so, and the manual repeats it).
+#   * the **floor**: an answer shorter than 30 bytes is not compressed
+#     (Envoy enforces that, not the API server).
+#   * the **ETag**: a strong ETag is dropped when the answer is
+#     compressed (the body changed), a weak one is kept.
+#
+# The compressor of Envoy is **one filter per listener** (T119), and
+# Envoy has one filter per algorithm — so the two lists with a
+# different order have to live on two **different listeners**. And a
+# listener whose configuration Envoy refuses must not take the other
+# listeners with it (a rejected xDS update is refused as a whole), so
+# the threshold that is below Envoy's floor gets a Gateway of its own.
+#
+# Two Gateways, three listeners:
+#
+#   eg-poc-compress
+#     all        8113   [Brotli, Gzip, Zstd]  — the algorithms, the
+#                                                 q-value, the order
+#                                                 (Brotli first) and
+#                                                 the tuning of gzip
+#     gzip-first 8114   [Gzip, Brotli]        — the order again, with
+#                                                 the other one first
+#   eg-poc-compress-min
+#     min        8115   [Gzip] + minContentLength: 10 — the floor
+#
+# The backend is nginx: the answer is as long as the path it got
+# ("len=$request_uri"), so the size of the answer is something the
+# test controls from the outside — that is what makes the floor
+# measurable. It also sends an ETag: a strong one on /etag-strong, a
+# weak one on /etag-weak.
+#
+# The Gateways need a LoadBalancer Service: the case asks them from
+# the outside, and the host port of a LoadBalancer Service belongs to
+# the node (so two Services cannot have the same one). Their ports
+# (8113, 8114, 8115) are ones that no other Gateway of the POC uses.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-compress-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8080;
+        server_name _;
+
+        # nginx computes an ETag of its own for the files it serves.
+        # The ETag of this backend is the one the case writes below.
+        etag off;
+
+        location / {
+            default_type text/plain;
+            # The answer is as long as the path: "len=" + the path +
+            # a newline. The floor of the compressor is measured
+            # against the size of the answer, so the size has to be
+            # controllable from the outside — the path is the only
+            # thing the test controls.
+            return 200 "len=$request_uri\n";
+        }
+
+        # A **strong** ETag: it says the answer is exactly this.
+        # Compressing it changes the answer, so the tag has to go.
+        location /etag-strong {
+            default_type text/plain;
+            add_header ETag '"poc-strong-etag"' always;
+            return 200 "len=$request_uri\n";
+        }
+
+        # A **weak** ETag: it says the answer is *like* this. That
+        # survives the compression.
+        location /etag-weak {
+            default_type text/plain;
+            add_header ETag 'W/"poc-weak-etag"' always;
+            return 200 "len=$request_uri\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-compress
+  namespace: eg-poc
+  labels:
+    app: echo-compress
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-compress
+  template:
+    metadata:
+      labels:
+        app: echo-compress
+    spec:
+      volumes:
+        - name: config
+          configMap:
+            name: echo-compress-config
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-compress
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-compress
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-compress-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # The case asks this Gateway from the outside.
+        type: LoadBalancer
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-compress
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-compress-proxy
+  listeners:
+    # All three algorithms, Brotli first.
+    - name: all
+      protocol: HTTP
+      port: 8113
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # The same two, the other way round: the tie between them is
+    # broken by the order of the list, so this listener has to answer
+    # differently than the one above.
+    - name: gzip-first
+      protocol: HTTP
+      port: 8114
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-compress-all
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-compress
+      namespace: eg-poc
+      sectionName: all
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: echo-compress
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-compress-all
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-compress-all
+  compressor:
+    # The three algorithms of Envoy Gateway. The order is the one of
+    # the manual — and the order decides the tie between two of them
+    # with the same q-value.
+    - type: Brotli
+      brotli: {}
+    - type: Gzip
+      gzip:
+        # The tuning of the algorithm is part of the CRD: the level of
+        # zlib, here the fastest one.
+        compressionLevel: 1
+    - type: Zstd
+      zstd: {}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-compress-gzip-first
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-compress
+      namespace: eg-poc
+      sectionName: gzip-first
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: echo-compress
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-compress-gzip-first
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-compress-gzip-first
+  compressor:
+    # The same two algorithms as the policy above — the other way
+    # round. Gzip is the one that wins the tie here.
+    - type: Gzip
+      gzip: {}
+    - type: Brotli
+      brotli: {}
+---
+# The floor of the compressor, on a Gateway of its own: a threshold
+# that Envoy refuses must not take the other listeners with it.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-compress-min-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: LoadBalancer
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-compress-min
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-compress-min-proxy
+  listeners:
+    - name: min
+      protocol: HTTP
+      port: 8115
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-compress-min
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-compress-min
+      namespace: eg-poc
+      sectionName: min
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: echo-compress
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-compress-min
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-compress-min
+  compressor:
+    - type: Gzip
+      gzip: {}
+      # Below the floor of Envoy (30 bytes). The CRD does not check
+      # it — the pattern only asks for a positive number — so the
+      # API server takes it.
+      minContentLength: 10

@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 122 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 123 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 122 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 123 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -254,6 +254,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T119 | the upstream connection parameters (http1, http2, dns, compressor) | `BackendTrafficPolicy.spec.http1/http2/dns/compressor` 四件事：**协议不归策略管** —— `http1: {}` 落在说 h2c 的后端上，上游**还是** HTTP/2（后端报 `HTTP/2.0`），`http2` 落在说 HTTP/1.1 的后端上**整块被丢掉**（cluster 里只剩 `http_protocol_options: {}`）；同名协议的设置才有效（`http1.enableTrailers` → `enable_trailers: true`，`http2.maxConcurrentStreams: 42` → `max_concurrent_streams: 42`）。**dns** 三项都不是默认值（`90s` / `ALL` / `respectDnsTtl: false` **不出现**；默认是 `30s` / `V4_PREFERRED` / `true`）。**compressor**：`minContentLength` 落在**整个 listener** 的压缩过滤器里（路由自己的 per-route 配置是空的），所以一个 listener 上两个策略的两个阈值**只能活一个**，输的那个路由的阈值**被忽略**（两条路由对同一个 80 字节的答复行为一致）；没有压缩策略的路由**永远**不被压缩 |
 | T120 | the ordered header operations and the limit of the request headers | `ClientTrafficPolicy.spec.headers.{earlyRequestHeaders,lateResponseHeaders}.mutations` 是 v1.10 新增的**有序**操作列表：先 `write` A 再 `write` B（追加）→ 后端看到 `A,B`；先 `remove` 再 `write` C → 后端看到 `C`（客户端发的值没了）。扁平的 `set/add/addIfAbsent/remove/removeOnMatch` 在列表**之后**生效，但**一个头只能有一个动作** —— 列表碰过的头（`x-seq`），扁平的 `add` 被**丢掉**（策略仍然 `Accepted=True`，没人报错）；列表没碰过的头（`x-flat`），扁平的 `add` 照常生效。请求头的操作落在 **listener** 上（HCM 的 `early_header_mutation_extensions`），响应的落在 `envoy.filters.http.header_mutation` 过滤器里（`response_mutations`）。`maxRequestHeaderLimit: 1Ki` → config_dump 里是 `max_request_headers_kb: 1`，超了是 **431**（实测一个 930 字节的头就超了，一个 920 字节的还在限额之内） |
 | T122 | the protocol of the probe and its connection (BackendTrafficPolicy) | 探针的**两个新旋钮**（都是 v1.10 才有的）：`healthCheck.active.http.protocol`（探针用哪种 HTTP 版本 —— 默认 `Auto`，**跟着后端走**：h2c 后端 → HTTP/2，别的 → HTTP/1.1；`HTTP1`/`HTTP2` 钉死）和 `healthCheck.active.disableConnectionReuse`（每次探针都开自己的连接）。后端会**说出来**：h2c 端口收到不是 h2c 的请求回 `400 Expected h2c request`，所以探针用哪种协议不是猜的。config_dump 里 `codec_client_type` **只有 HTTP/2 才写**（HTTP/1.1 的探针没这个字段，dump 分不出"钉死的 HTTP1"和"后端算出来的 HTTP1"）。连接复用的计数器是 `cluster.X.http2.nghttp2_upstream_connections`（**不是** `upstream_cx_total` —— 探针不走集群的连接池） |
+| T123 | the compression of the response (the algorithms, the choice, the floor, the ETag) | 响应压缩的**四件事**。**算法有三种**（`spec.compressor[].type` 的枚举就 Gzip / Brotli / Zstd 三个）：客户端说 `br` / `gzip` / `zstd`，网关就用那个答。**q 值决定用哪个**（`br;q=1.0, gzip;q=0.8` → `br`；反过来 → `gzip`）。**q 值打平时，`spec.compressor` 列表里的顺序说了算，请求头里的顺序不算**（CRD 原文：*"Order matters: The first compressor in the list is preferred when q-values in Accept-Encoding are equal."*）：策略写成 `[Brotli, Gzip, Zstd]` 时 `Accept-Encoding: gzip, br` 答 **br**，写成 `[Gzip, Brotli]` 时**同一个请求头**答 **gzip** —— 数据面上的机制是**每个算法一个压缩过滤器、链的顺序固定**（brotli → gzip → zstd，跟列表无关），而**列表里第一个**的那个过滤器带 `choose_first: true`。**调优落在路由上**（`gzip.compressionLevel: 1` → 路由的 per-route 覆盖里是 `compression_level: BEST_SPEED`），**阈值落在 listener 上**（`min_content_length`，跟 T119 一样）。**"30 字节"是默认值、不是下限**：手册说 Envoy 强制它，实际那个 30 只是 `minContentLength` 的默认值 —— CRD 的 pattern 只要求一个正数，写 10 就照 10 算（10 字节的答复**被压缩**了，9 字节的没有），API 服务器和 Envoy Gateway 都不吭声。**压缩会把强 ETag 弄掉**（答复变了，强 ETag 就不成立，Envoy 直接删），**弱 ETag 留着**（`W/"poc-weak-etag"` 压完还在） |
 | T117 | a security policy on a UDP route (client CIDRs) | UDP 上的授权（`SecurityPolicy` 挂 `UDPRoute`）：数据报**原样回来**还是**被悄悄丢掉**（不是 403，是**什么都没有**，客户端只能等到超时）。计数器说得很直白：`downstream_sess_no_route` **+1**，而 `downstream_sess_rx_datagrams` / `_tx_datagrams` / `_total` 和后端集群的计数器**都不动** —— 被拒的数据报**连会话都没建**，访问日志里也没有它。但"放行一个网段"**分不出集群内外的客户端**：网关看到的源地址**可能被改写**（CI 里 k3s 就装在跑测试的机器上，runner 就是节点本身，它的数据报被 kube-proxy 伪装成节点的 cni0 地址 `10.42.0.1`，**落在 Pod 网段里**），所以用例在跑的时候把规则**改窄成一个具体的地址**：先改成一个谁都不拥有的地址（客户端的数据报被丢），再改成客户端自己的地址（**同一个**客户端、**同一个**监听器，下一个数据报就回来了）。UDP 的授权**不是** RBAC 过滤器，是 UDP 代理自己的匹配器（`SourceIPInput` + `Ip`，只有 `on_match`、**没有** `on_no_match`）。规则只能用 `clientCIDRs`：拿请求头做 principal 的策略 **API 服务器收**（CRD 里没这条校验）、**控制面拒**（`Accepted=False`，`Invalid SecurityPolicy for UDP route: rule 0: headers not supported for UDP.`），而那条路由**因此完全没有授权** —— 同一个客户端、同一个网关：数据报发到 8111 **被丢**，发到 8112 **原样回来** |
 | T118 | a client IP allowlist (SecurityPolicy clientCIDRs) | HTTP 侧的客户端 IP 黑白名单（`principal.clientCIDRs`）：放行的网段 → 200，不在的 → **403**；规则**按顺序**比，**第一条命中的说了算**（同样的网段写两遍、先 Deny 后 Allow → 403）；一条都没命中 → 落到 `defaultAction`（显式写 Allow → 200，**不写 → 是 Deny**，不是 Allow）。但先得知道 Envoy 看到的"客户端地址"是谁：k3s 的 ServiceLB 在 TCP 上是**用户态代理**，Envoy 看到的是 ServiceLB 那个 Pod 的地址（**在 Pod 网段里**），不是外面那台机器的（`172.17.0.1`）—— 所以 IP 黑白名单在这条路上**分不出"集群内"和"集群外"**；线索只有 `X-Forwarded-For`，而它**由客户端自己写**（config_dump 里没有 `xff_num_trusted_hops`，所以头里的**最后一条**算数） |
 | T121 | the load balancer algorithms (round robin, least request, random, hash, ORCA) | `BackendTrafficPolicy.spec.loadBalancer` 的**五种算法**（五种写法，五条路由，同一批后端）：`RoundRobin` **不管忙不忙**（慢的那台照样拿它的 1/4：60 个请求里 15 个）；`LeastRequest` **照顾忙的那台**（同样 60 个请求，慢的那台只拿到 2 到 7 个 —— Envoy 从**随机抽的两台**里挑"在途请求少的"，忙的那台被抽中的概率是它份额的**平方**：四台里 1/16）；`Random` 就是**抽签**（48 个请求 21 : 27）；`ConsistentHash`（`type: Headers`）**同一个头**永远落到同一台后端（落成 Envoy 的 **maglev**）；`BackendUtilization`（ORCA）**听后端自己报的**负载（响应头 `endpoint-load-metrics`，`JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}`）—— 空闲的那台权重 **1111** 对 **10000**，40 个请求里拿了 **36** 个。**一个坑**：这些算法只在**一个 locality 内部**挑后端，而 Envoy Gateway 给**每个 backendRef 一个 locality**，所以两个 backendRef 会被 50:50 切开 —— 这一对后端必须挂在**同一个 Service** 上，比较才有意义 |
@@ -1600,6 +1601,100 @@ endpoint-load-metrics: JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}
 | `ConsistentHash` | `envoy.load_balancing_policies.maglev` |
 | `BackendUtilization` | `envoy.load_balancing_policies.client_side_weighted_round_robin` |
 
+### 响应压缩：三种算法、q 值、顺序、阈值和 ETag
+
+T59 证明了"客户端说能收 gzip，网关就压"；T119 找到了阈值住在**整个 listener** 里
+（不是路由）。这一条（T123）量剩下的部分：**有哪几种算法、怎么挑一个、什么时候压、
+压了之后答复的头会变成什么样**。
+
+**三种算法，都是真的能用。**
+
+`BackendTrafficPolicy.spec.compressor` 是个**列表**，列表项的 `type` 枚举只有三个值：
+Gzip、Brotli、Zstd。客户端用 `Accept-Encoding` 说它要哪个，网关就用哪个答：
+
+| `Accept-Encoding` | `Content-Encoding` |
+|---|---|
+| `br` | `br` |
+| `gzip` | `gzip` |
+| `zstd` | `zstd` |
+
+**q 值决定用哪个**：`br;q=1.0, gzip;q=0.8` 答 `br`，`br;q=0.8, gzip;q=1.0` 答 `gzip`。
+
+**q 值打平的时候，`spec.compressor` 列表里的顺序说了算 —— 请求头里的顺序不算。**
+
+这是这一条里最容易搞错的一处。CRD 里写着 *"Order matters: The first compressor in
+the list is preferred when q-values in Accept-Encoding are equal."*，说的**列表**是
+`spec.compressor` 那个列表，不是请求头。实测：
+
+| 策略里的列表 | `Accept-Encoding` | 答的是 |
+|---|---|---|
+| `[Brotli, Gzip, Zstd]` | `gzip, br` | **br** |
+| `[Gzip, Brotli]` | `gzip, br` | **gzip** |
+
+两条路由只差列表的顺序，同一个请求头的答案就**反过来**了 —— 把请求头里的
+`gzip, br` 写成 `br, gzip` **没有任何区别**。
+
+**落到数据面上是这么实现的**：每个算法一个压缩过滤器，**链的顺序是固定的**
+（brotli → gzip → zstd，跟列表的顺序无关），而**列表里第一个**的那个过滤器带
+`choose_first: true`：
+
+```json
+// listener 8113，策略是 [Brotli, Gzip, Zstd]
+"envoy.filters.http.compressor.brotli": {"choose_first": true,  ...}
+"envoy.filters.http.compressor.gzip":   {"choose_first": false, ...}
+"envoy.filters.http.compressor.zstd":   {"choose_first": false, ...}
+```
+
+8114 那条路由的策略是 `[Gzip, Brotli]`，于是 `choose_first` 跑到了 **gzip** 的那个
+过滤器上 —— 链还是 brotli 在前。
+
+**调优落在路由上，阈值落在 listener 上。**
+
+`gzip.compressionLevel: 1` 不在 listener 的过滤器里，而在**这条路由的 per-route
+覆盖**里：
+
+```json
+"envoy.filters.http.compressor.gzip": {
+  "overrides": {"compressor_library": {"typed_config": {"compression_level": "BEST_SPEED"}}}
+}
+```
+
+而 `minContentLength` 落在 **listener** 的过滤器里
+（`response_direction_config.common_config.min_content_length`）—— 跟 T119 测出来的
+一样。
+
+**"30 字节"是默认值，不是下限。**
+
+手册（[Response Compression](https://gateway.envoyproxy.io/v1.10/tasks/traffic/response-compression/)）
+说 "Responses smaller than 30 bytes will not be compressed"，还标着是 Envoy 强制的。
+实测**不是** —— 那个 30 只是 `minContentLength` 的**默认值**。CRD 的 pattern 只要求
+一个**正数**，所以 API 服务器照收 `minContentLength: 10`，Envoy Gateway 报
+`Accepted=True`，Envoy **照做**：
+
+| 答复的大小 | 阈值 30（默认） | 阈值 10 |
+|---|---|---|
+| 30 字节 | 压缩 | 压缩 |
+| 29 字节 | **不压缩** | 压缩（29 ≥ 10） |
+| 10 字节 | 不压缩 | **压缩**（10 ≥ 10） |
+| 9 字节 | 不压缩 | 不压缩（9 < 10） |
+
+后端是 nginx，答复的长度就是路径的长度（`len=$request_uri`）—— 大小是从外面
+控制得了的，所以这条能**量**出来，而不是靠文档。
+
+**压缩会把强 ETag 弄掉，弱 ETag 留着。**
+
+压缩改了答复的内容，强 ETag（它说"答复**就是**这个字节"）就不成立了，Envoy 把它
+**删掉**；弱 ETag（`W/"..."`，它说"答复**像**这个"）留着：
+
+| 答复 | 客户端说 | `ETag` | `Content-Encoding` |
+|---|---|---|---|
+| 强 ETag | `gzip` | **没有** | `gzip` |
+| 强 ETag | 什么都不说（`identity`） | `"poc-strong-etag"` | 没有 |
+| 弱 ETag | `gzip` | `W/"poc-weak-etag"` | `gzip` |
+
+清单里的后端 nginx 关掉了自己的 `etag`（`etag off;`）—— 它自己给答复算的那个
+ETag 会把后端这一层搅进来，量到的就不是网关的行为了。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -2518,6 +2613,22 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     （`10.42.0.1`）—— **在 Pod 网段里**。于是"放行 Pod 网段"这条规则把集群外
     的 runner 也放进来了，数据报回得来。集群不是跑测试的机器时没有这回事，
     runner 的地址（`172.17.0.1`）被保留着，同一条规则把它挡在外面（T117）。
+69. **q 值打平时，是策略里列表的顺序说了算，不是请求头里的顺序**。
+    `Accept-Encoding: gzip, br` 和 `Accept-Encoding: br, gzip` **没有区别** ——
+    决出胜负的是 `BackendTrafficPolicy.spec.compressor` **列表**里谁在前面
+    （CRD 原文：*"Order matters: The first compressor in the list is preferred when
+    q-values in Accept-Encoding are equal."*）。落到数据面上：每个算法一个压缩
+    过滤器，**链的顺序是固定的**（brotli → gzip → zstd，跟列表无关），而**列表里
+    第一个**的那个过滤器带 `choose_first: true` —— 换列表就是换那个 true 的位置，
+    请求头怎么写都没用（T123）。
+70. **"30 字节"是默认值，不是下限**。手册说"比 30 字节小的答复不会被压缩（Envoy
+    强制）"，但 Envoy **没有**这个下限 —— 30 只是 `minContentLength` 的**默认值**。
+    CRD 的 pattern 只要求一个**正数**，所以 API 服务器照收 10，Envoy Gateway 报
+    `Accepted=True`，Envoy **照做**：阈值写成 10，10 字节的答复**被压缩**了，9 字节的
+    没有。文档里的下限不在代码里，就不在（T123）。
+71. **压缩会把强 ETag 弄掉**。压缩改了答复的内容，强 ETag（`"..."`，它说"答复**就是**
+    这个字节"）就不成立了，Envoy 把它**删掉**；弱 ETag（`W/"..."`，它说"答复**像**
+    这个"）留着。想拿 ETag 当缓存的键，得用**弱**的那种，或者别压缩（T123）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -2561,6 +2672,14 @@ UDP 那条用例（T117）的解析助手归 `tests/unit/test_security_policy_he
 "规则还认整个 Pod 网段"读出来是一样的），以及**改规则的那条 patch** 的内容。
 读错了的话，用例照样"通过"：被拒的数据报回得来的话，说明规则根本没改到 —— 而
 那正是 CI 里翻过的那次车。
+
+压缩那条用例（T123）的解析助手归 `tests/unit/test_compression_helpers.sh` 管：
+**答复的正文有多大**（后端是 nginx，正文的长度就是路径的长度，所以大小是从外面
+控制得了的）、**答复的头**（`Content-Encoding`、`ETag`）、**listener 上的压缩
+过滤器**（哪几个算法、`choose_first` 在谁身上）、以及**某条路由上某个算法的调优**
+（per-route 覆盖里的 `compressor_library`）。这些助手读错了，用例就**测不出差别**：
+两条路由只差列表的顺序（答的算法正好相反），而链的顺序是固定的 —— 助手要是把
+过滤器按名字排一下，读出来的两条路由就**一模一样**，用例照样"通过"。
 
 ---
 
