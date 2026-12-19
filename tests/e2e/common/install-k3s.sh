@@ -82,7 +82,16 @@ install_k3s() {
         # The number is not a resource question: the Pods of this POC
         # are tiny (the Envoy ones ask for 20m of CPU and 128Mi), it
         # is the *count* that ran out.
-        export INSTALL_K3S_EXEC="server --disable=traefik --kubelet-arg=maximum-pods=500"
+        #
+        # The flag of the kubelet is "max-pods" (the kubelet's own
+        # reference: "Number of Pods that can run on this Kubelet",
+        # the default is 110). It used to be written "maximum-pods" in
+        # this script, and k3s never came up: the kubelet rejects a
+        # flag it does not know, and the kubelet runs inside the k3s
+        # server process — so the API server never started either
+        # (the CI run of 2026-12-19 failed with "connection refused"
+        # on 127.0.0.1:6443 eight seconds after systemd started k3s).
+        export INSTALL_K3S_EXEC="server --disable=traefik --kubelet-arg=max-pods=500"
         # get.k3s.io reads INSTALL_K3S_VERSION from the environment and
         # installs exactly that version rather than whatever `stable`
         # currently points at.
@@ -112,6 +121,16 @@ install_k3s() {
         mkdir -p ~/.kube
         cp "$kubeconfig" ~/.kube/config
     fi
+
+    # The API server needs a moment after systemd says k3s started:
+    # "kubectl wait" gives up at once when the connection is refused,
+    # and a cluster that is still coming up is not a broken cluster.
+    for i in $(seq 1 60); do
+        if kubectl --kubeconfig "$kubeconfig" get --raw /readyz >/dev/null 2>&1; then
+            break
+        fi
+        sleep 2
+    done
 
     # The node has to be Ready before any manifest is applied — a NotReady
     # node means the CNI is still converging and every subsequent
