@@ -12,9 +12,12 @@
 # The nginx equivalents are `ssl-protocols` and `ssl-ciphers` on the
 # server side.
 #
-# All four listeners live on one Gateway: a ClientTrafficPolicy can
+# All the listeners live on one Gateway: a ClientTrafficPolicy can
 # target a **listener** (the sectionName of the targetRef is the name
-# of the listener), so one proxy serves all four variants.
+# of the listener), so one proxy serves all the variants. The fifth
+# one (`tlsnotls`) has a policy that says nothing about TLS — it is
+# there to show that the policy, not the TLS stanza, is what puts the
+# version range into the configuration.
 #
 # The certificate is the one the POC generates at test time (eg-poc-tls,
 # a self-signed RSA certificate) — no credential material in here.
@@ -102,6 +105,19 @@ spec:
       allowedRoutes:
         namespaces:
           from: Same
+    # A policy that says nothing about TLS at all: the listener still
+    # gets the version range written into the configuration.
+    - name: tlsnotls
+      protocol: HTTPS
+      port: 8450
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: ClientTrafficPolicy
@@ -152,6 +168,21 @@ spec:
     minVersion: "1.2"
     maxVersion: "1.2"
 ---
+# A policy that does not talk about TLS at all. It still puts the
+# version range into the configuration of its listener: the range is
+# written whether the policy says something about TLS or not.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-tlsnotls
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-tls
+      sectionName: tlsnotls
+---
 # One route for all four listeners: the case asks each of them on its
 # own port.
 apiVersion: gateway.networking.k8s.io/v1
@@ -173,6 +204,9 @@ spec:
     - name: eg-poc-tls
       namespace: eg-poc
       sectionName: tls12only
+    - name: eg-poc-tls
+      namespace: eg-poc
+      sectionName: tlsnotls
   rules:
     - matches:
         - path:

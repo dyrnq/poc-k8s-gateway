@@ -36,6 +36,11 @@ check() {
 # A cut down config dump: the shape of the transport socket of a TLS
 # listener, copied from a real one — plus a listener without TLS and
 # a listener with a cipher list of its own.
+#
+# The `default` listener has **no** `tls_params` at all: that is what
+# a listener without a ClientTrafficPolicy looks like. The range of
+# the versions is only written into the configuration when a policy
+# touches the listener.
 DUMP="$(cat <<'DUMP'
 {
   "configs": [
@@ -54,10 +59,6 @@ DUMP="$(cat <<'DUMP'
                     "typed_config": {
                       "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
                       "common_tls_context": {
-                        "tls_params": {
-                          "tls_minimum_protocol_version": "TLSv1_2",
-                          "tls_maximum_protocol_version": "TLSv1_3"
-                        },
                         "alpn_protocols": ["h2", "http/1.1"],
                         "tls_certificate_sds_secret_configs": [
                           {"name": "eg-poc/eg-poc-tls", "sds_config": {"ads": {}, "resource_api_version": "V3"}}
@@ -167,11 +168,13 @@ DUMP
 )"
 
 echo "== the TLS parameters of a listener =="
-check "the minimum version of the default listener" "TLSv1_2" \
+check "the listener without a policy is there" "true" \
+    "$(tls_listener_params "${DUMP}" "default" | jq -r '.found')"
+check "the minimum version of the listener without a policy" "" \
     "$(tls_listener_params "${DUMP}" "default" | jq -r '.min')"
-check "the maximum version of the default listener" "TLSv1_3" \
+check "the maximum version of the listener without a policy" "" \
     "$(tls_listener_params "${DUMP}" "default" | jq -r '.max')"
-check "the cipher list of the default listener" "" \
+check "the cipher list of the listener without a policy" "" \
     "$(tls_listener_params "${DUMP}" "default" | jq -r '.ciphers | join(",")')"
 check "the minimum version of the listener with minVersion 1.3" "TLSv1_3" \
     "$(tls_listener_params "${DUMP}" "tls13" | jq -r '.min')"
@@ -185,14 +188,14 @@ check "the cipher list of the listener with the old field name" "ECDHE-RSA-AES25
     "$(tls_listener_params "${DUMP}" "legacy" | jq -r '.ciphers | join(",")')"
 
 echo "== the listeners without TLS =="
-check "a listener without a transport socket" "{}" \
-    "$(tls_listener_params "${DUMP}" "http")"
-check "a listener that is not there" "{}" \
-    "$(tls_listener_params "${DUMP}" "nothing")"
-check "a dump without a listener configuration" "{}" \
-    "$(tls_listener_params '{"configs":[{"@type":"type.googleapis.com/envoy.admin.v3.RoutesConfigDump"}]}' "default")"
-check "a dump that is not a dump" "{}" \
-    "$(tls_listener_params 'not json at all' "default")"
+check "a listener without a transport socket" "false" \
+    "$(tls_listener_params "${DUMP}" "http" | jq -r '.found')"
+check "a listener that is not there" "false" \
+    "$(tls_listener_params "${DUMP}" "nothing" | jq -r '.found')"
+check "a dump without a listener configuration" "false" \
+    "$(tls_listener_params '{"configs":[{"@type":"type.googleapis.com/envoy.admin.v3.RoutesConfigDump"}]}' "default" | jq -r '.found')"
+check "a dump that is not a dump" "false" \
+    "$(tls_listener_params 'not json at all' "default" | jq -r '.found')"
 
 echo
 if [ "${fail}" -eq 0 ]; then

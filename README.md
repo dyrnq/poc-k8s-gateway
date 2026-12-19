@@ -259,7 +259,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T118 | a client IP allowlist (SecurityPolicy clientCIDRs) | HTTP 侧的客户端 IP 黑白名单（`principal.clientCIDRs`）：放行的网段 → 200，不在的 → **403**；规则**按顺序**比，**第一条命中的说了算**（同样的网段写两遍、先 Deny 后 Allow → 403）；一条都没命中 → 落到 `defaultAction`（显式写 Allow → 200，**不写 → 是 Deny**，不是 Allow）。但先得知道 Envoy 看到的"客户端地址"是谁：k3s 的 ServiceLB 在 TCP 上是**用户态代理**，Envoy 看到的是 ServiceLB 那个 Pod 的地址（**在 Pod 网段里**），不是外面那台机器的（`172.17.0.1`）—— 所以 IP 黑白名单在这条路上**分不出"集群内"和"集群外"**；线索只有 `X-Forwarded-For`，而它**由客户端自己写**（config_dump 里没有 `xff_num_trusted_hops`，所以头里的**最后一条**算数） |
 | T121 | the load balancer algorithms (round robin, least request, random, hash, ORCA) | `BackendTrafficPolicy.spec.loadBalancer` 的**五种算法**（五种写法，五条路由，同一批后端）：`RoundRobin` **不管忙不忙**（慢的那台照样拿它的 1/4：60 个请求里 15 个）；`LeastRequest` **照顾忙的那台**（同样 60 个请求，慢的那台只拿到 2 到 7 个 —— Envoy 从**随机抽的两台**里挑"在途请求少的"，忙的那台被抽中的概率是它份额的**平方**：四台里 1/16）；`Random` 就是**抽签**（48 个请求 21 : 27）；`ConsistentHash`（`type: Headers`）**同一个头**永远落到同一台后端（落成 Envoy 的 **maglev**）；`BackendUtilization`（ORCA）**听后端自己报的**负载（响应头 `endpoint-load-metrics`，`JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}`）—— 空闲的那台权重 **1111** 对 **10000**，40 个请求里拿了 **36** 个。**一个坑**：这些算法只在**一个 locality 内部**挑后端，而 Envoy Gateway 给**每个 backendRef 一个 locality**，所以两个 backendRef 会被 50:50 切开 —— 这一对后端必须挂在**同一个 Service** 上，比较才有意义 |
 | T129 | the metadata of the Gateway API resources in the xDS configuration | 一份 config_dump 能看出**每个 xDS 资源是从哪个 Gateway API 对象翻译过来的**：`metadata.filter_metadata["envoy-gateway"]` 里有 `resources`（来源：kind / name / namespace / sectionName）和 `policies`（挂在它上面的策略）。**只有带 `gateway.envoyproxy.io/` 前缀的注解**进得来（另一个前缀的注解被丢掉），**sectionName 只有 listener 有**（路由的来源里没有 —— 哪怕它的 `parentRefs` 写了 `sectionName`），**策略挂在路由的 match 上**（不是挂在 cluster 上 —— cluster 只带来源不带策略） |
-| T124 | the TLS parameters of the frontend (the versions and the ciphers) | `ClientTrafficPolicy.spec.tls` 的三个旋钮（nginx 的 `ssl-protocols` / `ssl-ciphers`）：**默认是 TLS 1.2 到 1.3**（config_dump 里 `TLSv1_2` / `TLSv1_3`，**密码套件列表是空的** —— 空的意思是"用 Envoy 自己那一份"，不是"不许用"）；`minVersion` 和 `maxVersion` **各管一头**（写 `minVersion: "1.3"` 只升地板，写 `maxVersion: "1.2"` 只降天花板）；**握手能看出来**：被拒的客户端**没有答复**（状态码 000，alert protocol version），不是错误页；**密码套件列表是收窄不是替换**（只提供列表外那个套件的客户端 —— 哪怕它在 Envoy 的默认列表里 —— 没有共同套件，握手失败）；**它管不到 TLS 1.3**（CRD：*"This setting has no effect for TLS 1.3"* —— TLS 1.3 的客户端照样通）；CRD 里的 CEL **直接拒掉**两种组合（`minVersion: "1.3"` + `ciphers`、`minVersion` 大于 `maxVersion`）—— 策略**根本不会被创建** |
+| T124 | the TLS parameters of the frontend (the versions and the ciphers) | `ClientTrafficPolicy.spec.tls` 的三个旋钮（nginx 的 `ssl-protocols` / `ssl-ciphers`）：**版本范围是策略写进配置的，不是网关自己写的**（没有策略的 listener，config_dump 里**连 `tls_params` 都没有**；范围靠握手证明）；**只要有策略碰着 listener，范围就会被写进去 —— 哪怕那份策略的 `tls` 一节一个字都没有**（写的是 TLS 1.2 到 1.3，**密码套件列表是空的** —— 空的意思是"用 Envoy 自己那一份"，不是"不许用"）；`minVersion` 和 `maxVersion` **各管一头**（写 `minVersion: "1.3"` 只升地板，写 `maxVersion: "1.2"` 只降天花板）；**握手能看出来**：被拒的客户端**没有答复**（状态码 000，alert protocol version），不是错误页；**密码套件列表是收窄不是替换**（只提供列表外那个套件的客户端 —— 哪怕它在 Envoy 的默认列表里 —— 没有共同套件，握手失败）；**它管不到 TLS 1.3**（CRD：*"This setting has no effect for TLS 1.3"* —— TLS 1.3 的客户端照样通）；CRD 里的 CEL **直接拒掉**两种组合（`minVersion: "1.3"` + `ciphers`、`minVersion` 大于 `maxVersion`）—— 策略**根本不会被创建** |
 
 ---
 
@@ -1757,16 +1757,37 @@ applicable" 在 v1.10.1 的实现上就是"listener 才 applicable"。
 这一条量的是**握手**：版本和套件都是**握手时**的东西，光看配置不够 —— 配置说
 的是"要了什么"，握手说的是"服务器照办了没有"。
 
-四个变体放在**同一个网关**上：策略可以挂在 **listener** 上（targetRef 的
-`sectionName` 就是 listener 的名字），所以一个代理服务四个 listener。
+五个变体放在**同一个网关**上：策略可以挂在 **listener** 上（targetRef 的
+`sectionName` 就是 listener 的名字），所以一个代理服务五个 listener。
 
-**默认是 TLS 1.2 到 TLS 1.3，密码套件列表是空的。** 没有策略的 listener 在
-config_dump 里是：
+**没有策略的 listener，配置里连 `tls_params` 都没有。** 这不是"空的版本范围"，
+是这个键**不存在**：
+
+```json
+"common_tls_context": {
+  "alpn_protocols": ["h2", "http/1.1"],
+  "tls_certificate_sds_secret_configs": [{"name": "eg-poc/eg-poc-tls", ...}]
+}
+```
+
+版本范围**不是网关自己写进配置的**，是 `ClientTrafficPolicy` 写进去的。所以
+这一条只能靠**握手**去证：默认范围是 Envoy 自己的（TLS 1.2 到 TLS 1.3）。
+
+**但只要有策略碰这个 listener，范围就会被写进去 —— 哪怕那份策略的 `tls` 一节
+一个字都没有。** 这一条 listener（`tlsnotls`）挂的策略不谈 TLS，config_dump 里
+却是：
 
 ```json
 "tls_params": {"tls_minimum_protocol_version": "TLSv1_2",
                "tls_maximum_protocol_version": "TLSv1_3"}
 ```
+
+Envoy Gateway 的源码里写着为什么（`internal/gatewayapi/clienttrafficpolicy.go`）：
+*"Make sure that the negotiated TLS protocol version is as expected if TLS is
+used, regardless of if TLS parameters were used in the ClientTrafficPolicy or
+not"* —— 它先把范围写成 TLS 1.2 到 1.3，策略里说了再改。**所以"配置里写着
+TLSv1_2/TLSv1_3"说明不了"有策略管着 TLS"** —— 只说明"有策略碰着这个
+listener"。
 
 密码套件那一栏**空的** —— 空的意思是"用 Envoy 自己那一份"（配置里不写），
 **不是**"不许用"。CRD 里写着非 FIPS 版的默认列表是
@@ -1785,6 +1806,8 @@ config_dump 里是：
 |---|---|---|---|
 | default | 无 | TLS 1.2 | 200，TLSv1.2 |
 | default | 无 | 默认 | 200，TLSv1.3 |
+| tlsnotls | 无 `tls` 一节 | TLS 1.2 | 200，TLSv1.2 |
+| tlsnotls | 无 `tls` 一节 | 默认 | 200，TLSv1.3 |
 | tls13 | `minVersion: "1.3"` | TLS 1.2 | **000**（alert protocol version） |
 | tls13 | `minVersion: "1.3"` | 默认 | 200，TLSv1.3 |
 | tls12only | `maxVersion: "1.2"` | TLS 1.3 | **000** |
@@ -2765,6 +2788,16 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     （那个列表在 1.3 里根本没有作用）和 `minVersion` 大于 `maxVersion`。被拒的
     策略**根本不会被创建** —— 不是"创建了但不生效"，所以"策略存在"不能证明
     "策略生效了"（T124）。
+75. **没有策略的 listener，配置里连 `tls_params` 都没有**。TLS 版本范围**不是**
+    网关自己写进配置的 —— 是 `ClientTrafficPolicy` 写进去的，而且**只要有策略
+    碰这个 listener**，哪怕那份策略的 `tls` 一节**一个字都没有**，范围照样被写
+    进去（Envoy Gateway 源码里的注释：*"Make sure that the negotiated TLS
+    protocol version is as expected ... regardless of if TLS parameters were used
+    in the ClientTrafficPolicy or not"*，它写的是 TLS 1.2 到 1.3）。所以
+    "没有策略的 listener"在 config_dump 里是**没有 `tls_params` 这个键**，不是
+    "空的版本范围" —— 读出来 `TLSv1_2` / `TLSv1_3` 的那些 listener，多半是**有**
+    策略的（哪怕策略跟 TLS 无关）。真正的范围那时候是 Envoy 自己的默认值
+    （TLS 1.2 到 1.3），得靠**握手**去证明，不能靠读配置（T124）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：

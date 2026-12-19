@@ -5661,13 +5661,14 @@ case_client_certificate_validation() {
 # The TLS parameters of the frontend (ClientTrafficPolicy.spec.tls)
 # ---------------------------------------------------------------------------
 
-# The gateway with the four TLS listeners, and the port of each of them.
+# The gateway with the five TLS listeners, and the port of each of them.
 POC_TLS_POLICY_GATEWAY="${POC_TLS_POLICY_GATEWAY:-eg-poc-tls}"
 POC_TLS_POLICY_ROUTE="${POC_TLS_POLICY_ROUTE:-eg-poc-tls}"
 POC_TLS_POLICY_DEFAULT_PORT="${POC_TLS_POLICY_DEFAULT_PORT:-8446}"
 POC_TLS_POLICY_13_PORT="${POC_TLS_POLICY_13_PORT:-8447}"
 POC_TLS_POLICY_12_PORT="${POC_TLS_POLICY_12_PORT:-8448}"
 POC_TLS_POLICY_12ONLY_PORT="${POC_TLS_POLICY_12ONLY_PORT:-8449}"
+POC_TLS_POLICY_NOTLS_PORT="${POC_TLS_POLICY_NOTLS_PORT:-8450}"
 
 # The cipher suite the policy of the `tls12` listener allows — and one
 # it does not. Both are in Envoy's **default** list, so the policy has
@@ -5692,6 +5693,12 @@ POC_TLS_HANDSHAKE_ERROR="alert|protocol version|no protocols|handshake failure|s
 # TLS versions and the cipher suites. An empty cipher list means
 # "Envoy's own default list" — the configuration does not carry one.
 #
+# A listener that has **no** TLS parameters at all is not a broken
+# read: Envoy Gateway only writes them when a ClientTrafficPolicy
+# touches the listener. `found` says whether the listener was there
+# at all — a listener that is not in the dump and a listener without
+# TLS parameters look the same otherwise.
+#
 # The cipher list lives in the TLS **parameters** of the common TLS
 # context (`tls_params.cipher_suites`); Envoy renamed it from
 # `tls_params.tls_cipher_suites`, so both are read here.
@@ -5711,7 +5718,9 @@ tls_listener_params() {
              ciphers: (.tls_params.cipher_suites
                        // .tls_params.tls_cipher_suites
                        // [])} ]
-        | .[0] // "{}"' 2>/dev/null || echo "{}"
+        | if length == 0 then {found: false, min: "", max: "", ciphers: []}
+          else .[0] + {found: true} end' 2>/dev/null \
+        || echo '{"found": false, "min": "", "max": "", "ciphers": []}'
 }
 
 # A TLS handshake against a Gateway, from the client pod.
@@ -5751,20 +5760,47 @@ _client_traffic_policy_accepted() {
     [ "${got}" = "True" ]
 }
 
+# The TLS parameters of the listeners that have a policy, as Envoy has
+# them. A policy can be accepted and still not be in the configuration
+# — the proxy gets it a moment later — so the case waits for the
+# configuration and not only for the status.
+_tls_policy_in_the_configuration() {
+    local dump p13 p12 ponly pnotls
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_TLS_POLICY_GATEWAY}")" || {
+        echo "no config dump for ${POC_TLS_POLICY_GATEWAY}"
+        return 1
+    }
+    p13="$(tls_listener_params "${dump}" "tls13")"
+    p12="$(tls_listener_params "${dump}" "tls12")"
+    ponly="$(tls_listener_params "${dump}" "tls12only")"
+    pnotls="$(tls_listener_params "${dump}" "tlsnotls")"
+    echo "tls13=${p13} tls12=${p12} tls12only=${ponly} tlsnotls=${pnotls}"
+    [ "$(jq -r '.min' <<<"${p13}")" = "TLSv1_3" ] \
+        && [ "$(jq -r '.max' <<<"${p13}")" = "TLSv1_3" ] \
+        && [ "$(jq -r '.min' <<<"${p12}")" = "TLSv1_2" ] \
+        && [ "$(jq -r '.max' <<<"${p12}")" = "TLSv1_3" ] \
+        && [ "$(jq -r '.ciphers | join(",")' <<<"${p12}")" = "${POC_TLS_POLICY_CIPHER}" ] \
+        && [ "$(jq -r '.min' <<<"${ponly}")" = "TLSv1_2" ] \
+        && [ "$(jq -r '.max' <<<"${ponly}")" = "TLSv1_2" ] \
+        && [ "$(jq -r '.min' <<<"${pnotls}")" = "TLSv1_2" ] \
+        && [ "$(jq -r '.max' <<<"${pnotls}")" = "TLSv1_3" ]
+}
+
 # The TLS versions and the cipher suites of the frontend.
 #
 # `ClientTrafficPolicy.spec.tls` has three knobs: minVersion,
 # maxVersion and ciphers. The nginx equivalents are `ssl-protocols`
 # and `ssl-ciphers` on the server side.
 #
-# Four listeners on one Gateway, because a ClientTrafficPolicy can
+# Five listeners on one Gateway, because a ClientTrafficPolicy can
 # target a **listener** (the sectionName of the targetRef is the name
 # of the listener):
 #
-#   default   no policy at all — the defaults of the CRD
+#   default   no policy at all — the configuration says nothing
 #   tls13     minVersion 1.3 — nothing below is allowed
 #   tls12     minVersion 1.2, maxVersion 1.3, one cipher suite
 #   tls12only minVersion 1.2, maxVersion 1.2 — nothing above
+#   tlsnotls  a policy that says nothing about TLS
 #
 # The case reads the configuration **and** shakes hands: the
 # configuration says what was asked for, the handshake says what the
@@ -5779,26 +5815,54 @@ case_client_traffic_policy_tls() {
         _client_traffic_policy_accepted "eg-poc-tls12"; then
         return 1
     fi
+    # A policy can be accepted and still not be in the configuration:
+    # the proxy gets it a moment later. Wait for the configuration,
+    # not only for the status.
+    if ! wait_until 120 "the TLS parameters of the listeners in the configuration" \
+        _tls_policy_in_the_configuration; then
+        return 1
+    fi
 
     dump="$(envoy_admin_fetch "/config_dump" "${POC_TLS_POLICY_GATEWAY}")" || {
         echo "no config dump for ${POC_TLS_POLICY_GATEWAY}"
         return 1
     }
 
-    # 1. The listener without a policy: the defaults are TLS 1.2 to
-    #    TLS 1.3, and the cipher list is Envoy's own (the configuration
-    #    carries none).
+    # 1. The listener without a policy: the configuration carries **no**
+    #    TLS parameters at all — not an empty range, not a default
+    #    range, nothing. The versions and the ciphers are Envoy's own
+    #    defaults until a policy says otherwise, and the handshakes
+    #    below are what show the range that is in force.
     params="$(tls_listener_params "${dump}" "default")"
     min="$(printf '%s' "${params}" | jq -r '.min // ""')"
     max="$(printf '%s' "${params}" | jq -r '.max // ""')"
     ciphers="$(printf '%s' "${params}" | jq -r '.ciphers | join(",")')"
-    echo "the defaults: ${min} .. ${max}, ciphers: '${ciphers}'"
-    if [ "${min}" != "TLSv1_2" ] || [ "${max}" != "TLSv1_3" ] || [ -n "${ciphers}" ]; then
-        echo "the defaults are not what the CRD says: ${params}"
+    echo "the listener without a policy: min '${min}', max '${max}', ciphers '${ciphers}'"
+    if [ "$(printf '%s' "${params}" | jq -r '.found')" != "true" ]; then
+        echo "the listener without a policy is not in the configuration"
+        return 1
+    fi
+    if [ -n "${min}" ] || [ -n "${max}" ] || [ -n "${ciphers}" ]; then
+        echo "the listener without a policy carries TLS parameters: ${params}"
         return 1
     fi
 
-    # 2. minVersion: 1.3 — the floor moves up, the ceiling stays.
+    # 2. The listener with a policy that says nothing about TLS: the
+    #    range is written into the configuration anyway — TLS 1.2 to
+    #    TLS 1.3, the cipher list still Envoy's own. It is the
+    #    **policy** that puts the versions there, not the TLS stanza
+    #    of the policy.
+    params="$(tls_listener_params "${dump}" "tlsnotls")"
+    min="$(printf '%s' "${params}" | jq -r '.min // ""')"
+    max="$(printf '%s' "${params}" | jq -r '.max // ""')"
+    ciphers="$(printf '%s' "${params}" | jq -r '.ciphers | join(",")')"
+    echo "the listener with a policy without TLS settings: ${min} .. ${max}, ciphers: '${ciphers}'"
+    if [ "${min}" != "TLSv1_2" ] || [ "${max}" != "TLSv1_3" ] || [ -n "${ciphers}" ]; then
+        echo "the policy without TLS settings did not put the range in the configuration: ${params}"
+        return 1
+    fi
+
+    # 3. minVersion: 1.3 — the floor moves up, the ceiling stays.
     params="$(tls_listener_params "${dump}" "tls13")"
     min="$(printf '%s' "${params}" | jq -r '.min // ""')"
     max="$(printf '%s' "${params}" | jq -r '.max // ""')"
@@ -5808,7 +5872,7 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 3. maxVersion: 1.2 — the ceiling moves down, the floor stays.
+    # 4. maxVersion: 1.2 — the ceiling moves down, the floor stays.
     params="$(tls_listener_params "${dump}" "tls12only")"
     min="$(printf '%s' "${params}" | jq -r '.min // ""')"
     max="$(printf '%s' "${params}" | jq -r '.max // ""')"
@@ -5818,7 +5882,7 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 4. The cipher list of the listener that has one.
+    # 5. The cipher list of the listener that has one.
     params="$(tls_listener_params "${dump}" "tls12")"
     min="$(printf '%s' "${params}" | jq -r '.min // ""')"
     max="$(printf '%s' "${params}" | jq -r '.max // ""')"
@@ -5830,7 +5894,7 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 5. The handshake: the default listener takes both versions.
+    # 6. The handshake: the default listener takes both versions.
     url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_DEFAULT_PORT}")" || {
         echo "gateway service not found"
         return 1
@@ -5855,7 +5919,30 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 6. The handshake: the listener with minVersion 1.3 refuses
+    # 7. The handshake: the listener with a policy that says nothing
+    #    about TLS takes both versions as well — the range in the
+    #    configuration is the one that is in force.
+    url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_NOTLS_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    tls_handshake "${url}/tls-policy" --tlsv1.2 --tls-max 1.2
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with a policy without TLS settings and a TLS 1.2 client: ${TLS_CODE}"
+    if [ "${TLS_CODE}" != "200" ] || ! grep -q "TLSv1.2" <<<"${verbose}"; then
+        echo "the listener with a policy without TLS settings did not take TLS 1.2: ${TLS_CODE}"
+        return 1
+    fi
+
+    tls_handshake "${url}/tls-policy"
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with a policy without TLS settings and a default client: ${TLS_CODE}"
+    if [ "${TLS_CODE}" != "200" ] || ! grep -q "TLSv1.3" <<<"${verbose}"; then
+        echo "the listener with a policy without TLS settings did not take TLS 1.3: ${TLS_CODE}"
+        return 1
+    fi
+
+    # 8. The handshake: the listener with minVersion 1.3 refuses
     #    TLS 1.2 — the request never reaches the backend, so there is
     #    no answer at all, not an error page.
     url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_13_PORT}")" || {
@@ -5882,7 +5969,7 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 7. The handshake: the listener with maxVersion 1.2 refuses
+    # 9. The handshake: the listener with maxVersion 1.2 refuses
     #    TLS 1.3.
     url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_12ONLY_PORT}")" || {
         echo "gateway service not found"
@@ -5908,7 +5995,7 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 8. The handshake: the cipher list. The client offers only the
+    # 10. The handshake: the cipher list. The client offers only the
     #    cipher the policy allows — and it is the one that is
     #    negotiated.
     url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_12_PORT}")" || {
@@ -5927,7 +6014,7 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 9. The same client, but with the cipher that the policy does
+    # 11. The same client, but with the cipher that the policy does
     #    **not** allow — and that Envoy's default list does allow.
     #    No cipher in common, so the handshake fails.
     tls_handshake "${url}/tls-policy" --tlsv1.2 --tls-max 1.2 \
@@ -5943,7 +6030,7 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 10. The cipher list is about TLS 1.0-1.2 only: a TLS 1.3
+    # 12. The cipher list is about TLS 1.0-1.2 only: a TLS 1.3
     #     client still gets through, with a TLS 1.3 cipher suite.
     tls_handshake "${url}/tls-policy" --tlsv1.3
     verbose="${TLS_VERBOSE}"
@@ -5953,7 +6040,7 @@ case_client_traffic_policy_tls() {
         return 1
     fi
 
-    # 11. Two combinations the API server refuses: a cipher list with
+    # 13. Two combinations the API server refuses: a cipher list with
     #     a minimum of TLS 1.3 (where the list has no effect at all)
     #     and a minimum above the maximum.
     out="$(kubectl apply -f - 2>&1 <<EOF
