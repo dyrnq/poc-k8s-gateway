@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 129 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 130 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 129 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 130 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -264,6 +264,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T126 | the HTTP CONNECT tunnel (the gateway proxies the CONNECT, or terminates it) | `BackendTrafficPolicy.spec.httpUpgrade` 的 CONNECT（nginx 的 `proxy_connect`）：**转发**（默认）是**后端**终结 CONNECT —— 后端（`socat -v`）的**日志**里有 CONNECT 请求行，客户端拿到 **200**（后端给的，Envoy 转手）；**网关终结**（`connect: {terminate: true}`）是**网关**终结 —— 请求头被剥掉、负载当**裸 TCP** 转过去，后端的日志里**只有负载**，客户端拿到网关自己编的 **200**；**没有策略的那条是 404**（那条路由还是 path match，而 HTTP/1.1 的 CONNECT **没有路径**，压根匹配不上）；有 CONNECT 升级的路由在 config_dump 里**不是 path match**（是 `connect_matcher`：HTTP/1.1 的 CONNECT **没有路径**）；`terminate` 在 xDS 里是**空的 `connect_config: {}`**（Envoy 的 `ConnectConfig` 里没有这个字段，**它在不在**才是区别）；上游那头**得答 2xx** 才把连接当成隧道（**101 是临时答复**，隧道起不来，负载回不来）；后端的答复写成 **ConfigMap 里的脚本**（socat 的参数撑不住 `printf` 的引号和换行，shell 死了后端就一个字节也不答，网关拿到 **503**） |
 | T127 | the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout) | `BackendTrafficPolicy.spec.timeout.http` 的三个字段（**GRPCRoute 自己没有超时字段** —— 手册：*"the Gateway API GRPCRoute resource does not (yet) expose a native timeouts field"*）：**`requestTimeout`** 是**整个答复**的时限（**Envoy 默认 15 秒**，而且它盖的是"上游答复被处理完为止"，所以长流会被砍）；**`maxStreamDuration`** 是**整条流**从发出到读完（**只管流式的请求**，非流式不管；`0s` 是无限）；**`streamIdleTimeout`** 是**没动静**的时限（**流在动就不算空闲**）；一条 GRPCRoute **只能挂一条** BackendTrafficPolicy（多一条是 Conflicted）—— 所以三条路由三条策略；对照组（没有策略）**config_dump 里连超时都没有**（用的是 Envoy 的默认值）；被砍的那次调用客户端拿到 **200 + grpc-status 14**（UNAVAILABLE）—— gRPC 的答复把状态放在 **trailer** 里，所以那是个 **trailers-only** 的答复（HTTP 200），Envoy 自己那个 504 按 gRPC 的对照表就是 UNAVAILABLE；答复头已经到过的流被砍，是**流重置**（不是 408） |
 | T128 | the health check log (a line per probe, a line per transition) | Envoy 能把**每一次探针的结果**写成日志（每个事件是**一行 JSON**，Envoy 的 `HealthCheckEvent` 消息的转储），Envoy Gateway 有**两个地方**能开这个日志：`EnvoyProxy.spec.telemetry.healthCheckLog`（**这个网关的所有 xRoute 集群**）和 `BackendTrafficPolicy.spec.healthCheck.active.healthCheckLog`（**一个集群**，并且**它赢** —— 手册：*"takes precedence over the EnvoyProxy.spec.telemetry.healthCheckLog for that specific cluster"*）。旋钮是**去哪儿**（`sinks`，默认 `/dev/stdout`，也就是**容器自己的日志**）和**记什么**（`matches`，四个值，**失败的和成功的必须各写一个**）。实测：**网关那条设置**（`Success` + `Failure`）是**一次探针一行**；**策略那条设置**（`FailureSeriesStart` + `HealthyTransition`）是**一次转折一行** —— 一串失败只记**第一行**，探针一直成功就**一行都不记**（除了主机被加进池子的那一次）。事件本身带探针类型、主机、集群名、时间戳和**恰好一种**事件 |
+| T130 | the defaults of the overload manager (the connections, the heap, the actions) | Envoy Gateway 往**每一个**代理的 **bootstrap** 里写一个 **overload manager**（过载管理器）：它在进程撑不住之前先**卸掉一部分负载**。**没有字段能配它**（手册指向上游 issue #3604，说这些是**实现上的默认值**），所以这一条钉的是**默认值**：**连接数**（每个代理都有：`envoy.resource_monitors.global_downstream_max_connections`，**50000** 条活动的下游连接，**所有 listener 共用**；到了那个数 Envoy **不再接受新的连接**）；**堆**（**只有容器带内存限额的时候才有**：`envoy.resource_monitors.fixed_heap`，最大堆是限额的 **80%**）；**两个动作**（`shrink_heap` 在堆压力 **95%**、`stop_accepting_requests` 在 **98%** —— 后者让**每个新的** HTTP 请求拿到 **503** 和正文 `envoy overloaded`，**已经在跑的**请求和 TCP/UDP 不受影响）；**bypass 的两个 listener**（**就绪探针**和**指标**都写着 `bypass_overload_manager: true` —— **过载的代理照样报 ready**；数据面那个**没有**这个字段）。**没有内存限额是默认**：那个代理**既没有堆的监控，也没有堆的动作**，只有连接数那一条 |
 
 ---
 
@@ -2117,6 +2118,71 @@ AND when the host reaches the healthy threshold and transitions back to healthy"
   cluster 的名字是 `httproute/<命名空间>/<路由>/rule/<i>`。还有，**一行坏 JSON 不能
   把后面的事件一起吞掉**（容器日志里什么都有）。
 
+### Overload Manager 的默认值：连接数、堆的监控和两个动作
+
+Envoy Gateway 往**每一个**它管理的代理的 **bootstrap** 里写一个 **overload
+manager**（过载管理器）：它盯着进程的资源，在进程撑不住之前先**卸掉一部分负载**。
+手册：*"Envoy Gateway configures the Envoy overload manager in the bootstrap of every
+managed Envoy proxy. The overload manager protects the proxy from running out of memory
+or file descriptors by shedding load before the process fails."*
+
+**没有字段能配它** —— 手册：*"There is no dedicated EnvoyProxy field to configure them
+yet, see #3604"*，而且这些是**实现上的默认值**，*"may change in future releases"*。所以
+这一条钉的就是**默认值本身**。
+
+它住在 config_dump 的 **bootstrap** 里（不是 xDS 那一半）：config_dump 的第一个元素
+是 `BootstrapConfigDump`，`bootstrap.overload_manager` 就是它。用例做的对照是**两个
+代理**：一个的容器带**内存限额**，另一个**不带**（不带才是默认）。
+
+| 东西 | 谁有 | 值 |
+|---|---|---|
+| `envoy.resource_monitors.global_downstream_max_connections` | **每个代理都有** | **50000** 条活动的下游连接，**所有 listener 共用**这一个数 |
+| `envoy.resource_monitors.fixed_heap` | **只有容器带内存限额的代理有** | 最大堆 = 限额的 **80%** |
+| `envoy.overload_actions.shrink_heap` | **同上** | 堆压力的 **95%** |
+| `envoy.overload_actions.stop_accepting_requests` | **同上** | 堆压力的 **98%** |
+
+**连接数**（手册 *"Downstream connection limit"*）：到了那个数，Envoy **不再接受新的
+连接**，直到现有的关掉 —— 也就是说它**掐的是连接，不是请求**。
+
+**堆**（手册 *"Heap memory limits"*）：**只有容器带内存限额的时候才有**。最大值是限额的
+**80%**，*"which leaves headroom for memory that is not allocated on the heap"*。这个
+监控报的是**堆压力** —— *"the heap memory used by Envoy divided by that maximum heap
+size"*，也就是**最大堆**的百分之几，**不是**容器内存的百分之几。
+
+**两个动作**（都由堆压力触发）：
+
+| 动作 | 堆压力 | 占容器限额 | 做什么 |
+|---|---|---|---|
+| `shrink_heap` | **95%** | 76% | 定期把空闲的堆内存**还给操作系统** |
+| `stop_accepting_requests` | **98%** | 78.4% | **每个新的** HTTP 请求拿到 **503**，正文是 `envoy overloaded`；**已经在跑的请求**和 **TCP/UDP 流量不受影响** |
+
+那两个百分数是**同一件事的两种说法**：95% 的**最大堆** = 95% × 80% = 76% 的**容器
+限额**。手册那个 1Gi 的例子：最大堆约 **819Mi**，堆用量到约 **803Mi** 就开始拒新请求。
+
+**没有内存限额是默认**，这时候**既没有堆的监控，也没有堆的动作**，*"Only the
+downstream connection limit applies."* —— 这一条在真实的 config_dump 上能直接看到：
+POC 里那个没有限额的 `eg-poc` 代理，它的 `overload_manager` 里**只有连接数那一个**
+monitor，**没有** `resource_monitors` 里的第二项，也**没有** `actions`。
+
+还有两处容易看错：
+
+- **Kubernetes 报的容器内存比 Envoy 量的堆**大。手册：*"The heap usage measured by
+  Envoy is lower than the memory usage of the container reported by Kubernetes, which
+  also counts the Envoy binary, thread stacks and kernel memory charged to the
+  container."* 所以**容器的内存用掉 78.4% 之前，Envoy 可能还没开始拒请求**（反过来说也
+  一样：容器看着还没满，Envoy 可能已经拒了）。
+- **`bypass_overload_manager` 的那两个 listener**：**就绪探针**和**指标**（手册
+  *"Readiness and metrics"*：*"The listener that serves the readiness probe bypasses
+  the overload manager, so an overloaded Envoy proxy keeps reporting ready while it
+  rejects traffic."*）。它们在 config_dump 里的**两个不同的地方** —— 指标那个
+  （`envoy-gateway-proxy-stats-0.0.0.0-19001`）在 **bootstrap 的 static_resources**
+  里，就绪那个（`envoy-gateway-proxy-ready-0.0.0.0-19003`）在 **xDS 的动态
+  listener** 里。数据面那个 listener **没有**这个字段（proto3 的默认值不写进 JSON）。
+
+手册还留了一个后门：*"If you customize the bootstrap with spec.bootstrap in the
+EnvoyProxy resource, a Replace or JSONPatch bootstrap can change or remove the
+overload manager configuration."* —— 改 bootstrap 的话，**你的 bootstrap 说了算**。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -3186,6 +3252,24 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    `always_log_health_check_success=false` 的意思是"只记主机被加进池子的那一次"——
    也就是 `add_healthy_event`。探针一直成功的时候，这个集群**一行都不记**（除了
    主机进池子那一次）。想看"每一次成功的探针"，得写 `Success`（T128）。
+97. **Overload Manager 住在 bootstrap 里，不在 xDS 那一半**。它在 config_dump 的
+   **第一个**元素（`BootstrapConfigDump`）的 `bootstrap.overload_manager` 里 —— 去找
+   `dynamic_resources` 是找不到它的（T130）。
+98. **堆的监控和堆的动作，只有容器带内存限额的时候才有**。**没有限额是默认** —— 那个
+   代理的 `overload_manager` 里**只有连接数那一个** monitor，`actions` **整个没有**。
+   拿着一个代理的结论去说另一个代理，是说不通的（T130）。
+99. **堆压力不是"容器的内存用了多少"**。它是**堆用量 ÷ 最大堆**，而最大堆是限额的
+   **80%**。所以 `shrink_heap` 的 95% 是**容器限额的 76%**，`stop_accepting_requests`
+   的 98% 是**78.4%**。而且 Envoy 量的堆**比 Kubernetes 报的容器内存小**（二进制、
+   线程栈、内核内存都算在容器头上），所以**容器看着还没满，Envoy 可能已经拒请求了**
+   （T130）。
+100. **过载的代理照样报 ready**。**就绪探针**和**指标**那两个 listener 都写着
+    `bypass_overload_manager: true`（就绪那个在 **xDS 的动态 listener** 里，指标那个
+    在 **bootstrap 的 static_resources** 里 —— 两个地方都得找）。数据面那个 listener
+    **没有**这个字段：proto3 的默认值不写进 JSON，**"没有这个字段"就是"不 bypass"**
+    （T130）。
+101. **连接数到顶的时候，Envoy 掐的是连接，不是请求**：*"Envoy rejects new connections
+    until existing ones close."* —— 已经在跑的请求**不受影响**（T130）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -3299,6 +3383,16 @@ gRPC 超时那条用例（T127）的解析助手归
 日志里**所有集群的事件都在**，cluster 的名字是
 `httproute/<命名空间>/<路由>/rule/<i>`，只差路由名的后缀）。单测里还有一行**坏
 JSON**：一行坏行不能把后面的事件一起吞掉。
+
+Overload Manager 那条用例（T130）的解析助手归
+`tests/unit/test_overload_manager_helpers.sh` 管：**从 config_dump 里取出 overload
+manager**、**某个监控的某个字段**（连接数、堆）、**监控和动作的名字**、**动作的
+阈值**，以及**某个 listener 是不是 bypass 掉了这个管理器**。
+读错了的话，"这个代理有堆的监控"和"这个代理没有"读出来是一样的 —— 而那正是这一条
+要证明的差别（两个代理只差一个内存限额）；更要紧的是**把一个代理的结论读成另一个
+代理的**：连接数那个数**两个代理都一样**（50000），所以**读错代理也看不出来**。
+单测里还有**两份 config_dump**（一份带堆的监控和两个动作，一份不带），以及**不是
+config_dump 的东西** —— 解析助手不能因为输入不是 dump 就整个崩掉。
 
 ---
 

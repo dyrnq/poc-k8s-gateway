@@ -7518,6 +7518,254 @@ case_health_check_log() {
     echo "the health check log: the setting of the gateway logs every probe, the setting of the policy only the transitions"
 }
 
+# ---------------------------------------------------------------------------
+# The overload manager
+# ---------------------------------------------------------------------------
+
+# The gateway with the memory limit, the one without it, and the ports
+# of their listeners.
+POC_OVERLOAD_GATEWAY="${POC_OVERLOAD_GATEWAY:-eg-poc-overload}"
+POC_OVERLOAD_NOLIMIT_GATEWAY="${POC_OVERLOAD_NOLIMIT_GATEWAY:-eg-poc-overload-nolimit}"
+
+# The memory limit of the container of the first proxy, in bytes.
+#
+# The manifest gives the limit as 256Mi, and the heap monitor of the
+# proxy watches 80% of it.
+POC_OVERLOAD_MEMORY_LIMIT_BYTES="${POC_OVERLOAD_MEMORY_LIMIT_BYTES:-268435456}"
+
+# The overload manager of a config dump.
+#
+# The bootstrap is the first element of the config dump (the
+# BootstrapConfigDump), and the overload manager is one of its fields.
+#
+# Usage: overload_manager_of <config-dump>
+overload_manager_of() {
+    printf '%s' "$1" | jq -c '
+        .configs[]?
+        | select(."@type"? == "type.googleapis.com/envoy.admin.v3.BootstrapConfigDump")
+        | .bootstrap.overload_manager // empty
+    ' 2>/dev/null
+}
+
+# The overload manager of the bootstrap of a proxy.
+#
+# Usage: overload_manager <gateway>
+overload_manager() {
+    local gw="$1" dump
+    dump="$(envoy_admin_fetch "/config_dump" "${gw}")" || return 1
+    overload_manager_of "${dump}"
+}
+
+# A field of the resource monitor of the given name.
+#
+# The two monitors of the defaults are the connections (the field is
+# max_active_downstream_connections) and the heap (the field is
+# max_heap_size_bytes). The numbers of the protobuf are strings in the
+# JSON, so they are read as they are.
+#
+# Usage: overload_monitor_value <overload-manager> <monitor> <field>
+overload_monitor_value() {
+    jq -r --arg name "$2" --arg field "$3" '
+        (.resource_monitors // [])[]
+        | select(.name == $name)
+        | .typed_config[$field] // empty
+    ' <<<"$1" 2>/dev/null
+}
+
+# The names of the resource monitors of the overload manager.
+#
+# Usage: overload_monitor_names <overload-manager>
+overload_monitor_names() {
+    jq -r '(.resource_monitors // [])[].name' <<<"$1" 2>/dev/null
+}
+
+# The threshold of the overload action of the given name.
+#
+# The action watches the heap monitor, and the threshold is a share of
+# the maximum heap: 0.95 for shrink_heap and 0.98 for
+# stop_accepting_requests.
+#
+# Usage: overload_action_threshold <overload-manager> <action>
+overload_action_threshold() {
+    jq -r --arg name "$2" '
+        (.actions // [])[]
+        | select(.name == $name)
+        | (.triggers // [])[].threshold.value // empty
+    ' <<<"$1" 2>/dev/null
+}
+
+# The names of the actions of the overload manager.
+#
+# Usage: overload_action_names <overload-manager>
+overload_action_names() {
+    jq -r '(.actions // [])[].name' <<<"$1" 2>/dev/null
+}
+
+# Whether the listeners whose name starts with the given prefix bypass
+# the overload manager.
+#
+# The listeners of a proxy are in two places: the ones of the bootstrap
+# (the metrics) and the ones of the xDS (the readiness probe and the
+# data plane). "true" when they bypass the manager, "false" when they
+# do not, and nothing when there is no listener with that name.
+#
+# Usage: overload_listener_bypass <config-dump> <prefix>
+overload_listener_bypass() {
+    local dump="$1" prefix="$2"
+    jq -r --arg prefix "$prefix" '
+        [ (.configs[]?
+            | select(."@type"? == "type.googleapis.com/envoy.admin.v3.BootstrapConfigDump")
+            | .bootstrap.static_resources.listeners[]?),
+          (.configs[]?
+            | select(."@type"? == "type.googleapis.com/envoy.admin.v3.ListenersConfigDump")
+            | .dynamic_listeners[]?.active_state.listener) ]
+        | map(select(((.name? // "") | startswith($prefix))))
+        | if length == 0 then empty
+          elif (.[0].bypass_overload_manager == true) then "true"
+          else "false" end
+    ' <<<"${dump}" 2>/dev/null
+}
+
+# The overload manager of the defaults of Envoy Gateway.
+#
+# Envoy Gateway writes an overload manager into the bootstrap of every
+# proxy: the manager watches the resources of the process and, before
+# the process falls over, it sheds load.
+#
+# There is no field to configure it (the manual points at the upstream
+# issue #3604), so the case breaks the defaults themselves:
+#
+#   * the connection limit — every proxy has one: 50000 downstream
+#     connections, shared by all the listeners of the proxy;
+#   * the heap monitor — only when the container of Envoy has a memory
+#     limit: the maximum heap is 80% of that limit;
+#   * the two actions of the heap — shrink_heap at 95% of the maximum
+#     heap and stop_accepting_requests at 98% (the new requests get a
+#     503 and the body "envoy overloaded");
+#   * the listeners that bypass the manager — the one of the readiness
+#     probe and the one of the metrics.
+#
+# The case compares two proxies: the first one has a memory limit, the
+# second one has none — the second one is the default, and it has
+# neither the heap monitor nor the actions of the heap.
+case_overload_manager_defaults() {
+    local limited unlimited
+    local connections_limited connections_unlimited
+    local heap heap_expected heap_unlimited
+    local shrink stop
+    local monitors_unlimited actions_unlimited
+    local dump
+    local ready_bypass stats_bypass data_bypass
+
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_OVERLOAD_GATEWAY}" 300 || return 1
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_OVERLOAD_NOLIMIT_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_OVERLOAD_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_OVERLOAD_NOLIMIT_GATEWAY}" 300 || return 1
+
+    limited="$(overload_manager "${POC_OVERLOAD_GATEWAY}")" || {
+        echo "no overload manager in the bootstrap of ${POC_OVERLOAD_GATEWAY}"
+        return 1
+    }
+    unlimited="$(overload_manager "${POC_OVERLOAD_NOLIMIT_GATEWAY}")" || {
+        echo "no overload manager in the bootstrap of ${POC_OVERLOAD_NOLIMIT_GATEWAY}"
+        return 1
+    }
+    if [ -z "${limited}" ] || [ -z "${unlimited}" ]; then
+        echo "the bootstrap of a proxy has no overload manager"
+        echo "  with a memory limit: ${limited:-<nothing>}"
+        echo "  without a memory limit: ${unlimited:-<nothing>}"
+        return 1
+    fi
+
+    # 1. The limit of the connections: every proxy has one, and it is
+    #    the same for the two of them.
+    connections_limited="$(overload_monitor_value "${limited}" \
+        "envoy.resource_monitors.global_downstream_max_connections" \
+        "max_active_downstream_connections")"
+    connections_unlimited="$(overload_monitor_value "${unlimited}" \
+        "envoy.resource_monitors.global_downstream_max_connections" \
+        "max_active_downstream_connections")"
+    echo "the limit of the connections: ${connections_limited:-<none>} (with a memory limit), ${connections_unlimited:-<none>} (without)"
+    if [ "${connections_limited}" != "50000" ]; then
+        echo "the limit of the connections is ${connections_limited:-<none>}, not 50000"
+        return 1
+    fi
+    if [ "${connections_unlimited}" != "50000" ]; then
+        echo "the limit of the connections of the proxy without a memory limit is ${connections_unlimited:-<none>}, not 50000"
+        return 1
+    fi
+
+    # 2. The monitor of the heap: only the proxy with a memory limit
+    #    has one, and its maximum heap is 80% of that limit.
+    heap_expected=$((POC_OVERLOAD_MEMORY_LIMIT_BYTES * 8 / 10))
+    heap="$(overload_monitor_value "${limited}" \
+        "envoy.resource_monitors.fixed_heap" "max_heap_size_bytes")"
+    heap_unlimited="$(overload_monitor_value "${unlimited}" \
+        "envoy.resource_monitors.fixed_heap" "max_heap_size_bytes")"
+    echo "the maximum heap of the proxy with a memory limit: ${heap:-<none>} bytes (80% of ${POC_OVERLOAD_MEMORY_LIMIT_BYTES})"
+    echo "the maximum heap of the proxy without a memory limit: ${heap_unlimited:-<none>} bytes"
+    if [ "${heap}" != "${heap_expected}" ]; then
+        echo "the maximum heap is ${heap:-<none>} bytes, not ${heap_expected} (80% of the memory limit)"
+        return 1
+    fi
+    if [ -n "${heap_unlimited}" ]; then
+        echo "the proxy without a memory limit has a heap monitor: ${heap_unlimited} bytes"
+        return 1
+    fi
+
+    # 3. The two actions of the heap — and only the proxy with the
+    #    monitor of the heap has them.
+    shrink="$(overload_action_threshold "${limited}" \
+        "envoy.overload_actions.shrink_heap")"
+    stop="$(overload_action_threshold "${limited}" \
+        "envoy.overload_actions.stop_accepting_requests")"
+    monitors_unlimited="$(overload_monitor_names "${unlimited}")"
+    actions_unlimited="$(overload_action_names "${unlimited}")"
+    echo "the threshold of shrink_heap: ${shrink:-<none>}, the threshold of stop_accepting_requests: ${stop:-<none>}"
+    echo "the monitors of the proxy without a memory limit: ${monitors_unlimited:-<none>}"
+    echo "the actions of the proxy without a memory limit: ${actions_unlimited:-<none>}"
+    if [ "${shrink}" != "0.95" ]; then
+        echo "the threshold of shrink_heap is ${shrink:-<none>}, not 0.95"
+        return 1
+    fi
+    if [ "${stop}" != "0.98" ]; then
+        echo "the threshold of stop_accepting_requests is ${stop:-<none>}, not 0.98"
+        return 1
+    fi
+    if [ -n "${actions_unlimited}" ]; then
+        echo "the proxy without a memory limit has the actions of the heap: ${actions_unlimited}"
+        return 1
+    fi
+
+    # 4. The listeners that bypass the manager: the readiness probe and
+    #    the metrics. The data plane does not bypass it.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_OVERLOAD_GATEWAY}")" || {
+        echo "no config dump for ${POC_OVERLOAD_GATEWAY}"
+        return 1
+    }
+    ready_bypass="$(overload_listener_bypass "${dump}" "envoy-gateway-proxy-ready")"
+    stats_bypass="$(overload_listener_bypass "${dump}" "envoy-gateway-proxy-stats")"
+    data_bypass="$(overload_listener_bypass "${dump}" \
+        "${POC_NAMESPACE}/${POC_OVERLOAD_GATEWAY}/")"
+    echo "the readiness probe bypasses the overload manager: ${ready_bypass:-<no listener>}"
+    echo "the metrics bypass the overload manager: ${stats_bypass:-<no listener>}"
+    echo "the listener of the data plane bypasses the overload manager: ${data_bypass:-<no listener>}"
+    if [ "${ready_bypass}" != "true" ]; then
+        echo "the listener of the readiness probe does not bypass the overload manager"
+        return 1
+    fi
+    if [ "${stats_bypass}" != "true" ]; then
+        echo "the listener of the metrics does not bypass the overload manager"
+        return 1
+    fi
+    if [ "${data_bypass}" != "false" ]; then
+        echo "the listener of the data plane bypasses the overload manager — it should not"
+        return 1
+    fi
+
+    echo "the overload manager: the connections are limited to 50000, the heap is watched only when the container has a memory limit"
+}
+
 # A Lua filter in the data plane.
 #
 # The EnvoyExtensionPolicy attaches a Lua script to the /lua route. The
@@ -13645,6 +13893,7 @@ validate() {
     run_case "T126 the HTTP CONNECT tunnel (the gateway proxies the CONNECT or terminates it)" case_http_connect_tunnel
     run_case "T127 the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout)" case_grpc_timeouts
     run_case "T128 the health check log (a line per probe, a line per transition)" case_health_check_log
+    run_case "T130 the defaults of the overload manager (the connections, the heap, the actions)" case_overload_manager_defaults
 
     echo
     echo "=========================================="

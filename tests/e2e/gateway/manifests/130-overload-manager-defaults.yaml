@@ -1,0 +1,145 @@
+# The overload manager of the defaults of Envoy Gateway.
+#
+# Envoy Gateway writes an overload manager into the bootstrap of every
+# proxy it manages: the manager watches the resources of the process
+# and, before the process falls over, it sheds load.
+#
+# There is no field to configure it (the manual points at the upstream
+# issue #3604), so this case breaks **the defaults**:
+#
+#   * the connection limit — every proxy has one: 50000 downstream
+#     connections, shared by all the listeners of the proxy;
+#   * the heap monitor — only when the container of Envoy has a
+#     **memory limit**: the maximum heap is 80% of that limit;
+#   * the two actions of the heap — shrink_heap at 95% of the maximum
+#     heap and stop_accepting_requests at 98% (the new requests get a
+#     503 and the body "envoy overloaded");
+#   * the listeners that **bypass** the manager — the one of the
+#     readiness probe and the one of the metrics: an overloaded proxy
+#     still reports ready.
+#
+# The case compares two proxies: the first one has a memory limit, the
+# second one has none — the second one is the default, and it has
+# neither the heap monitor nor the actions of the heap.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-overload-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+            # The memory limit is what turns the heap monitor on: the
+            # maximum heap of the proxy is 80% of this number.
+            limits:
+              memory: 256Mi
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-overload-nolimit-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+            # No memory limit: that is the default. A proxy without one
+            # has neither the heap monitor nor the actions of the heap.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-overload
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-overload-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8475
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-overload
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-overload
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /overload
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-overload-nolimit
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-overload-nolimit-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8476
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-overload-nolimit
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-overload-nolimit
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /overload-nolimit
+      backendRefs:
+        - name: echo-v1
+          port: 8080
