@@ -67,7 +67,22 @@ install_k3s() {
         #
         # get.k3s.io reads INSTALL_K3S_EXEC from the environment and puts
         # it into the systemd unit.
-        export INSTALL_K3S_EXEC="server --disable=traefik"
+        #
+        # The Pod limit is raised on purpose: k3s lets a node hold 110
+        # Pods, and this POC needs more than that. Every case that has
+        # a Gateway of its own brings an Envoy Deployment and a Service
+        # with it (a LoadBalancer Service takes an svclb Pod as well),
+        # and there are around forty backend Deployments on top of
+        # that. The limit was reached in the CI run of 2026-12-19: the
+        # Pod of the admission control case stayed Pending with "Too
+        # many pods", the Gateway never got programmed ("NoResources —
+        # Envoy replicas unavailable"), and the setup step timed out
+        # after 300 seconds without a single assertion.
+        #
+        # The number is not a resource question: the Pods of this POC
+        # are tiny (the Envoy ones ask for 20m of CPU and 128Mi), it
+        # is the *count* that ran out.
+        export INSTALL_K3S_EXEC="server --disable=traefik --kubelet-arg=maximum-pods=500"
         # get.k3s.io reads INSTALL_K3S_VERSION from the environment and
         # installs exactly that version rather than whatever `stable`
         # currently points at.
