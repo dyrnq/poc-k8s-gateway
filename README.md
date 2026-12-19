@@ -262,7 +262,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T124 | the TLS parameters of the frontend (the versions and the ciphers) | `ClientTrafficPolicy.spec.tls` 的三个旋钮（nginx 的 `ssl-protocols` / `ssl-ciphers`）：**版本范围是策略写进配置的，不是网关自己写的**（没有策略的 listener，config_dump 里**连 `tls_params` 都没有**；范围靠握手证明）；**只要有策略碰着 listener，范围就会被写进去 —— 哪怕那份策略的 `tls` 一节一个字都没有**（写的是 TLS 1.2 到 1.3，**密码套件列表是空的** —— 空的意思是"用 Envoy 自己那一份"，不是"不许用"）；`minVersion` 和 `maxVersion` **各管一头**（写 `minVersion: "1.3"` 只升地板，写 `maxVersion: "1.2"` 只降天花板）；**握手能看出来**：被拒的客户端**没有答复**（状态码 000，alert protocol version），不是错误页；**密码套件列表是收窄不是替换**（只提供列表外那个套件的客户端 —— 哪怕它在 Envoy 的默认列表里 —— 没有共同套件，握手失败）；**它管不到 TLS 1.3**（CRD：*"This setting has no effect for TLS 1.3"* —— TLS 1.3 的客户端照样通）；CRD 里的 CEL **直接拒掉**两种组合（`minVersion: "1.3"` + `ciphers`、`minVersion` 大于 `maxVersion`）—— 策略**根本不会被创建** |
 | T125 | the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes) | `listener.tls.mode` 的两个值（nginx 的 `listen 443 ssl` 和 `listen 443`）：**Terminate** 是网关握手、后端收到**明文**（后端是个只会说 HTTP 的应用，它能答就是证据）；**Passthrough** 是密文原样过去、后端自己终止 TLS（后端是个 `socat -v` 的裸 TCP 回声，**它自己的日志**里有 ClientHello 的 SNI、**没有** `GET /`）；**选后端的方式不一样**：**TCPRoute 不看 SNI**（一个 listener 只能一个后端），**TLSRoute 看 SNI**（一个 listener 挂多个后端，客户端要的名字决定去哪一个）；**Passthrough 那条客户端没有答复**（000，后端答不了密文），所以要靠**集群计数器**（`upstream_cx_total`）证明连接确实到了后端；**Passthrough 的 listener 连传输套接字都没有**（网关没有证书可握手） |
 | T126 | the HTTP CONNECT tunnel (the gateway proxies the CONNECT, or terminates it) | `BackendTrafficPolicy.spec.httpUpgrade` 的 CONNECT（nginx 的 `proxy_connect`）：**转发**（默认）是**后端**终结 CONNECT —— 后端（`socat -v`）的**日志**里有 CONNECT 请求行，客户端拿到 **200**（后端给的，Envoy 转手）；**网关终结**（`connect: {terminate: true}`）是**网关**终结 —— 请求头被剥掉、负载当**裸 TCP** 转过去，后端的日志里**只有负载**，客户端拿到网关自己编的 **200**；**没有策略的那条是 404**（那条路由还是 path match，而 HTTP/1.1 的 CONNECT **没有路径**，压根匹配不上）；有 CONNECT 升级的路由在 config_dump 里**不是 path match**（是 `connect_matcher`：HTTP/1.1 的 CONNECT **没有路径**）；`terminate` 在 xDS 里是**空的 `connect_config: {}`**（Envoy 的 `ConnectConfig` 里没有这个字段，**它在不在**才是区别）；上游那头**得答 2xx** 才把连接当成隧道（**101 是临时答复**，隧道起不来，负载回不来）；后端的答复写成 **ConfigMap 里的脚本**（socat 的参数撑不住 `printf` 的引号和换行，shell 死了后端就一个字节也不答，网关拿到 **503**） |
-| T127 | the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout) | `BackendTrafficPolicy.spec.timeout.http` 的三个字段（**GRPCRoute 自己没有超时字段** —— 手册：*"the Gateway API GRPCRoute resource does not (yet) expose a native timeouts field"*）：**`requestTimeout`** 是**整个答复**的时限（**Envoy 默认 15 秒**，而且它盖的是"上游答复被处理完为止"，所以长流会被砍）；**`maxStreamDuration`** 是**整条流**从发出到读完（**只管流式的请求**，非流式不管；`0s` 是无限）；**`streamIdleTimeout`** 是**没动静**的时限（**流在动就不算空闲**）；一条 GRPCRoute **只能挂一条** BackendTrafficPolicy（多一条是 Conflicted）—— 所以三条路由三条策略；对照组（没有策略）**config_dump 里连超时都没有**（用的是 Envoy 的默认值）；被砍的那次调用客户端拿到 **504 + grpc-status 4**（DEADLINE_EXCEEDED）；答复头已经到过的流被砍，是**流重置**（不是 408） |
+| T127 | the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout) | `BackendTrafficPolicy.spec.timeout.http` 的三个字段（**GRPCRoute 自己没有超时字段** —— 手册：*"the Gateway API GRPCRoute resource does not (yet) expose a native timeouts field"*）：**`requestTimeout`** 是**整个答复**的时限（**Envoy 默认 15 秒**，而且它盖的是"上游答复被处理完为止"，所以长流会被砍）；**`maxStreamDuration`** 是**整条流**从发出到读完（**只管流式的请求**，非流式不管；`0s` 是无限）；**`streamIdleTimeout`** 是**没动静**的时限（**流在动就不算空闲**）；一条 GRPCRoute **只能挂一条** BackendTrafficPolicy（多一条是 Conflicted）—— 所以三条路由三条策略；对照组（没有策略）**config_dump 里连超时都没有**（用的是 Envoy 的默认值）；被砍的那次调用客户端拿到 **200 + grpc-status 14**（UNAVAILABLE）—— gRPC 的答复把状态放在 **trailer** 里，所以那是个 **trailers-only** 的答复（HTTP 200），Envoy 自己那个 504 按 gRPC 的对照表就是 UNAVAILABLE；答复头已经到过的流被砍，是**流重置**（不是 408） |
 
 ---
 
@@ -2011,7 +2011,7 @@ is rejected as Conflicted"* —— 所以这条用例是**三条路由三条策�
 
 | 路由 | 策略 | 这次调用 | 结果 |
 |---|---|---|---|
-| control | 没有策略 | 答复晚 20 秒 | **15 秒被砍**：**504**，gRPC 状态 **4**（DEADLINE_EXCEEDED） |
+| control | 没有策略 | 答复晚 20 秒 | **15 秒被砍**：**200**（trailers-only），gRPC 状态 **14**（UNAVAILABLE） |
 | request | `requestTimeout: 0s` | 答复晚 20 秒 | **通了**：200，gRPC 状态 0，**20 秒** |
 | stream | `maxStreamDuration: 5s` | 每 2 秒一个帧，10 个 | **5 秒被砍**：来了 3 个帧，然后流重置 |
 | idle | `streamIdleTimeout: 2s` | 一个帧之后沉默 10 秒 | **2 秒被砍**：1 个帧，然后流重置 |
@@ -2033,13 +2033,20 @@ is rejected as Conflicted"* —— 所以这条用例是**三条路由三条策�
   code if no upstream response header has been received, otherwise a stream reset
   occurs"*。这条用例里被砍的流**答复头早就到了**（第一个帧一来就带上了头），所以
   客户端看到的是**流重置**，不是 408；而**请求超时**那一次（后端 20 秒后才答复）拿到
-  的是**网关自己编的 504**，外加 gRPC 状态 **4**（DEADLINE_EXCEEDED）。两种情况别
-  当成同一个。手册在验证那一节里也是这么说的：*"a unary call that exceeds
-  requestTimeout returns gRPC status DEADLINE_EXCEEDED (HTTP 504)"*。
-- **网关自己编的答复不是 gRPC 帧。** 那个 504 的正文是**文本**（Envoy 的
-  `upstream request timeout`），不是 gRPC 的帧 —— 客户端要是把它当帧读，前五个字节
-  会"宣布"一个两 GB 的帧，然后把整个答复读成"流断了"。客户端因此**按状态码**分
-  两路：200 才当 gRPC 帧读，其余当文本读（客户端自己的离线单测守着这一条）。
+  的是**网关自己编的答复**。两种情况别当成同一个。
+- **网关自己编的那个答复是 gRPC 的答复，状态在 trailer 里。** 答复头还没到就被砍
+  的时候，Envoy 编的是一条 **trailers-only** 的 gRPC 答复：**HTTP 200**、
+  `content-type: application/grpc`、**状态在 trailer 里**、**正文一个字也没有**
+  （Envoy 的 `prepareLocalReply`：gRPC 的请求一律把状态码改成 200，把 gRPC 状态放进
+  trailer）。所以客户端读到的是 **0 个帧**、**没有错误**，状态得从 trailer 里读 ——
+  HTTP 状态码在这里**什么也说明不了**。
+- **请求超时给的是 UNAVAILABLE，不是 DEADLINE_EXCEEDED。** Envoy 内部那个答复是
+  **504**（*"upstream request timeout"*），而 gRPC 的对照表（*"the HTTP to gRPC
+  status code mapping"*）里 **504 → UNAVAILABLE（14）** —— 手册在验证那一节里写的
+  是 *"a unary call that exceeds requestTimeout returns gRPC status DEADLINE_EXCEEDED
+  (HTTP 504)"*，**实测不是这样**（DEADLINE_EXCEEDED 是 `maxStreamDuration` 那条路
+  的状态：Envoy 的 `onStreamMaxDurationReached` 明确写死了
+  `DeadlineExceeded`）。别照着手册写断言，也别照着手册理解客户端看到的东西。
 - **`maxStreamDuration` 只管流式的请求。** 手册：*"It does not apply to non-streaming
   requests"* —— 一次性到齐的答复由 `requestTimeout` 管。
 
@@ -3075,13 +3082,18 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    文档：*"If the timeout fires, the stream is terminated with a 408 Request Timeout
    error code if no upstream response header has been received, otherwise a stream
    reset occurs"*。答复头**还没到**的那次（后端 20 秒后才答复）拿到的是**网关自己
-   编的 504**，外加 gRPC 状态 **4**（DEADLINE_EXCEEDED）；答复头**已经到过**的流被
+   编的答复**（trailers-only 的 gRPC 答复，见下一条）；答复头**已经到过**的流被
    砍，是**流重置**（客户端看到流错误，不是状态码）。两种情况别当成同一个（T127）。
-89. **网关自己编的答复不是 gRPC 帧**。那个 504 的正文是**文本**（Envoy 的
-   `upstream request timeout`）。客户端要是把它当帧读，前五个字节会"宣布"一个两
-   GB 的帧（`0x75707472`），然后要么读出一个两 GB 的缓冲，要么报"流断了"—— 把
-   "网关超时了"读成"后端的流断了"。按**状态码**分两路才对：200 才当 gRPC 帧读，
-   其余当文本读（T127）。
+89. **网关自己编的那个答复是 gRPC 的答复，状态在 trailer 里**。Envoy 内部那个答复
+   是 **504**（*"upstream request timeout"*），但**发给客户端的时候不是 504**：
+   gRPC 的请求一律被改成一条 **trailers-only** 的答复 —— **HTTP 200**、
+   `content-type: application/grpc`、**状态在 trailer 里**、**正文一个字也没有**
+   （Envoy 的 `prepareLocalReply`）。所以客户端读到的是 **0 个帧**、**没有错误**，
+   状态得从 trailer 里读；**HTTP 状态码在这里什么也说明不了**。而那个 gRPC 状态
+   是 **14（UNAVAILABLE）** —— gRPC 的对照表里 **504 → UNAVAILABLE**（Envoy 自己
+   的 `httpToGrpcStatus`）；手册在验证那一节里写的 *"a unary call that exceeds
+   requestTimeout returns gRPC status DEADLINE_EXCEEDED (HTTP 504)"* **对不上**，
+   DEADLINE_EXCEEDED 是 `maxStreamDuration` 那条路的状态（T127）。
 90. **把请求超时刻成 `0s`，空闲超时也跟着变成 `0s`**。Envoy Gateway 怕**空闲超时
    比请求超时短**（流先被空闲超时砍掉，请求超时还没到），所以没有策略写空闲超时时
    它拿请求超时当空闲超时；请求超时一关，空闲超时也就一起关了（`idle_timeout: 0s`，

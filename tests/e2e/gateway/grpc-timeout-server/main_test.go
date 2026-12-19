@@ -136,3 +136,34 @@ func TestCallGatewayAnswer(t *testing.T) {
 		t.Errorf("the failure is %q, want the text of the answer: %s", result.failure, result)
 	}
 }
+
+// The answer the gateway really sends when it cuts a gRPC call: a
+// trailers-only answer — HTTP 200, the status of the call in the
+// header, and no body at all.
+//
+// The status of the call is in the trailer, not in the HTTP status:
+// the client has to read it there, and the HTTP status (200) says
+// nothing about the call having failed.
+func TestCallGatewayTrailersOnly(t *testing.T) {
+	server := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Grpc-Status", "14")
+		w.WriteHeader(http.StatusOK)
+	}), &http2.Server{}))
+	t.Cleanup(server.Close)
+
+	result := doCall(testTarget(server), "/poc.Timeout/Sleep?seconds=20")
+
+	if result.httpStatus != http.StatusOK {
+		t.Errorf("the HTTP status is %d, want 200: %s", result.httpStatus, result)
+	}
+	if result.grpcStatus != "14" {
+		t.Errorf("the status of the call is %q, want 14: %s", result.grpcStatus, result)
+	}
+	if result.frames != 0 {
+		t.Errorf("the answer holds %d frames, want 0: %s", result.frames, result)
+	}
+	if result.failure != "" {
+		t.Errorf("the failure is %q, want nothing: %s", result.failure, result)
+	}
+}

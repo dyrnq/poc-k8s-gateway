@@ -6840,7 +6840,7 @@ _route_timeout_is() {
 #
 # The report is one line:
 #
-#   RESULT frames=3 elapsed=5.02 grpc_status=4 http_status=504 error=...
+#   RESULT frames=0 elapsed=15.01 grpc_status=14 http_status=200 error=...
 #
 # The error is the last field and may hold spaces, so it is taken as
 # the rest of the line.
@@ -6991,7 +6991,10 @@ case_grpc_timeouts() {
 
     # 2. The control: the default request timeout of Envoy is 15
     #    seconds, and it cuts a call that takes longer. The answer is
-    #    the gateway's own — a 504 with the status DEADLINE_EXCEEDED.
+    #    the gateway's own, and it is a gRPC answer: a call that is cut
+    #    before any answer comes back gets a trailers-only response —
+    #    HTTP 200, the status in the trailer. Envoy maps its own 504
+    #    to UNAVAILABLE (14), the table of the gRPC protocol says so.
     out="$(grpc_timeout_call "${host}" "${POC_GRPC_TIMEOUT_CONTROL_PORT}" \
         "/poc.Timeout/Sleep?seconds=20")"
     report="$(printf '%s\n' "${out}" | grep -E '^RESULT ' | head -1)"
@@ -7003,16 +7006,21 @@ case_grpc_timeouts() {
     elapsed="$(grpc_result_field "${report}" elapsed)"
     http_status="$(grpc_result_field "${report}" http_status)"
     grpc_status="$(grpc_result_field "${report}" grpc_status)"
+    frames="$(grpc_result_field "${report}" frames)"
     if ! duration_in_range "${elapsed}" 13 18; then
         echo "the call of the control took ${elapsed}s — the default timeout of 15s did not cut it"
         return 1
     fi
-    if [ "${http_status}" != "504" ]; then
-        echo "the control answered ${http_status}, not the 504 of the request timeout"
+    if [ "${http_status}" != "200" ]; then
+        echo "the control answered ${http_status}, not the 200 of a gRPC answer"
         return 1
     fi
-    if [ "${grpc_status}" != "4" ]; then
-        echo "the status of the call of the control is ${grpc_status}, not 4 (DEADLINE_EXCEEDED)"
+    if [ "${grpc_status}" != "14" ]; then
+        echo "the status of the call of the control is ${grpc_status}, not 14 (UNAVAILABLE)"
+        return 1
+    fi
+    if [ "${frames}" != "0" ]; then
+        echo "the control got ${frames} frames — the answer of the backend came through"
         return 1
     fi
 
