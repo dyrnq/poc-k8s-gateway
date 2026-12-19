@@ -1,0 +1,234 @@
+# The health check log: the result of every probe as a JSON line.
+#
+# Envoy can write the result of every health check probe into a log:
+# the event is a JSON dump of a `HealthCheckEvent` message. Envoy
+# Gateway turns that on in two places:
+#
+#   EnvoyProxy.spec.telemetry.healthCheckLog     every cluster of the gateway
+#   BackendTrafficPolicy...healthCheck.active.healthCheckLog   one cluster
+#
+# The second one wins for its own cluster (the manual: "the
+# healthCheckLog in a BackendTrafficPolicy takes precedence over the
+# EnvoyProxy.spec.telemetry.healthCheckLog for that specific cluster").
+#
+# The knobs of the log are the sinks (where the lines go — /dev/stdout
+# by default) and the matches (which probe results are logged at all):
+#
+#   Success              every successful probe
+#   Failure              every failed probe
+#   FailureSeriesStart   only the first failed probe of a run of failures
+#   HealthyTransition    only the first successful probe of a run of successes
+#
+# The case compares two clusters of one gateway:
+#
+#   every        the setting of the gateway (Success + Failure): a line
+#                per probe
+#   transitions  its own setting (FailureSeriesStart + HealthyTransition):
+#                a line per transition, not per probe
+#
+# The backend is the gRPC health server of the T116 case: the probes
+# are gRPC health probes, and the case breaks the health service to
+# make them fail.
+#
+# The threshold is ten failures on purpose: the case watches a few
+# probes, and a host that is thrown out of the pool would stop being
+# probed at all — then there would be nothing left to count.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grpc-health-log
+  namespace: eg-poc
+  labels:
+    app: grpc-health-log
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grpc-health-log
+  template:
+    metadata:
+      labels:
+        app: grpc-health-log
+    spec:
+      containers:
+        - name: grpc-health
+          # The image is built by the CI job and imported into the
+          # cluster's containerd (see .github/workflows/envoy-gateway-poc.yml).
+          image: poc-grpc-health:local
+          imagePullPolicy: Never
+          args:
+            - --listen=:8080
+          ports:
+            - name: grpc
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grpc-health-log
+  namespace: eg-poc
+spec:
+  selector:
+    app: grpc-health-log
+  ports:
+    - name: grpc
+      port: 8080
+      targetPort: 8080
+      # The GRPC probe is an HTTP/2 request: this is what tells Envoy
+      # Gateway to talk HTTP/2 cleartext to the backend.
+      appProtocol: kubernetes.io/h2c
+---
+# The proxy of this gateway: the setting of the log is on the proxy,
+# and it applies to every cluster of the gateway.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-hc-log-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # The case asks this Gateway from inside the cluster, so the
+        # Service does not have to be reachable from outside.
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+  telemetry:
+    healthCheckLog:
+      # Every probe, successful or not, is a line in the log.
+      matches:
+        - Success
+        - Failure
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-hc-log
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-hc-log-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8474
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+# The route whose cluster takes the setting of the gateway: a line per
+# probe.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hc-log-every
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-hc-log
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hc-log/every
+      backendRefs:
+        - name: grpc-health-log
+          port: 8080
+---
+# The route whose cluster has its own setting: a line per transition.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-hc-log-transitions
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-hc-log
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /hc-log/transitions
+      backendRefs:
+        - name: grpc-health-log
+          port: 8080
+---
+# The policy of the route whose cluster takes the setting of the
+# gateway: no healthCheckLog of its own.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-hc-log-every
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-hc-log-every
+  healthCheck:
+    active:
+      type: GRPC
+      # The GRPC checker has no path: it asks the gRPC health service.
+      grpc: {}
+      timeout: 1s
+      # Two seconds: the case watches a few probes, and a long
+      # interval would make the case wait for minutes.
+      interval: 2s
+      # Ten failures: the host must stay in the pool while the case
+      # watches it — a host that is thrown out is not probed any more.
+      unhealthyThreshold: 10
+      healthyThreshold: 1
+---
+# The policy of the route whose cluster has its own setting.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-hc-log-transitions
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-hc-log-transitions
+  healthCheck:
+    active:
+      type: GRPC
+      grpc: {}
+      timeout: 1s
+      interval: 2s
+      unhealthyThreshold: 10
+      healthyThreshold: 1
+      # Its own setting: only the transitions are logged. It wins over
+      # the setting of the gateway for this cluster.
+      healthCheckLog:
+        matches:
+          - FailureSeriesStart
+          - HealthyTransition

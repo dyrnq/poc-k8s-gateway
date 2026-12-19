@@ -1571,6 +1571,7 @@ wait_for_workloads() {
         deployment/echo-connect-proxy deployment/echo-connect-term \
         deployment/echo-connect-plain \
         deployment/echo-grpc-slow \
+        deployment/grpc-health-log \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -7127,6 +7128,394 @@ case_grpc_timeouts() {
     fi
 
     echo "gRPC timeouts: the request timeout cuts a long call, the maximum duration cuts a long stream, and the idle timeout cuts only the streams that stand still"
+}
+
+# ---------------------------------------------------------------------------
+# The health check log
+# ---------------------------------------------------------------------------
+
+# The gateway with the one HTTP listener of this case, and the port of
+# it.
+POC_HC_LOG_GATEWAY="${POC_HC_LOG_GATEWAY:-eg-poc-hc-log}"
+POC_HC_LOG_PORT="${POC_HC_LOG_PORT:-8474}"
+
+# The two routes on that listener: the cluster of the first one takes
+# the setting of the log of the gateway (a line per probe), the cluster
+# of the second one has a setting of its own (a line per transition).
+POC_HC_LOG_EVERY_ROUTE="${POC_HC_LOG_EVERY_ROUTE:-eg-poc-hc-log-every}"
+POC_HC_LOG_TRANSITIONS_ROUTE="${POC_HC_LOG_TRANSITIONS_ROUTE:-eg-poc-hc-log-transitions}"
+POC_HC_LOG_EVERY_PATH="${POC_HC_LOG_EVERY_PATH:-/hc-log/every}"
+POC_HC_LOG_TRANSITIONS_PATH="${POC_HC_LOG_TRANSITIONS_PATH:-/hc-log/transitions}"
+
+# The policies with the health checks.
+POC_HC_LOG_EVERY_POLICY="${POC_HC_LOG_EVERY_POLICY:-eg-poc-hc-log-every}"
+POC_HC_LOG_TRANSITIONS_POLICY="${POC_HC_LOG_TRANSITIONS_POLICY:-eg-poc-hc-log-transitions}"
+
+# The name of the container of Envoy in the proxy Deployment.
+POC_HC_LOG_CONTAINER="${POC_HC_LOG_CONTAINER:-envoy}"
+
+# The log of the proxy of a Gateway.
+#
+# The events of the health check log go to the standard output of the
+# Envoy container — the default sink of the log is /dev/stdout — so the
+# log of the container is where the events are.
+#
+# Usage: envoy_proxy_log <gateway>
+envoy_proxy_log() {
+    local gw="$1" ref ns pod
+    ref="$(envoy_pod_ref "${gw}")" || {
+        echo "no Envoy pod for the gateway ${gw}"
+        return 1
+    }
+    ns="${ref%%/*}"
+    pod="${ref#*/}"
+    kubectl -n "${ns}" logs "${pod}" -c "${POC_HC_LOG_CONTAINER}" 2>&1
+}
+
+# The health check events of a cluster in a log.
+#
+# Every event is a JSON object on a line of its own. The lines of the
+# log that are not events (the start-up log of Envoy) are skipped, and
+# a line that is not JSON at all does not stop the reading of the
+# others: one broken line must not hide the events that follow it.
+#
+# The cluster is found by a part of its name — the name of the route is
+# in the name of the cluster, and the name of the route is what the
+# case knows.
+#
+# Usage: health_check_events <log> <cluster>
+health_check_events() {
+    local log="$1" cluster="$2" line
+    while IFS= read -r line; do
+        case "${line}" in
+            *health_checker_type*) ;;
+            *) continue ;;
+        esac
+        printf '%s\n' "${line}" |
+            sed -n 's/^[^{]*//p' |
+            jq -c --arg c "${cluster}" '
+                select(type == "object")
+                | select((.cluster_name // "") | contains($c))
+            ' 2>/dev/null
+    done <<<"${log}"
+}
+
+# The number of the health check events of one kind for one cluster.
+#
+# The kind is the name of the event in the line: "add_healthy_event",
+# "successful_health_check_event", "health_check_failure_event",
+# "eject_unhealthy_event".
+#
+# Usage: health_check_event_count <log> <cluster> <kind>
+health_check_event_count() {
+    local log="$1" cluster="$2" kind="$3"
+    health_check_events "${log}" "${cluster}" |
+        jq -s -r --arg k "${kind}" '[ .[] | select(has($k)) ] | length' 2>/dev/null || echo 0
+}
+
+# The number of the health check events of a cluster — of every kind.
+#
+# Usage: health_check_event_total <log> <cluster>
+health_check_event_total() {
+    local log="$1" cluster="$2"
+    health_check_events "${log}" "${cluster}" |
+        jq -s -r 'length' 2>/dev/null || echo 0
+}
+
+# The kinds of the health check events of a cluster, with how many
+# there are of each.
+#
+# Usage: health_check_event_summary <log> <cluster>
+health_check_event_summary() {
+    local log="$1" cluster="$2"
+    health_check_events "${log}" "${cluster}" |
+        jq -s -r '
+            . as $events
+            | [ "eject_unhealthy_event", "add_healthy_event",
+                "successful_health_check_event", "health_check_failure_event",
+                "degraded_healthy_host", "no_longer_degraded_host" ]
+            | map(. as $k | {kind: $k, n: ([$events[] | select(has($k))] | length)})
+            | map(select(.n > 0))
+            | map("\(.kind)=\(.n)")
+            | join(" ")
+        ' 2>/dev/null
+}
+
+# The types of the checker of the health check events of a cluster.
+#
+# Usage: health_check_event_types <log> <cluster>
+health_check_event_types() {
+    local log="$1" cluster="$2"
+    health_check_events "${log}" "${cluster}" |
+        jq -r '.health_checker_type // "?"' 2>/dev/null | sort -u | paste -sd, -
+}
+
+# The number of the health check events of a cluster that are not well
+# formed.
+#
+# An event of the health check log carries the type of the checker, the
+# host it was made against, the name of the cluster, a timestamp and
+# exactly one kind of event — the kind is a oneof in the message of
+# Envoy.
+#
+# Usage: health_check_malformed_events <log> <cluster>
+health_check_malformed_events() {
+    local log="$1" cluster="$2"
+    health_check_events "${log}" "${cluster}" |
+        jq -s -r --argjson kinds \
+            '["eject_unhealthy_event","add_healthy_event","successful_health_check_event","health_check_failure_event","degraded_healthy_host","no_longer_degraded_host"]' '
+            [ .[]
+              | . as $event
+              | ($kinds | map(. as $k | ($event | has($k))) | map(select(.)) | length) as $n
+              | [$event.health_checker_type?, $event.cluster_name?, $event.host.socket_address.address?, $event.host.socket_address.port_value?, $event.timestamp?] as $fields
+              | select(($n != 1) or ($fields | any(. == null)))
+            ] | length
+        ' 2>/dev/null || echo 0
+}
+
+# The health check of the cluster of a route.
+#
+# The name of the cluster of a route carries the name of the route, so
+# the cluster is found by it.
+#
+# Usage: cluster_health_check <config-dump> <route-name>
+cluster_health_check() {
+    local dump="$1" route="$2"
+    printf '%s' "${dump}" | jq -c --arg r "${route}" '
+        [ .. | objects
+          | select((.name? // "") | contains($r))
+          | select(.health_checks?)
+        ] | .[0].health_checks[0] // empty' 2>/dev/null
+}
+
+# The answer of the health service of the backend of this case.
+#
+# The backend changes the answer of its health service with a request:
+# a request to "/control/break" makes it answer NOT_SERVING from then
+# on, a request to "/control/heal" makes it answer SERVING again.
+#
+# Usage: hc_log_backend <url> broken|healthy
+hc_log_backend() {
+    local url="$1" what="$2" path
+    case "${what}" in
+        broken) path="/control/break" ;;
+        healthy) path="/control/heal" ;;
+        *)
+            echo "unknown answer: ${what}"
+            return 1
+            ;;
+    esac
+    gw_request "${url}${POC_HC_LOG_EVERY_PATH}${path}" >/dev/null || {
+        echo "the control request to ${path} did not come back"
+        return 1
+    }
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the backend answered with ${REQ_CODE} after the ${what} request"
+        return 1
+    fi
+    return 0
+}
+
+# Traffic for the two clusters of this case.
+#
+# A cluster without traffic is probed every 60 seconds (Envoy's "no
+# traffic interval"), not every two — so the case sends traffic while
+# it watches the probes, or it would watch almost nothing.
+#
+# Usage: hc_log_traffic <url>
+hc_log_traffic() {
+    local url="$1"
+    gw_request "${url}${POC_HC_LOG_EVERY_PATH}" >/dev/null 2>&1 || true
+    gw_request "${url}${POC_HC_LOG_TRANSITIONS_PATH}" >/dev/null 2>&1 || true
+    return 0
+}
+
+# The health check log: the result of every probe as a JSON line.
+#
+# Envoy can write the result of every health check probe into a log:
+# every probe is a JSON object — a dump of the HealthCheckEvent message
+# of Envoy. Envoy Gateway turns that on in two places:
+#
+#   EnvoyProxy.spec.telemetry.healthCheckLog     every cluster of the gateway
+#   BackendTrafficPolicy...healthCheckLog         one cluster — and it wins
+#
+# The two knobs of the log are the sinks (where the lines go — the
+# standard output of the container by default) and the matches (which
+# probe results are logged at all):
+#
+#   Success              every successful probe
+#   Failure              every failed probe
+#   FailureSeriesStart   only the first failed probe of a run of failures
+#   HealthyTransition    only the first successful probe of a run of successes
+#
+# The case compares the two clusters of one gateway: the cluster of the
+# first route takes the setting of the gateway (a line per probe), the
+# cluster of the second route has a setting of its own (a line per
+# transition). The backend is the gRPC health server of the T116 case:
+# the probes are gRPC health probes, and the case breaks the health
+# service of the backend to make them fail.
+case_health_check_log() {
+    local ref host url log dump
+    local every transitions
+    local every_before every_after transitions_before transitions_after
+    local total_before total_after
+    local added succeeded malformed types
+    local deadline
+
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_HC_LOG_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_HC_LOG_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_HC_LOG_EVERY_ROUTE}" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_HC_LOG_TRANSITIONS_ROUTE}" 180 || return 1
+    wait_for_backend_policy_accepted "${POC_HC_LOG_EVERY_POLICY}" 180 || return 1
+    wait_for_backend_policy_accepted "${POC_HC_LOG_TRANSITIONS_POLICY}" 180 || return 1
+
+    ref="$(envoy_service_ref "${POC_HC_LOG_GATEWAY}")" || {
+        echo "the service of the gateway ${POC_HC_LOG_GATEWAY} was not found"
+        return 1
+    }
+    host="${ref#*/}.${ref%%/*}.svc.cluster.local"
+    url="http://${host}:${POC_HC_LOG_PORT}"
+
+    # The backend answers SERVING again: a run that failed halfway
+    # leaves it answering NOT_SERVING, and the probes of the next run
+    # would fail from the very first one.
+    hc_log_backend "${url}" healthy || return 1
+
+    # The first events. The case waits until the host of the second
+    # cluster is in the pool — the event of the host being added is
+    # logged once, and a measurement that starts before it would count
+    # it. (The first probe can fail: the backend may not be listening
+    # yet when the cluster is created.)
+    deadline=$((SECONDS + 180))
+    every=""
+    transitions=""
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        hc_log_traffic "${url}"
+        log="$(envoy_proxy_log "${POC_HC_LOG_GATEWAY}")"
+        every="$(health_check_event_summary "${log}" "${POC_HC_LOG_EVERY_ROUTE}")"
+        transitions="$(health_check_event_summary "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}")"
+        added="$(health_check_event_count "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}" \
+            "add_healthy_event")"
+        succeeded="$(health_check_event_count "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}" \
+            "successful_health_check_event")"
+        if [ -n "${every}" ] && { [ "${added}" -gt 0 ] || [ "${succeeded}" -gt 0 ]; }; then
+            break
+        fi
+        sleep 2
+    done
+    if [ -z "${every}" ] || { [ "${added}" -eq 0 ] && [ "${succeeded}" -eq 0 ]; }; then
+        echo "the clusters of the case did not log a single health check event"
+        echo "  the cluster of the gateway: ${every:-<nothing>}"
+        echo "  the cluster with its own setting: ${transitions:-<nothing>}"
+        return 1
+    fi
+    echo "the events of the cluster of the gateway: ${every}"
+    echo "the events of the cluster with its own setting: ${transitions}"
+
+    # 1. The healthy phase: the cluster of the gateway logs every
+    #    probe, the other one only its transitions.
+    every_before="$(health_check_event_count "${log}" "${POC_HC_LOG_EVERY_ROUTE}" \
+        "successful_health_check_event")"
+    transitions_before="$(health_check_event_count "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}" \
+        "successful_health_check_event")"
+    total_before="$(health_check_event_total "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}")"
+    deadline=$((SECONDS + 180))
+    every_after="${every_before}"
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        hc_log_traffic "${url}"
+        sleep 2
+        log="$(envoy_proxy_log "${POC_HC_LOG_GATEWAY}")"
+        every_after="$(health_check_event_count "${log}" "${POC_HC_LOG_EVERY_ROUTE}" \
+            "successful_health_check_event")"
+        [ "${every_after}" -ge "$((every_before + 2))" ] && break
+    done
+    transitions_after="$(health_check_event_count "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}" \
+        "successful_health_check_event")"
+    total_after="$(health_check_event_total "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}")"
+    echo "the successful probes of the cluster of the gateway: ${every_before} → ${every_after}"
+    echo "the successful probes of the cluster with its own setting: ${transitions_before} → ${transitions_after}"
+    echo "the events of the cluster with its own setting: ${total_before} → ${total_after}"
+    if [ "$((every_after - every_before))" -lt 2 ]; then
+        echo "the cluster of the gateway logged $((every_after - every_before)) successful probes — every probe should be a line"
+        return 1
+    fi
+    if [ "${transitions_after}" -ne "${transitions_before}" ]; then
+        echo "the cluster with its own setting logged $((transitions_after - transitions_before)) successful probes — only the transitions should be a line"
+        return 1
+    fi
+    if [ "${total_after}" -ne "${total_before}" ]; then
+        echo "the cluster with its own setting logged $((total_after - total_before)) events — nothing should be logged while the probes keep succeeding"
+        return 1
+    fi
+
+    # 2. The broken phase: the backend answers NOT_SERVING from now on,
+    #    so the probes fail.
+    every_before="$(health_check_event_count "${log}" "${POC_HC_LOG_EVERY_ROUTE}" \
+        "health_check_failure_event")"
+    total_before="$(health_check_event_total "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}")"
+    hc_log_backend "${url}" broken || return 1
+    deadline=$((SECONDS + 180))
+    every_after="${every_before}"
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        hc_log_traffic "${url}"
+        sleep 2
+        log="$(envoy_proxy_log "${POC_HC_LOG_GATEWAY}")"
+        every_after="$(health_check_event_count "${log}" "${POC_HC_LOG_EVERY_ROUTE}" \
+            "health_check_failure_event")"
+        [ "${every_after}" -ge "$((every_before + 2))" ] && break
+    done
+    total_after="$(health_check_event_total "${log}" "${POC_HC_LOG_TRANSITIONS_ROUTE}")"
+    echo "the failed probes of the cluster of the gateway: ${every_before} → ${every_after}"
+    echo "the events of the cluster with its own setting: ${total_before} → ${total_after}"
+    if [ "$((every_after - every_before))" -lt 2 ]; then
+        echo "the cluster of the gateway logged $((every_after - every_before)) failed probes — every probe should be a line"
+        return 1
+    fi
+    if [ "$((total_after - total_before))" -ne 1 ]; then
+        echo "the cluster with its own setting logged $((total_after - total_before)) events — only the first failed probe of the run should be a line"
+        return 1
+    fi
+
+    # The backend answers SERVING again: the next run starts with a
+    # backend that is healthy.
+    hc_log_backend "${url}" healthy || return 1
+
+    # The shape of the events: the type of the checker, the host, the
+    # name of the cluster, a timestamp and exactly one kind of event.
+    malformed="$(health_check_malformed_events "${log}" "${POC_HC_LOG_EVERY_ROUTE}")"
+    if [ "${malformed}" != "0" ]; then
+        echo "${malformed} of the events of the cluster of the gateway are not well formed"
+        health_check_events "${log}" "${POC_HC_LOG_EVERY_ROUTE}" | head -3
+        return 1
+    fi
+    types="$(health_check_event_types "${log}" "${POC_HC_LOG_EVERY_ROUTE}")"
+    echo "the checker of the events: ${types}"
+    if [ "${types}" != "GRPC" ]; then
+        echo "the events of the cluster of the gateway were not made by the GRPC checker: ${types}"
+        return 1
+    fi
+
+    # The configuration: the two clusters have different settings for
+    # the log — the setting of the gateway for the first one, its own
+    # for the second one.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_HC_LOG_GATEWAY}")" || {
+        echo "no config dump for ${POC_HC_LOG_GATEWAY}"
+        return 1
+    }
+    every="$(cluster_health_check "${dump}" "${POC_HC_LOG_EVERY_ROUTE}")"
+    transitions="$(cluster_health_check "${dump}" "${POC_HC_LOG_TRANSITIONS_ROUTE}")"
+    echo "the health check of the cluster of the gateway: ${every}"
+    echo "the health check of the cluster with its own setting: ${transitions}"
+    if [ -z "${every}" ] || [ -z "${transitions}" ]; then
+        echo "the clusters of the case have no health check in the configuration"
+        return 1
+    fi
+    if [ "${every}" = "${transitions}" ]; then
+        echo "the two clusters have the same health check configuration — the setting of the log did not reach the cluster"
+        return 1
+    fi
+
+    echo "the health check log: the setting of the gateway logs every probe, the setting of the policy only the transitions"
 }
 
 # A Lua filter in the data plane.
@@ -13255,6 +13644,7 @@ validate() {
     run_case "T125 the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes)" case_tcp_tls_termination
     run_case "T126 the HTTP CONNECT tunnel (the gateway proxies the CONNECT or terminates it)" case_http_connect_tunnel
     run_case "T127 the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout)" case_grpc_timeouts
+    run_case "T128 the health check log (a line per probe, a line per transition)" case_health_check_log
 
     echo
     echo "=========================================="

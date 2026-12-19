@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 128 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 129 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 128 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 129 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -263,6 +263,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T125 | the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes) | `listener.tls.mode` 的两个值（nginx 的 `listen 443 ssl` 和 `listen 443`）：**Terminate** 是网关握手、后端收到**明文**（后端是个只会说 HTTP 的应用，它能答就是证据）；**Passthrough** 是密文原样过去、后端自己终止 TLS（后端是个 `socat -v` 的裸 TCP 回声，**它自己的日志**里有 ClientHello 的 SNI、**没有** `GET /`）；**选后端的方式不一样**：**TCPRoute 不看 SNI**（一个 listener 只能一个后端），**TLSRoute 看 SNI**（一个 listener 挂多个后端，客户端要的名字决定去哪一个）；**Passthrough 那条客户端没有答复**（000，后端答不了密文），所以要靠**集群计数器**（`upstream_cx_total`）证明连接确实到了后端；**Passthrough 的 listener 连传输套接字都没有**（网关没有证书可握手） |
 | T126 | the HTTP CONNECT tunnel (the gateway proxies the CONNECT, or terminates it) | `BackendTrafficPolicy.spec.httpUpgrade` 的 CONNECT（nginx 的 `proxy_connect`）：**转发**（默认）是**后端**终结 CONNECT —— 后端（`socat -v`）的**日志**里有 CONNECT 请求行，客户端拿到 **200**（后端给的，Envoy 转手）；**网关终结**（`connect: {terminate: true}`）是**网关**终结 —— 请求头被剥掉、负载当**裸 TCP** 转过去，后端的日志里**只有负载**，客户端拿到网关自己编的 **200**；**没有策略的那条是 404**（那条路由还是 path match，而 HTTP/1.1 的 CONNECT **没有路径**，压根匹配不上）；有 CONNECT 升级的路由在 config_dump 里**不是 path match**（是 `connect_matcher`：HTTP/1.1 的 CONNECT **没有路径**）；`terminate` 在 xDS 里是**空的 `connect_config: {}`**（Envoy 的 `ConnectConfig` 里没有这个字段，**它在不在**才是区别）；上游那头**得答 2xx** 才把连接当成隧道（**101 是临时答复**，隧道起不来，负载回不来）；后端的答复写成 **ConfigMap 里的脚本**（socat 的参数撑不住 `printf` 的引号和换行，shell 死了后端就一个字节也不答，网关拿到 **503**） |
 | T127 | the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout) | `BackendTrafficPolicy.spec.timeout.http` 的三个字段（**GRPCRoute 自己没有超时字段** —— 手册：*"the Gateway API GRPCRoute resource does not (yet) expose a native timeouts field"*）：**`requestTimeout`** 是**整个答复**的时限（**Envoy 默认 15 秒**，而且它盖的是"上游答复被处理完为止"，所以长流会被砍）；**`maxStreamDuration`** 是**整条流**从发出到读完（**只管流式的请求**，非流式不管；`0s` 是无限）；**`streamIdleTimeout`** 是**没动静**的时限（**流在动就不算空闲**）；一条 GRPCRoute **只能挂一条** BackendTrafficPolicy（多一条是 Conflicted）—— 所以三条路由三条策略；对照组（没有策略）**config_dump 里连超时都没有**（用的是 Envoy 的默认值）；被砍的那次调用客户端拿到 **200 + grpc-status 14**（UNAVAILABLE）—— gRPC 的答复把状态放在 **trailer** 里，所以那是个 **trailers-only** 的答复（HTTP 200），Envoy 自己那个 504 按 gRPC 的对照表就是 UNAVAILABLE；答复头已经到过的流被砍，是**流重置**（不是 408） |
+| T128 | the health check log (a line per probe, a line per transition) | Envoy 能把**每一次探针的结果**写成日志（每个事件是**一行 JSON**，Envoy 的 `HealthCheckEvent` 消息的转储），Envoy Gateway 有**两个地方**能开这个日志：`EnvoyProxy.spec.telemetry.healthCheckLog`（**这个网关的所有 xRoute 集群**）和 `BackendTrafficPolicy.spec.healthCheck.active.healthCheckLog`（**一个集群**，并且**它赢** —— 手册：*"takes precedence over the EnvoyProxy.spec.telemetry.healthCheckLog for that specific cluster"*）。旋钮是**去哪儿**（`sinks`，默认 `/dev/stdout`，也就是**容器自己的日志**）和**记什么**（`matches`，四个值，**失败的和成功的必须各写一个**）。实测：**网关那条设置**（`Success` + `Failure`）是**一次探针一行**；**策略那条设置**（`FailureSeriesStart` + `HealthyTransition`）是**一次转折一行** —— 一串失败只记**第一行**，探针一直成功就**一行都不记**（除了主机被加进池子的那一次）。事件本身带探针类型、主机、集群名、时间戳和**恰好一种**事件 |
 
 ---
 
@@ -2055,6 +2056,67 @@ is rejected as Conflicted"* —— 所以这条用例是**三条路由三条策�
 砍掉，请求超时还没到），所以没有策略写空闲超时时，它拿请求超时来当空闲超时；
 请求超时被关掉了，空闲超时也就一起关掉（`idle_timeout: 0s`）。
 
+### 健康检查日志：每一次探针一行，还是只有转折那一行
+
+Envoy 能把**每一次主动健康检查探针的结果**写进日志：每个事件是**一行 JSON**（Envoy
+的 `HealthCheckEvent` 消息的转储）。Envoy Gateway 有**两个地方**能开这个日志：
+
+| 地方 | 管的是 |
+|---|---|
+| `EnvoyProxy.spec.telemetry.healthCheckLog` | **这个网关的所有 xRoute 集群**（路由的集群、tracing 的后端、访问日志的后端） |
+| `BackendTrafficPolicy.spec.healthCheck.active.healthCheckLog` | **一个集群** —— 而且**它赢**：手册 *"The healthCheckLog in a BackendTrafficPolicy takes precedence over the EnvoyProxy.spec.telemetry.healthCheckLog for that specific cluster."* |
+
+日志有两个旋钮：**去哪儿**（`sinks`，不写就是 `/dev/stdout` —— 也就是**容器自己的
+标准输出**）和**记什么**（`matches`，四个值）。
+
+| `matches` | 什么时候记 | 背后那个 Envoy 开关 |
+|---|---|---|
+| `Success` | **每一次成功的探针** | `always_log_health_check_success=true` |
+| `Failure` | **每一次失败的探针** | `always_log_health_check_failures=true` |
+| `FailureSeriesStart` | **一串失败里的第一次** | `always_log_health_check_failures=false` |
+| `HealthyTransition` | **一串成功里的第一次**，以及**主机达到健康阈值**（被加进池子） | `always_log_health_check_success=false` |
+
+API 文档把这一层写得很直白：`FailureSeriesStart` 那行是 *"logs only the first failed
+probe of a consecutive failure run — the probe that starts a potential healthy→unhealthy
+transition, regardless of whether unhealthyThreshold is ultimately reached"*，
+`HealthyTransition` 那行是 *"logs the first successful probe of a consecutive success run
+AND when the host reaches the healthy threshold and transitions back to healthy"*。
+
+用例的做法：**一个网关、两个集群、同一批后端**，一个集群吃网关那条设置，另一个集群
+吃策略自己那条设置（探针都是 GRPC 健康探针，后端是 T116 那条用例的 gRPC 健康服务
+程序 —— 用例最后把它的健康服务**弄坏**，探针就开始失败）。
+
+| 集群 | 设置 | 探针一直成功 | 探针一直失败 |
+|---|---|---|---|
+| 网关那条 | 网关的 `Success` + `Failure` | **一次探针一行**（`successful_health_check_event`） | **一次探针一行**（`health_check_failure_event`） |
+| 策略那条 | 策略的 `FailureSeriesStart` + `HealthyTransition` | **一行都不记**（只有主机被加进池子的那一次 `add_healthy_event`） | **只记第一行**（一串失败里的第一次） |
+
+配置这一侧也钉死了：**两个集群的健康检查配置不一样**（config_dump 里 cluster 的
+`health_checks[0]`）—— 策略那条的 `always_log_health_check_*` 是**假的**（proto3 的
+默认值不写进 JSON，所以那两个字段**根本不出现**）。
+
+还有六处容易看错：
+
+- **默认的 sink 是容器自己的标准输出**，所以 `kubectl logs` 就能看到（不用
+  `kubectl exec` 进去读文件）；写别的路径就得进容器读。
+- **`EnvoyProxy` 那条设置只管 xRoute 的集群**。手册：*"applies to xRoute-backed
+  clusters only (route destination clusters, tracing backends, and access log
+  backends)"* —— ext-auth、ext-proc、JWKS 那种**技术后端**得在自己的
+  `backendSettings.healthCheck.active.healthCheckLog` 里写。
+- **`matches` 里失败的和成功的得各写一个**。API 文档：*"If any failure type is
+  specified then a success type must also be specified, and vice versa."* 只写
+  `Success` 是写不出来的。
+- **不写 `matches` 是"全都记"，不是"什么都不记"**。Envoy 那两个开关的默认值是
+  `false`（默认只记主机被加进池子的那一次），是 Envoy Gateway 在 `matches` 省略
+  的时候**替它把四个都打开**的（API 文档：*"When omitted or empty, all events are
+  logged"*）。
+- **没有流量的集群，探针是每 60 秒一次**，不是配置里写的那个间隔（Envoy 的 "no
+  traffic interval"）。用例得**一边看一边发流量**，否则等的是一分钟一个的探针。
+- **容器的日志里还有别的行**，而且**别的集群的事件也在同一份日志里**。事件的查找靠
+  两样东西：行里有 `health_checker_type`，而 `cluster_name` 里带着**路由的名字** ——
+  cluster 的名字是 `httproute/<命名空间>/<路由>/rule/<i>`。还有，**一行坏 JSON 不能
+  把后面的事件一起吞掉**（容器日志里什么都有）。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -3099,6 +3161,31 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    它拿请求超时当空闲超时；请求超时一关，空闲超时也就一起关了（`idle_timeout: 0s`，
    也就是**没有**空闲超时）。看 config_dump 的时候别把这个当成"策略写了空闲超时"
    （T127）。
+91. **健康检查日志有两个开关的地方**：`EnvoyProxy.spec.telemetry.healthCheckLog` 管的是
+   **这个网关的所有 xRoute 集群**，`BackendTrafficPolicy.spec.healthCheck.active.healthCheckLog`
+   管的是**一个集群**，而且**后者赢**（手册：*"takes precedence over the
+   EnvoyProxy.spec.telemetry.healthCheckLog for that specific cluster"*）。想在**一个**
+   网关里比较两种设置，就得一个用网关那条、一个用策略那条（T128）。
+92. **`matches` 里失败的和成功的得各写一个**。API 文档：*"If any failure type is
+   specified then a success type must also be specified, and vice versa."* 只写
+   `Success`（或者只写 `FailureSeriesStart`）的清单**创建不出来**（T128）。
+93. **不写 `matches` 是"全都记"，不是"什么都不记"**。Envoy 那两个开关
+   （`always_log_health_check_success` / `always_log_health_check_failures`）的默认值
+   是 `false`（默认只记主机被加进池子的那一次），是 Envoy Gateway 在 `matches` 省略
+   的时候**替它把开关打开**的（API 文档：*"When omitted or empty, all events are
+   logged"*）。看 Envoy 的文档会以为默认什么都不记 —— 那是 Envoy 的默认，不是
+   Envoy Gateway 的（T128）。
+94. **没有流量的集群，探针是每 60 秒一次**，不是配置里写的间隔（Envoy 的 "no traffic
+   interval"）。用例要**一边看探针一边发流量** —— 否则等的是一分钟一个的探针，看着
+   像"日志不动了"（T128）。
+95. **健康检查的事件和别的行混在同一份容器日志里**，而且**别的集群的事件也在里面**。
+   找事件得靠两样：行里有 `health_checker_type`，而 `cluster_name` 里带着**路由的
+   名字**（cluster 的名字是 `httproute/<命名空间>/<路由>/rule/<i>`）。还有，**一行坏
+   JSON 不能把后面的事件一起吞掉** —— 容器日志里什么都有（T128）。
+96. **`HealthyTransition` 记的不是"成功的探针"，是"转折"**。Envoy 那边的
+   `always_log_health_check_success=false` 的意思是"只记主机被加进池子的那一次"——
+   也就是 `add_healthy_event`。探针一直成功的时候，这个集群**一行都不记**（除了
+   主机进池子那一次）。想看"每一次成功的探针"，得写 `Success`（T128）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -3201,6 +3288,17 @@ gRPC 超时那条用例（T127）的解析助手归
 用例会把"网关砍了流"读成"网关什么都没做"。单测里也有一回**网关自己编的答复**
 （504 + 文本正文）：客户端得把它**当文本读**，不然会把它当帧读出一个两 GB 的
 缓冲。
+
+健康检查日志那条用例（T128）的解析助手归
+`tests/unit/test_health_check_log_helpers.sh` 管：**从容器日志里找出某个集群的
+健康检查事件**（一行一个 JSON）、**按种类数事件**（成功的、失败的、主机进池子的）、
+**事件的种类和个数**、**事件的形状**（探针类型、主机、集群名、时间戳、**恰好一种**
+事件），以及**从 config_dump 里找出某个集群的健康检查**。
+读错了的话，"这个集群记了每一次探针"和"这个集群只记了转折"读出来是一样的 ——
+而那正是这一条要证明的差别；更隐蔽的是**把一个集群的事件读成另一个集群的**（容器
+日志里**所有集群的事件都在**，cluster 的名字是
+`httproute/<命名空间>/<路由>/rule/<i>`，只差路由名的后缀）。单测里还有一行**坏
+JSON**：一行坏行不能把后面的事件一起吞掉。
 
 ---
 
