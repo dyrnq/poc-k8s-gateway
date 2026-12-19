@@ -1568,6 +1568,8 @@ wait_for_workloads() {
         deployment/lb-orca-idle deployment/lb-orca-hot \
         deployment/echo-tls-term deployment/echo-sni-a \
         deployment/echo-sni-b deployment/echo-tls-pass \
+        deployment/echo-connect-proxy deployment/echo-connect-term \
+        deployment/echo-connect-plain \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -6369,6 +6371,345 @@ case_tcp_tls_termination() {
     fi
 
     echo "TLS termination: the Terminate listener hands the backend plain bytes, the Passthrough listener hands it the ciphertext, and the SNI of the client picks the backend"
+}
+
+# ---------------------------------------------------------------------------
+# The HTTP CONNECT tunnel
+# ---------------------------------------------------------------------------
+
+# The gateway with the three HTTP listeners, and the port of each of them.
+POC_CONNECT_GATEWAY="${POC_CONNECT_GATEWAY:-eg-poc-connect}"
+POC_CONNECT_PROXY_PORT="${POC_CONNECT_PROXY_PORT:-8460}"
+POC_CONNECT_TERM_PORT="${POC_CONNECT_TERM_PORT:-8461}"
+POC_CONNECT_PLAIN_PORT="${POC_CONNECT_PLAIN_PORT:-8462}"
+
+# The routes on those listeners.
+POC_CONNECT_PROXY_ROUTE="${POC_CONNECT_PROXY_ROUTE:-eg-poc-conn-proxy}"
+POC_CONNECT_TERM_ROUTE="${POC_CONNECT_TERM_ROUTE:-eg-poc-conn-term}"
+POC_CONNECT_PLAIN_ROUTE="${POC_CONNECT_PLAIN_ROUTE:-eg-poc-conn-plain}"
+
+# The backends behind them. They are raw TCP services, so their log
+# holds the bytes they received.
+POC_CONNECT_PROXY_BACKEND="${POC_CONNECT_PROXY_BACKEND:-echo-connect-proxy}"
+POC_CONNECT_TERM_BACKEND="${POC_CONNECT_TERM_BACKEND:-echo-connect-term}"
+POC_CONNECT_PLAIN_BACKEND="${POC_CONNECT_PLAIN_BACKEND:-echo-connect-plain}"
+
+# The target of the CONNECT request. Nobody resolves it — the gateway
+# hands the tunnel to the backend, not to the target — so the name is
+# only there to have something to ask for.
+POC_CONNECT_TARGET="${POC_CONNECT_TARGET:-target.poc.local:8080}"
+
+# The bytes the client sends through the tunnel. They come back
+# unchanged when the tunnel is up.
+POC_CONNECT_PAYLOAD="${POC_CONNECT_PAYLOAD:-PING-POC}"
+
+# The client of this case: a Pod of its own.
+#
+# The shared client Pod sleeps for an hour and then exits, and a Pod
+# that has exited cannot be exec'd into any more — so the case starts
+# its own client instead of borrowing that one.
+POC_CONNECT_CLIENT="${POC_CONNECT_CLIENT:-poc-connect-client}"
+
+# The upgrade configuration of a route, as Envoy has it.
+#
+# A route with a CONNECT tunnel carries an upgrade config of the type
+# CONNECT. The route that makes the gateway terminate the CONNECT has
+# the connect_config next to it — that is what tells the two apart. A
+# route without the policy keeps the default (websocket).
+#
+# The result is one word per upgrade config: "CONNECT",
+# "CONNECT:terminate" or "websocket".
+#
+# Usage: route_upgrade_configs <config-dump> <route name>
+route_upgrade_configs() {
+    printf '%s' "$1" | jq -r --arg n "$2" '
+        [ .. | objects
+          | select(.name? | type == "string" and contains($n))
+          | select(.route? != null)
+          | .route.upgrade_configs // [] ]
+        | .[0] // []
+        | map(.upgrade_type + (if .connect_config? != null then ":terminate" else "" end))
+        | join(",")' 2>/dev/null || echo ""
+}
+
+# The kind of match of a route: "connect" for a route that takes CONNECT
+# requests, "path" for an ordinary route.
+#
+# Usage: route_match_kind <config-dump> <route name>
+route_match_kind() {
+    printf '%s' "$1" | jq -r --arg n "$2" '
+        [ .. | objects
+          | select(.name? | type == "string" and contains($n))
+          | select(.match? != null)
+          | if .match.connect_matcher? != null then "connect" else "path" end ]
+        | .[0] // ""' 2>/dev/null || echo ""
+}
+
+# The status code of a raw HTTP answer.
+#
+# The answer to a CONNECT is not an ordinary answer: the payload of the
+# tunnel follows the headers right away, so the code is read from the
+# first line and nothing else is looked at.
+#
+# Usage: http_status_code <raw answer>
+http_status_code() {
+    printf '%s' "$1" | head -1 | awk '{print $2}'
+}
+
+# A CONNECT request to the gateway, and what comes back.
+#
+# curl is not used here: it sends a CONNECT only for https:// URLs, and
+# the tunnel has to carry bytes that are not HTTP at all. The request
+# is written by hand instead — the CONNECT first, then the payload,
+# with a pause in between so that the tunnel is up before the payload
+# is sent.
+#
+# The answer is raw: the headers of the CONNECT answer and the payload
+# of the tunnel are mixed together in it.
+#
+# Usage: connect_request <host> <port> <authority> [payload] [wait-seconds]
+connect_request() {
+    local host="$1" port="$2" authority="$3" payload="${4:-PING-POC}" wait="${5:-3}"
+    kubectl -n "${POC_NAMESPACE}" exec "${POC_CONNECT_CLIENT}" -- \
+        sh -c "{ printf 'CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n'; sleep 2; printf '${payload}\n'; sleep ${wait}; } | socat -T15 - TCP:${host}:${port}" 2>&1
+}
+
+# Start the client Pod of the CONNECT case and wait until it runs.
+#
+# The image is the socat one, with the entrypoint overridden: the pod
+# has to stay alive while the case talks to the gateway through it.
+start_connect_client() {
+    kubectl -n "${POC_NAMESPACE}" delete pod "${POC_CONNECT_CLIENT}" \
+        --ignore-not-found >/dev/null 2>&1
+    kubectl -n "${POC_NAMESPACE}" run "${POC_CONNECT_CLIENT}" --restart=Never \
+        --image=alpine/socat:1.7.4.3-r0 --command -- sleep 600 >/dev/null 2>&1 || {
+        echo "could not start the client pod ${POC_CONNECT_CLIENT}"
+        return 1
+    }
+    local i phase
+    for i in $(seq 1 30); do
+        phase="$(kubectl -n "${POC_NAMESPACE}" get pod "${POC_CONNECT_CLIENT}" \
+            -o jsonpath='{.status.phase}' 2>/dev/null)"
+        if [ "${phase}" = "Running" ]; then
+            return 0
+        fi
+        case "${phase}" in
+            Failed|Succeeded) break ;;
+        esac
+        sleep 2
+    done
+    echo "the client pod ${POC_CONNECT_CLIENT} is ${phase:-missing}"
+    return 1
+}
+
+# The client Pod of the CONNECT case has done its job.
+stop_connect_client() {
+    kubectl -n "${POC_NAMESPACE}" delete pod "${POC_CONNECT_CLIENT}" \
+        --ignore-not-found >/dev/null 2>&1
+}
+
+# Wait until the CONNECT upgrade of a route is in the configuration.
+#
+# A policy can be Accepted before the proxy has it: the case waits for
+# the configuration, not only for the status.
+#
+# Usage: wait_for_connect_upgrade <gateway> <route> <upgrade> [timeout]
+wait_for_connect_upgrade() {
+    local gw="$1" route="$2" want="$3" timeout="${4:-120}"
+    wait_until "${timeout}" "the upgrade config of the route ${route}" \
+        _connect_upgrade_is "${gw}" "${route}" "${want}"
+}
+
+# The route has the wanted upgrade config in the configuration.
+#
+# Usage: _connect_upgrade_is <gateway> <route> <upgrade>
+_connect_upgrade_is() {
+    local dump upgrades
+    dump="$(envoy_admin_fetch "/config_dump" "$1")" || return 1
+    upgrades="$(route_upgrade_configs "${dump}" "$2")"
+    [ "${upgrades}" = "$3" ]
+}
+
+# The log of a backend, with the line breaks gone.
+#
+# The backends of this case are raw TCP services started with socat -v:
+# their log holds a dump of every byte they received.
+#
+# Usage: connect_backend_log <backend>
+connect_backend_log() {
+    kubectl -n "${POC_NAMESPACE}" logs "deployment/$1" 2>&1 | tr -d '\r'
+}
+
+# HTTP CONNECT tunnels: the gateway as a proxy.
+#
+# The client sends "CONNECT host:port" to the gateway and the gateway
+# hands the tunnel over to a backend. Envoy has two ways to do that:
+#
+#   proxy the CONNECT     the CONNECT request — headers and all — goes
+#                         upstream and the backend terminates it: the
+#                         backend answers 101 and the tunnel is up
+#   terminate the CONNECT  the gateway answers the client itself (200)
+#                         and forwards the payload as raw TCP
+#
+# The case reads the backends' logs: they are raw TCP services, so
+# their log holds the bytes they received. The backend of the first
+# listener sees the CONNECT request, the backend of the second one sees
+# only the payload — that is what tells the two modes apart.
+case_http_connect_tunnel() {
+    local ip dump upgrades match out code
+    local proxy_log term_log plain_log
+
+    # The client of this case is a Pod of its own.
+    start_connect_client || return 1
+
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_CONNECT_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_CONNECT_PROXY_ROUTE}" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_CONNECT_TERM_ROUTE}" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_CONNECT_PLAIN_ROUTE}" 180 || return 1
+    wait_for_connect_upgrade "${POC_CONNECT_GATEWAY}" "${POC_CONNECT_PROXY_ROUTE}" \
+        "CONNECT" 180 || return 1
+    wait_for_connect_upgrade "${POC_CONNECT_GATEWAY}" "${POC_CONNECT_TERM_ROUTE}" \
+        "CONNECT:terminate" 180 || return 1
+    wait_for_connect_upgrade "${POC_CONNECT_GATEWAY}" "${POC_CONNECT_PLAIN_ROUTE}" \
+        "websocket" 180 || return 1
+
+    ip="$(gateway_cluster_ip "${POC_CONNECT_GATEWAY}")" || {
+        echo "the service of the gateway ${POC_CONNECT_GATEWAY} has no ClusterIP"
+        return 1
+    }
+
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_CONNECT_GATEWAY}")" || {
+        echo "no config dump for ${POC_CONNECT_GATEWAY}"
+        return 1
+    }
+
+    # 1. The configuration: the two routes that have a CONNECT tunnel
+    #    match CONNECT requests, the control does not. The route that
+    #    terminates the CONNECT has the connect_config next to the
+    #    upgrade, the one that proxies it does not.
+    upgrades="$(route_upgrade_configs "${dump}" "${POC_CONNECT_PROXY_ROUTE}")"
+    echo "the upgrade config of the route ${POC_CONNECT_PROXY_ROUTE}: ${upgrades}"
+    if [ "${upgrades}" != "CONNECT" ]; then
+        echo "the route ${POC_CONNECT_PROXY_ROUTE} has no CONNECT upgrade"
+        return 1
+    fi
+    match="$(route_match_kind "${dump}" "${POC_CONNECT_PROXY_ROUTE}")"
+    echo "the match of the route ${POC_CONNECT_PROXY_ROUTE}: ${match}"
+    if [ "${match}" != "connect" ]; then
+        echo "the route ${POC_CONNECT_PROXY_ROUTE} does not match CONNECT requests"
+        return 1
+    fi
+
+    upgrades="$(route_upgrade_configs "${dump}" "${POC_CONNECT_TERM_ROUTE}")"
+    echo "the upgrade config of the route ${POC_CONNECT_TERM_ROUTE}: ${upgrades}"
+    if [ "${upgrades}" != "CONNECT:terminate" ]; then
+        echo "the route ${POC_CONNECT_TERM_ROUTE} does not terminate the CONNECT"
+        return 1
+    fi
+    match="$(route_match_kind "${dump}" "${POC_CONNECT_TERM_ROUTE}")"
+    echo "the match of the route ${POC_CONNECT_TERM_ROUTE}: ${match}"
+    if [ "${match}" != "connect" ]; then
+        echo "the route ${POC_CONNECT_TERM_ROUTE} does not match CONNECT requests"
+        return 1
+    fi
+
+    upgrades="$(route_upgrade_configs "${dump}" "${POC_CONNECT_PLAIN_ROUTE}")"
+    echo "the upgrade config of the route ${POC_CONNECT_PLAIN_ROUTE}: ${upgrades}"
+    if [ "${upgrades}" != "websocket" ]; then
+        echo "the route ${POC_CONNECT_PLAIN_ROUTE} has an upgrade config it should not have: ${upgrades}"
+        return 1
+    fi
+    match="$(route_match_kind "${dump}" "${POC_CONNECT_PLAIN_ROUTE}")"
+    echo "the match of the route ${POC_CONNECT_PLAIN_ROUTE}: ${match}"
+    if [ "${match}" != "path" ]; then
+        echo "the route ${POC_CONNECT_PLAIN_ROUTE} matches CONNECT requests"
+        return 1
+    fi
+
+    # 2. The listener that proxies the CONNECT: the CONNECT request goes
+    #    upstream — the backend sees it — and the backend terminates it,
+    #    so the client gets the 101 of the backend and the payload of
+    #    the tunnel comes back unchanged.
+    out="$(connect_request "${ip}" "${POC_CONNECT_PROXY_PORT}" "${POC_CONNECT_TARGET}")"
+    code="$(http_status_code "${out}")"
+    echo "the answer of the proxy listener: ${code} — $(printf '%s' "${out}" | head -c 160 | tr '\r\n' '  ')"
+
+    # The log of the backend comes first: it says what the backend
+    # really got, and that is what tells "the tunnel never came up" from
+    # "the tunnel is up but the payload did not come back".
+    proxy_log="$(connect_backend_log "${POC_CONNECT_PROXY_BACKEND}")"
+    echo "the log of the backend: $(printf '%s' "${proxy_log}" | head -c 300 | tr '\r\n' '  ')"
+
+    if [ "${code}" != "101" ]; then
+        echo "the backend did not terminate the CONNECT: ${code}"
+        return 1
+    fi
+    if ! grep -q "${POC_CONNECT_PAYLOAD}" <<<"${out}"; then
+        echo "the payload did not come back through the tunnel"
+        return 1
+    fi
+    # The log of socat holds a dump of every byte it received, one
+    # entry per direction: the CONNECT request is in the entry that
+    # goes from the socket to the backend (">").
+    if ! grep -q "CONNECT ${POC_CONNECT_TARGET}" <<<"${proxy_log}"; then
+        echo "the backend did not get the CONNECT request — the gateway did not proxy it"
+        return 1
+    fi
+
+    # 3. The listener that terminates the CONNECT: the gateway answers
+    #    the client itself — 200, not 101 — and hands the payload over
+    #    as raw TCP. The backend never sees the CONNECT request.
+    out="$(connect_request "${ip}" "${POC_CONNECT_TERM_PORT}" "${POC_CONNECT_TARGET}")"
+    code="$(http_status_code "${out}")"
+    echo "the answer of the terminate listener: ${code} — $(printf '%s' "${out}" | head -c 160 | tr '\r\n' '  ')"
+
+    term_log="$(connect_backend_log "${POC_CONNECT_TERM_BACKEND}")"
+    echo "the log of the backend: $(printf '%s' "${term_log}" | head -c 300 | tr '\r\n' '  ')"
+
+    if [ "${code}" != "200" ]; then
+        echo "the gateway did not answer the CONNECT request itself: ${code}"
+        return 1
+    fi
+    if ! grep -q "${POC_CONNECT_PAYLOAD}" <<<"${out}"; then
+        echo "the payload did not come back through the tunnel"
+        return 1
+    fi
+    if grep -q "CONNECT ${POC_CONNECT_TARGET}" <<<"${term_log}"; then
+        echo "the backend got the CONNECT request — the gateway did not terminate it"
+        return 1
+    fi
+    if ! grep -q "${POC_CONNECT_PAYLOAD}" <<<"${term_log}"; then
+        echo "the backend did not get the payload of the tunnel"
+        return 1
+    fi
+
+    # 4. The control: the same CONNECT request on a listener without a
+    #    CONNECT upgrade. Its route is still a path match, and an
+    #    HTTP/1.1 CONNECT request has no path — so the route does not
+    #    match at all and the answer is 404, not the 403 of the
+    #    "the upgrade is not allowed" case.
+    out="$(connect_request "${ip}" "${POC_CONNECT_PLAIN_PORT}" "${POC_CONNECT_TARGET}")"
+    code="$(http_status_code "${out}")"
+    echo "the answer of the control listener: ${code} — $(printf '%s' "${out}" | head -c 160 | tr '\r\n' '  ')"
+    if [ "${code}" != "404" ]; then
+        echo "the control listener did not refuse the CONNECT request: ${code}"
+        return 1
+    fi
+    if grep -q "${POC_CONNECT_PAYLOAD}" <<<"${out}"; then
+        echo "the control listener opened a tunnel — it should not have"
+        return 1
+    fi
+
+    plain_log="$(connect_backend_log "${POC_CONNECT_PLAIN_BACKEND}")"
+    echo "the log of the backend: $(printf '%s' "${plain_log}" | head -c 300 | tr '\r\n' '  ')"
+    if grep -q "${POC_CONNECT_PAYLOAD}" <<<"${plain_log}"; then
+        echo "the request reached the backend of the control listener"
+        return 1
+    fi
+
+    echo "HTTP CONNECT: the CONNECT request is proxied upstream or terminated by the gateway, and without the upgrade it is refused"
+
+    stop_connect_client
 }
 
 # A Lua filter in the data plane.
@@ -12495,6 +12836,7 @@ validate() {
     run_case "T129 the metadata of the Gateway API resources in the xDS configuration" case_gateway_api_metadata
     run_case "T124 the TLS parameters of the frontend (the versions and the ciphers)" case_client_traffic_policy_tls
     run_case "T125 the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes)" case_tcp_tls_termination
+    run_case "T126 the HTTP CONNECT tunnel (the gateway proxies the CONNECT or terminates it)" case_http_connect_tunnel
 
     echo
     echo "=========================================="

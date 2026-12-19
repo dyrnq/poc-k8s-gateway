@@ -1,0 +1,361 @@
+# HTTP CONNECT tunnels: the gateway acts as a proxy.
+#
+# The client sends "CONNECT host:port" to the gateway and the gateway
+# hands the tunnel over to a backend. Envoy has two ways to do that:
+#
+#   proxy the CONNECT    the CONNECT request — headers and all — goes
+#                        upstream and the backend terminates it (it
+#                        answers 101 and the tunnel is up)
+#   terminate the CONNECT  the gateway answers the client itself
+#                        (200) and forwards the payload as raw TCP
+#
+# Envoy Gateway writes the first one when the policy says
+# `httpUpgrade: [{type: CONNECT}]` and the second one when the policy
+# adds `connect: {terminate: true}`.
+#
+# Three listeners on one Gateway:
+#
+#   connect       the CONNECT is proxied upstream
+#   connect-term  the gateway terminates the CONNECT itself
+#   connect-plain no CONNECT at all — the control
+#
+# The backends are raw TCP services (socat -v): their log holds the
+# bytes they received, and that is what tells the two modes apart — the
+# first backend sees the CONNECT request, the second one does not.
+#
+# No credential material in here: the backends answer on their own.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-connect-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # The case asks this Gateway from inside the cluster (the
+        # client pod), so the Service does not have to be reachable
+        # from outside.
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+# The backend of the listener that proxies the CONNECT.
+#
+# It terminates the CONNECT the way a proxy does: it answers 101 and
+# the tunnel is up. The answer is written before the request is read,
+# so the request is answered in one round trip.
+#
+# The 101 carries the upgrade headers — Envoy only accepts the answer
+# of an upstream that says "Connection: upgrade" and names the upgrade
+# type it is answering. A bare "101 Switching Protocols" is not an
+# upgrade, and Envoy ends the stream there.
+#
+# socat is started with -v, so the pod's log holds a dump of every byte
+# it received: the case reads that log to see what the backend really
+# got.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-connect-proxy
+  namespace: eg-poc
+  labels:
+    app: echo-connect-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-connect-proxy
+  template:
+    metadata:
+      labels:
+        app: echo-connect-proxy
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            # The quotes are escaped: socat takes the address apart
+            # itself and hands the rest to the shell.
+            - 'SYSTEM:printf \"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: CONNECT\r\n\r\n\"; cat'
+          ports:
+            - name: tcp
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-connect-proxy
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-connect-proxy
+  ports:
+    - name: tcp
+      port: 8080
+      targetPort: 8080
+---
+# The backend of the listener that terminates the CONNECT.
+#
+# A plain TCP echo: it has no idea what a CONNECT request is, and it
+# does not have to — the gateway strips the request headers and hands
+# the payload over as raw TCP.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-connect-term
+  namespace: eg-poc
+  labels:
+    app: echo-connect-term
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-connect-term
+  template:
+    metadata:
+      labels:
+        app: echo-connect-term
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            - "SYSTEM:cat"
+          ports:
+            - name: tcp
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-connect-term
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-connect-term
+  ports:
+    - name: tcp
+      port: 8080
+      targetPort: 8080
+---
+# The backend of the control listener: the same echo. It is here to
+# show that a CONNECT request without a CONNECT upgrade never gets
+# this far.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-connect-plain
+  namespace: eg-poc
+  labels:
+    app: echo-connect-plain
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-connect-plain
+  template:
+    metadata:
+      labels:
+        app: echo-connect-plain
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            - "SYSTEM:cat"
+          ports:
+            - name: tcp
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-connect-plain
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-connect-plain
+  ports:
+    - name: tcp
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-connect
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-connect-proxy
+  listeners:
+    # The CONNECT request is proxied upstream.
+    - name: connect
+      protocol: HTTP
+      port: 8460
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # The gateway terminates the CONNECT request itself.
+    - name: connect-term
+      protocol: HTTP
+      port: 8461
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # The control: no CONNECT at all.
+    - name: connect-plain
+      protocol: HTTP
+      port: 8462
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+# The route of the listener that proxies the CONNECT.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-conn-proxy
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-connect
+      namespace: eg-poc
+      sectionName: connect
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: echo-connect-proxy
+          port: 8080
+---
+# The route of the listener that terminates the CONNECT.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-conn-term
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-connect
+      namespace: eg-poc
+      sectionName: connect-term
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: echo-connect-term
+          port: 8080
+---
+# The route of the control listener.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-conn-plain
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-connect
+      namespace: eg-poc
+      sectionName: connect-plain
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: echo-connect-plain
+          port: 8080
+---
+# The policy that opens the CONNECT tunnel: the CONNECT request goes
+# upstream and the backend terminates it.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-connect-proxy
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-connect
+      sectionName: connect
+  httpUpgrade:
+    - type: CONNECT
+---
+# The policy that makes the gateway terminate the CONNECT request: the
+# gateway answers the client itself and forwards the payload as raw
+# TCP.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-connect-term
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-connect
+      sectionName: connect-term
+  httpUpgrade:
+    - type: CONNECT
+      connect:
+        terminate: true

@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 126 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 127 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 126 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 127 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -261,6 +261,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T129 | the metadata of the Gateway API resources in the xDS configuration | 一份 config_dump 能看出**每个 xDS 资源是从哪个 Gateway API 对象翻译过来的**：`metadata.filter_metadata["envoy-gateway"]` 里有 `resources`（来源：kind / name / namespace / sectionName）和 `policies`（挂在它上面的策略）。**只有带 `gateway.envoyproxy.io/` 前缀的注解**进得来（另一个前缀的注解被丢掉），**sectionName 只有 listener 有**（路由的来源里没有 —— 哪怕它的 `parentRefs` 写了 `sectionName`），**策略挂在路由的 match 上**（不是挂在 cluster 上 —— cluster 只带来源不带策略） |
 | T124 | the TLS parameters of the frontend (the versions and the ciphers) | `ClientTrafficPolicy.spec.tls` 的三个旋钮（nginx 的 `ssl-protocols` / `ssl-ciphers`）：**版本范围是策略写进配置的，不是网关自己写的**（没有策略的 listener，config_dump 里**连 `tls_params` 都没有**；范围靠握手证明）；**只要有策略碰着 listener，范围就会被写进去 —— 哪怕那份策略的 `tls` 一节一个字都没有**（写的是 TLS 1.2 到 1.3，**密码套件列表是空的** —— 空的意思是"用 Envoy 自己那一份"，不是"不许用"）；`minVersion` 和 `maxVersion` **各管一头**（写 `minVersion: "1.3"` 只升地板，写 `maxVersion: "1.2"` 只降天花板）；**握手能看出来**：被拒的客户端**没有答复**（状态码 000，alert protocol version），不是错误页；**密码套件列表是收窄不是替换**（只提供列表外那个套件的客户端 —— 哪怕它在 Envoy 的默认列表里 —— 没有共同套件，握手失败）；**它管不到 TLS 1.3**（CRD：*"This setting has no effect for TLS 1.3"* —— TLS 1.3 的客户端照样通）；CRD 里的 CEL **直接拒掉**两种组合（`minVersion: "1.3"` + `ciphers`、`minVersion` 大于 `maxVersion`）—— 策略**根本不会被创建** |
 | T125 | the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes) | `listener.tls.mode` 的两个值（nginx 的 `listen 443 ssl` 和 `listen 443`）：**Terminate** 是网关握手、后端收到**明文**（后端是个只会说 HTTP 的应用，它能答就是证据）；**Passthrough** 是密文原样过去、后端自己终止 TLS（后端是个 `socat -v` 的裸 TCP 回声，**它自己的日志**里有 ClientHello 的 SNI、**没有** `GET /`）；**选后端的方式不一样**：**TCPRoute 不看 SNI**（一个 listener 只能一个后端），**TLSRoute 看 SNI**（一个 listener 挂多个后端，客户端要的名字决定去哪一个）；**Passthrough 那条客户端没有答复**（000，后端答不了密文），所以要靠**集群计数器**（`upstream_cx_total`）证明连接确实到了后端；**Passthrough 的 listener 连传输套接字都没有**（网关没有证书可握手） |
+| T126 | the HTTP CONNECT tunnel (the gateway proxies the CONNECT, or terminates it) | `BackendTrafficPolicy.spec.httpUpgrade` 的 CONNECT（nginx 的 `proxy_connect`）：**转发**（默认）是**后端**终结 CONNECT —— 后端（`socat -v`）的**日志**里有 CONNECT 请求行，客户端拿到 **101**；**网关终结**（`connect: {terminate: true}`）是**网关**终结 —— 请求头被剥掉、负载当**裸 TCP** 转过去，后端的日志里**只有负载**，客户端拿到网关自己编的 **200**；**没有策略的那条是 404**（那条路由还是 path match，而 HTTP/1.1 的 CONNECT **没有路径**，压根匹配不上）；有 CONNECT 升级的路由在 config_dump 里**不是 path match**（是 `connect_matcher`：HTTP/1.1 的 CONNECT **没有路径**）；`terminate` 在 xDS 里是**空的 `connect_config: {}`**（Envoy 的 `ConnectConfig` 里没有这个字段，**它在不在**才是区别）；上游那头的 101 **得带 `Connection: upgrade`**，光秃秃的 101 不算升级（隧道起不来，负载回不来） |
 
 ---
 
@@ -1888,6 +1889,87 @@ nginx 那边的对应物是 stream 模块的 `listen 443 ssl`（代理握手，�
 生成的那张证书，它的 SAN 列表里有 `term.poc.local`、`sni-a.poc.local`、
 `sni-b.poc.local`、`pass.poc.local`。
 
+### HTTP CONNECT 隧道：网关转发 CONNECT，还是网关终结 CONNECT
+
+nginx 那边的对应物是 `proxy_connect`（把 CONNECT 请求原样转给上游，让上游终结
+隧道），Envoy Gateway 里是 `BackendTrafficPolicy.spec.httpUpgrade`。CRD 里写着
+这个字段的意思：*"HTTPUpgrade defines the configuration for HTTP protocol upgrades.
+If not specified, the default upgrade configuration (websocket) will be used"* ——
+**不写策略的那条路由，只有默认的 websocket 升级**。手册上的例子就是一个 CONNECT
+代理：`httpUpgrade: [{type: CONNECT}]`。
+
+Envoy 自己的文档把 CONNECT 分成两种（*"Envoy can handle CONNECT in one of two
+ways, either proxying the CONNECT headers through as if they were any other request,
+and letting the upstream terminate the CONNECT request, or by terminating the CONNECT
+request, and forwarding the payload as raw TCP data"*）：
+
+| | 谁终结 CONNECT | 客户端看到 | 后端看到 |
+|---|---|---|---|
+| 转发 CONNECT（默认） | **后端** | **101** Switching Protocols | **CONNECT 请求**（连请求头一起） |
+| 网关终结 CONNECT | **网关** | **200**（网关自己编出来的） | 只有**负载**（裸 TCP） |
+
+CRD 里 `httpUpgrade[].connect.terminate` 写得很直白：*"Terminate the CONNECT
+request, and forwards the payload as raw TCP data."* 而且它**只允许**配在
+`type: CONNECT` 上（CEL 规则：*"The connect configuration is only allowed when the
+type is CONNECT"*）。
+
+这一条钉死四件事：
+
+- **默认（转发）模式下，CONNECT 请求确实穿过网关到了后端。** 后端是个
+  `socat -v` 的裸 TCP 服务：**它自己的日志**里有 CONNECT 请求行
+  （`CONNECT target.poc.local:8080 HTTP/1.1`）。
+- **网关终结的时候，后端看不见 CONNECT 请求。** 同一个后端换成裸回声（它根本
+  不懂 CONNECT），网关把请求头剥掉、把负载当裸 TCP 转过去 —— 后端的日志里
+  **只有负载**，没有请求行。
+- **客户端看到的答复不一样。** 转发模式是**后端**给的 **101**；终结模式是
+  **网关**自己给的 **200**（Envoy 文档：*"On receipt of initial TCP data from
+  upstream, the router will synthesize 200 response headers"*）。
+- **没有策略的那条路由，压根匹配不上 CONNECT 请求。** 它的 match 还是 path
+  match，而 HTTP/1.1 的 CONNECT 请求**没有路径** —— 客户端拿到的是 **404**（路由
+  没匹配上），后端什么都没收到。Envoy 文档里那个"CONNECT 支持**默认是关的**、
+  网关自己编一个 **403**"（*"Envoy CONNECT support is off by default (Envoy will
+  send an internally generated 403 in response to CONNECT requests)"*）是**另一样
+  东西**：那是"路由匹配上了、但那条路由不许升级"时的答复 —— 这里**没走到那一步**。
+
+还有四处容易看错：
+
+- **有 CONNECT 升级的那条路由，match 不是 path match，是 `connect_matcher`。**
+  HTTP/1.1 的 CONNECT 请求**没有路径**（Envoy 文档：*"for HTTP/1.1 CONNECT
+  requests do not have a path, and can only be matched using a connect_matcher"*）。
+  对照组（没有策略的那条）还是普通的 path match。
+- **`terminate: true` 在 xDS 里是个空对象。** 别去找 `terminate` 这个字段 ——
+  Envoy 的 `ConnectConfig` 里只有 `proxy_protocol_config` 和 `allow_post`；
+  **空的 `connect_config: {}` 在不在**才是"网关终结"和"转给后端"的区别。
+- **CONNECT 的匹配看的是目标，不是 Host 头。** Envoy 文档：*"When doing
+  non-wildcard domain matching for CONNECT requests, the CONNECT target is matched
+  rather than the Host/Authority header. You may need to include the port (e.g.
+  hostname:port) to successfully match"*。这一条的路由没有主机名（通配符），
+  所以不受影响；但要按名字分流的集群，得把 `host:port` 整个写进 CONNECT 目标里。
+- **上游那头的 101 必须带升级的头。** 转发模式是**后端**终结 CONNECT —— 它的 101
+  答复得写着 `Connection: upgrade` 和 `Upgrade: CONNECT`，Envoy 才认这是升级
+  （Envoy 会校验上游答复里的 upgrade 和 connection 头）。光秃秃一个
+  `HTTP/1.1 101 Switching Protocols` **不算**升级：Envoy 把它当**普通答复**转给
+  客户端，然后把流**结束掉**（答复里带着 `connection: close`），隧道**根本没起来**
+  —— 负载也就回不来。
+
+| listener | 策略 | 客户端 | 后端看到 | 状态码 |
+|---|---|---|---|---|
+| connect | `httpUpgrade: [{type: CONNECT}]` | CONNECT + 负载 | **CONNECT 请求** + 负载 | **101**（后端给的） |
+| connect-term | `httpUpgrade: [{type: CONNECT, connect: {terminate: true}}]` | CONNECT + 负载 | 只有**负载** | **200**（网关给的） |
+| connect-plain | 没有策略 | CONNECT + 负载 | 什么都没有 | **404**（路由没匹配上） |
+
+**"隧道通了"不能只看客户端。** 转发和终结两种模式下，客户端都能拿到一个答复，
+负载也都能穿过去 —— 差别在**后端看见的是什么**。所以这一条用**后端自己的日志**
+（`socat -v`）当证据：转发那条的日志里有 CONNECT 请求行，终结那条的日志里
+**只有负载**，对照那条的日志里**什么都没有**。
+
+**负载不能带 `Content-Length`。** Envoy 的 HTTP/1 编解码器对 CONNECT 请求是
+挑的：带了一个不是 0 的 `Content-Length` 就直接 **400**（*"a payload with a
+CONNECT request has no defined semantics, and may be rejected"*），带
+`Transfer-Encoding` 是 **501**。CONNECT 的请求头一过，后面连接上剩下的字节就
+是**隧道里的数据**了（不是 body，也不是再来一个请求）—— 所以客户端可以不等答复
+就先发负载（终结模式里必须这样：网关要等**上游先有数据**才编得出那个 200）。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -2869,6 +2951,30 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    `tcproute/eg-poc/eg-poc-tls-term/rule/-1`、
    `tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1`。按名字找 cluster 的正则要是
    只认数字，就永远找不到它们（T125）。
+80. **没有 `httpUpgrade` 的那条路由，匹配不上 CONNECT 请求**。它的 match 还是
+   path match，而 HTTP/1.1 的 CONNECT **没有路径** —— 客户端拿到的是 **404**
+   （路由没匹配上），不是 Envoy 那个"CONNECT 支持**默认是关的**"的 **403**
+   （*"Envoy CONNECT support is off by default (Envoy will send an internally
+   generated 403 in response to CONNECT requests)"*）—— 那个 403 是"路由匹配上了、
+   但那条路由不许升级"时的答复。别把"路由被匹配了"当成"CONNECT 能用"，也别把
+   404 当成 403（T126）。
+81. **`connect.terminate: true` 在 xDS 里是空的 `connect_config: {}`**。Envoy 现在
+   的 `ConnectConfig` 里**没有** `terminate` 字段（只有 `proxy_protocol_config` 和
+   `allow_post`）—— **它在不在**才是"网关终结"和"转给后端"的区别。在 xDS 里找
+   `terminate` 这个字段是找不到的（T126）。
+82. **两种模式下后端看到的东西不一样**：转发的后端**看得见 CONNECT 请求行**（连
+   请求头一起），终结的后端**只看得见负载**。只看客户端分不出来（两种模式下负载
+   都穿过去了，答复也都有）—— 得看**后端自己的日志**（`socat -v`）（T126）。
+83. **CONNECT 的负载不能带 `Content-Length`**。Envoy 对 CONNECT 请求带了一个不是 0
+   的 `Content-Length` 直接答 **400**（*"a payload with a CONNECT request has no
+   defined semantics, and may be rejected"*），带 `Transfer-Encoding` 答 **501**。
+   CONNECT 的请求头一过，连接上剩下的字节就是**隧道里的数据**了（T126）。
+84. **上游那个 101 必须带升级的头**。转发模式是**后端**终结 CONNECT，它的 101
+   答复得写着 `Connection: upgrade` 和 `Upgrade: CONNECT`，Envoy 才认这是升级
+   （Envoy 校验上游答复里的 upgrade 和 connection 头）。光秃秃一个
+   `HTTP/1.1 101 Switching Protocols` **不算**升级：Envoy 把它当**普通答复**转给
+   客户端、把流结束掉（答复里带着 `connection: close`），隧道**根本没起来** ——
+   负载也就回不来（T126）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -2945,8 +3051,16 @@ listener 有证书"读出来是一样的 —— 而 Terminate 和 Passthrough �
 
 那些 fixture 是**从真的代理上抄下来的** —— cluster 的名字、规则的序号都是。
 抄错了，单测就会替错误的解析背书：把 `rule/-1` 写成 `rule/0`，单测照样是绿的，
-真跑起来却找不到那个集群（用例报“没有 cluster”）。CI 第一次跑这条用例就是这么
+真跑起来却找不到那个集群（用例报"没有 cluster"）。CI 第一次跑这条用例就是这么
 发现的。
+
+HTTP CONNECT 那条用例（T126）的解析助手归
+`tests/unit/test_http_connect_helpers.sh` 管：**某条路由的升级配置**
+（`CONNECT` / 带 `connect_config` 的 `CONNECT` / 默认的 `websocket`）、**某条
+路由是 CONNECT 匹配还是路径匹配**、**原始答复里的状态码**。读错了的话，"这条
+路由终结 CONNECT"和"这条路由转发 CONNECT"读出来是一样的 —— 而那正是这一条要
+证明的差别；"控制组的路由没有 CONNECT 升级"和"控制组的路由有 CONNECT 升级"
+读出来也一样。
 
 ---
 
