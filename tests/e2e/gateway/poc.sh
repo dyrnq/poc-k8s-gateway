@@ -6548,7 +6548,7 @@ connect_backend_log() {
 #
 #   proxy the CONNECT     the CONNECT request — headers and all — goes
 #                         upstream and the backend terminates it: the
-#                         backend answers 101 and the tunnel is up
+#                         backend answers 200 and the tunnel is up
 #   terminate the CONNECT  the gateway answers the client itself (200)
 #                         and forwards the payload as raw TCP
 #
@@ -6629,7 +6629,7 @@ case_http_connect_tunnel() {
 
     # 2. The listener that proxies the CONNECT: the CONNECT request goes
     #    upstream — the backend sees it — and the backend terminates it,
-    #    so the client gets the 101 of the backend and the payload of
+    #    so the client gets the 200 of the backend and the payload of
     #    the tunnel comes back unchanged.
     out="$(connect_request "${ip}" "${POC_CONNECT_PROXY_PORT}" "${POC_CONNECT_TARGET}")"
     code="$(http_status_code "${out}")"
@@ -6641,8 +6641,8 @@ case_http_connect_tunnel() {
     proxy_log="$(connect_backend_log "${POC_CONNECT_PROXY_BACKEND}")"
     echo "the log of the backend: $(printf '%s' "${proxy_log}" | head -c 300 | tr '\r\n' '  ')"
 
-    if [ "${code}" != "101" ]; then
-        echo "the backend did not terminate the CONNECT: ${code}"
+    if [ "${code}" != "200" ]; then
+        echo "the backend did not answer the CONNECT: ${code}"
         return 1
     fi
     if ! grep -q "${POC_CONNECT_PAYLOAD}" <<<"${out}"; then

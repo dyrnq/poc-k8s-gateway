@@ -5,13 +5,17 @@
 #
 #   proxy the CONNECT    the CONNECT request — headers and all — goes
 #                        upstream and the backend terminates it (it
-#                        answers 101 and the tunnel is up)
+#                        answers 200 and the tunnel is up)
 #   terminate the CONNECT  the gateway answers the client itself
 #                        (200) and forwards the payload as raw TCP
 #
 # Envoy Gateway writes the first one when the policy says
 # `httpUpgrade: [{type: CONNECT}]` and the second one when the policy
 # adds `connect: {terminate: true}`.
+#
+# Both modes answer 200 to the client: the one that proxies the
+# CONNECT relays the answer of the backend, the one that terminates it
+# makes up its own. What tells them apart is what the backend sees.
 #
 # Three listeners on one Gateway:
 #
@@ -47,16 +51,35 @@ spec:
               cpu: 20m
               memory: 128Mi
 ---
+# The answer of the backend that terminates the CONNECT.
+#
+# The answer is a script, and not a printf in the arguments of socat:
+# socat takes its arguments apart itself, and the quotes and the
+# newlines of a printf do not survive that — the shell gets a broken
+# command and dies, and the backend answers nothing at all. The script
+# comes from a ConfigMap, so its text is exactly what it says.
+#
+# The answer is a 200: Envoy waits for the answer of the backend, and
+# only a 2xx puts the tunnel up (a 101 is an interim answer — the
+# tunnel never comes up with it).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: connect-answer
+  namespace: eg-poc
+data:
+  answer.sh: |
+    #!/bin/sh
+    # The answer of a proxy that accepts the CONNECT: 200, and then
+    # the rest of the connection is the tunnel.
+    printf 'HTTP/1.1 200 OK\r\n\r\n'
+    cat
+---
 # The backend of the listener that proxies the CONNECT.
 #
-# It terminates the CONNECT the way a proxy does: it answers 101 and
+# It terminates the CONNECT the way a proxy does: it answers 200 and
 # the tunnel is up. The answer is written before the request is read,
 # so the request is answered in one round trip.
-#
-# The 101 carries the upgrade headers — Envoy only accepts the answer
-# of an upstream that says "Connection: upgrade" and names the upgrade
-# type it is answering. A bare "101 Switching Protocols" is not an
-# upgrade, and Envoy ends the stream there.
 #
 # socat is started with -v, so the pod's log holds a dump of every byte
 # it received: the case reads that log to see what the backend really
@@ -84,9 +107,9 @@ spec:
           args:
             - "-v"
             - "TCP-LISTEN:8080,reuseaddr,fork"
-            # The quotes are escaped: socat takes the address apart
-            # itself and hands the rest to the shell.
-            - 'SYSTEM:printf \"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: CONNECT\r\n\r\n\"; cat'
+            # The script of the ConfigMap above: it answers 200 and
+            # then echoes the tunnel.
+            - "SYSTEM:sh /etc/connect/answer.sh"
           ports:
             - name: tcp
               containerPort: 8080
@@ -102,6 +125,14 @@ spec:
             limits:
               cpu: 100m
               memory: 32Mi
+          volumeMounts:
+            - name: answer
+              mountPath: /etc/connect
+              readOnly: true
+      volumes:
+        - name: answer
+          configMap:
+            name: connect-answer
 ---
 apiVersion: v1
 kind: Service

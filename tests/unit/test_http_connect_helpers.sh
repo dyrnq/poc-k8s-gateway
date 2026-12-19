@@ -117,8 +117,8 @@ check "a route that is not there" "" \
     "$(route_match_kind "${DUMP}" "eg-poc-conn-nothing")"
 
 echo "== the status code of a raw answer =="
-check "the 101 of the backend that terminates the CONNECT" "101" \
-    "$(http_status_code "$(printf 'HTTP/1.1 101 Switching Protocols\r\n\r\nPING-POC\n')")"
+check "the 200 of the backend that terminates the CONNECT" "200" \
+    "$(http_status_code "$(printf 'HTTP/1.1 200 OK\r\n\r\nPING-POC\n')")"
 check "the 200 the gateway makes up" "200" \
     "$(http_status_code "$(printf 'HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nPING-POC\n')")"
 check "the 404 of a request that matched no route" "404" \
