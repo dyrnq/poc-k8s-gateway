@@ -10077,6 +10077,50 @@ compress_route_library() {
         | map(select(. != null)) | .[0] // "{}"' 2>/dev/null
 }
 
+# The metadata that Envoy Gateway writes into the xDS resources: where
+# the resource came from (the Gateway API object it was translated
+# from) and which policies were attached to it.
+#
+# It sits under metadata.filter_metadata["envoy-gateway"], with two
+# keys: "resources" (the origin) and "policies" (what was attached).
+#
+# The origin of a route is on the route itself and on the cluster that
+# belongs to it (the cluster is named after the route rule); the
+# policies are on the route only.
+#
+# Usage: gw_meta <config-dump> <regexp of the xds name>
+gw_meta() {
+    printf '%s' "$1" | jq -r --arg n "$2" '
+        [ .. | objects
+          | select(.name? | type == "string" and test($n))
+          | .metadata?.filter_metadata?["envoy-gateway"]? ]
+        | map(select(. != null)) | .[0] // "{}"' 2>/dev/null
+}
+
+# The same metadata, but the one of a listener: it sits on the virtual
+# host of the route configuration, and the sectionName of the origin
+# is the name of the listener.
+#
+# A gateway has several listeners and every one of them has a virtual
+# host of its own, so the listener is named: the virtual host of a
+# listener is called "<namespace>/<gateway>/<listener>/<host>". The
+# name of the virtual host says which listener it serves, the metadata
+# says where it came from — and the case checks that the two agree.
+#
+# Usage: gw_meta_vhost <config-dump> <gateway name> <listener name>
+gw_meta_vhost() {
+    printf '%s' "$1" | jq -r --arg g "$2" --arg l "$3" '
+        [ .configs[]?
+          | select(.["@type"]? | test("RoutesConfigDump"))
+          | .dynamic_route_configs[]?
+          | .route_config.virtual_hosts[]?
+          | select(.name? | test("/" + $g + "/" + $l + "/"))
+          | .metadata?.filter_metadata?["envoy-gateway"]? ]
+        | map(select(. != null))
+        | map(select(.resources[0].kind == "Gateway" and .resources[0].name == $g))
+        | .[0] // "{}"' 2>/dev/null
+}
+
 # The compression of the response: the algorithms, the choice between
 # them, and the two rules that decide whether an answer is compressed
 # at all.
@@ -10275,6 +10319,105 @@ case_response_compression_algorithms() {
     fi
 
     echo "compression: three algorithms, the q-value and the order of the list choose one, the threshold is the size of the answer, a strong ETag does not survive the compression"
+}
+
+# ---------------------------------------------------------------------------
+# The metadata of the Gateway API resources in the xDS configuration
+# ---------------------------------------------------------------------------
+
+# Envoy Gateway writes the origin of every xDS resource into it: the
+# Gateway API object the resource was translated from (kind, name,
+# namespace, and the section name for a listener), and the policies
+# that were attached to it.
+#
+# The origin of a route is on the route rule and on every match of it
+# (the policies are on the match); the origin of a listener is on the
+# virtual host of the route configuration.
+case_gateway_api_metadata() {
+    local dump rule match listener
+    local kind name namespace section annotated plain policies_rule policies_match
+
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-metadata" 180 || return 1
+
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "no config dump for ${POC_GATEWAY}"
+        return 1
+    }
+
+    # 1. The origin of the route: the Gateway API object it came from.
+    rule="$(gw_meta "${dump}" "/eg-poc-metadata/rule/0$")"
+    kind="$(printf '%s' "${rule}" | jq -r '.resources[0].kind // ""' 2>/dev/null)"
+    name="$(printf '%s' "${rule}" | jq -r '.resources[0].name // ""' 2>/dev/null)"
+    namespace="$(printf '%s' "${rule}" | jq -r '.resources[0].namespace // ""' 2>/dev/null)"
+    echo "the origin of the route: kind=${kind} name=${name} namespace=${namespace}"
+    if [ "${kind}" != "HTTPRoute" ] || [ "${name}" != "eg-poc-metadata" ] \
+        || [ "${namespace}" != "${POC_NAMESPACE}" ]; then
+        echo "the route does not say where it came from: ${rule}"
+        return 1
+    fi
+
+    # 2. Only the annotations with the "gateway.envoyproxy.io/" prefix
+    #    are part of the metadata.
+    annotated="$(printf '%s' "${rule}" | jq -r '.resources[0].annotations["poc-metadata"] // ""' 2>/dev/null)"
+    plain="$(printf '%s' "${rule}" | jq -r '.resources[0].annotations["not-prefixed"] // ""' 2>/dev/null)"
+    echo "the annotation with the prefix: '${annotated}', the one without: '${plain}'"
+    if [ "${annotated}" != "poc" ]; then
+        echo "the annotation with the gateway.envoyproxy.io/ prefix is not in the metadata"
+        return 1
+    fi
+    if [ -n "${plain}" ]; then
+        echo "an annotation without the prefix is in the metadata: '${plain}'"
+        return 1
+    fi
+
+    # 3. The policies are on the route, not on the cluster that belongs
+    #    to it.
+    match="$(gw_meta "${dump}" "/eg-poc-metadata/rule/0/match/")"
+    policies_rule="$(printf '%s' "${rule}" | jq -r '[.policies[]? | .kind + "/" + .name] | join(",")' 2>/dev/null)"
+    policies_match="$(printf '%s' "${match}" | jq -r '[.policies[]? | .kind + "/" + .name] | join(",")' 2>/dev/null)"
+    echo "the policies of the cluster: '${policies_rule}', of the route: '${policies_match}'"
+    if [ "${policies_rule}" != "" ]; then
+        echo "the cluster carries policies: ${policies_rule}"
+        return 1
+    fi
+    if [ "${policies_match}" != "BackendTrafficPolicy/eg-poc-metadata" ]; then
+        echo "the route does not carry the policy of the route: '${policies_match}'"
+        return 1
+    fi
+
+    # 4. The origin of the listener is on the virtual host — and the
+    #    sectionName there is the name of the listener.
+    listener="$(gw_meta_vhost "${dump}" "${POC_GATEWAY}" "http")"
+    kind="$(printf '%s' "${listener}" | jq -r '.resources[0].kind // ""' 2>/dev/null)"
+    name="$(printf '%s' "${listener}" | jq -r '.resources[0].name // ""' 2>/dev/null)"
+    section="$(printf '%s' "${listener}" | jq -r '.resources[0].sectionName // ""' 2>/dev/null)"
+    echo "the origin of the listener: kind=${kind} name=${name} sectionName=${section}"
+    if [ "${kind}" != "Gateway" ] || [ "${name}" != "${POC_GATEWAY}" ] \
+        || [ "${section}" != "http" ]; then
+        echo "the listener does not say where it came from: ${listener}"
+        return 1
+    fi
+
+    # 5. The sectionName tells the listeners of a gateway apart — the
+    #    other listener of the same gateway has its own.
+    other="$(gw_meta_vhost "${dump}" "${POC_GATEWAY}" "grpc")"
+    other_section="$(printf '%s' "${other}" | jq -r '.resources[0].sectionName // ""' 2>/dev/null)"
+    echo "the sectionName of the other listener: '${other_section}'"
+    if [ "${other_section}" != "grpc" ]; then
+        echo "the listeners of a gateway do not have their own section name: '${other_section}'"
+        return 1
+    fi
+
+    # 6. The sectionName of the route is **not** in its origin — the
+    #    one that is there belongs to the listener.
+    section="$(printf '%s' "${rule}" | jq -r '.resources[0].sectionName // ""' 2>/dev/null)"
+    echo "the sectionName of the route: '${section}'"
+    if [ -n "${section}" ]; then
+        echo "the origin of the route carries a sectionName: '${section}'"
+        return 1
+    fi
+
+    echo "metadata: the route and the listener say where they came from, only the prefixed annotations come with them, the policies sit on the match, the listeners tell each other apart by their section name"
 }
 
 # ---------------------------------------------------------------------------
@@ -11635,6 +11778,7 @@ validate() {
     run_case "T118 a client IP allowlist (SecurityPolicy clientCIDRs)" case_securitypolicy_client_cidr
     run_case "T121 the load balancer algorithms (round robin, least request, random, hash, ORCA)" case_load_balancer_algorithms
     run_case "T123 the compression of the response (the algorithms, the q-value, the order, the threshold, the ETag)" case_response_compression_algorithms
+    run_case "T129 the metadata of the Gateway API resources in the xDS configuration" case_gateway_api_metadata
 
     echo
     echo "=========================================="

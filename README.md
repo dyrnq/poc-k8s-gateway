@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 123 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 124 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 123 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 124 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -258,6 +258,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T117 | a security policy on a UDP route (client CIDRs) | UDP 上的授权（`SecurityPolicy` 挂 `UDPRoute`）：数据报**原样回来**还是**被悄悄丢掉**（不是 403，是**什么都没有**，客户端只能等到超时）。计数器说得很直白：`downstream_sess_no_route` **+1**，而 `downstream_sess_rx_datagrams` / `_tx_datagrams` / `_total` 和后端集群的计数器**都不动** —— 被拒的数据报**连会话都没建**，访问日志里也没有它。但"放行一个网段"**分不出集群内外的客户端**：网关看到的源地址**可能被改写**（CI 里 k3s 就装在跑测试的机器上，runner 就是节点本身，它的数据报被 kube-proxy 伪装成节点的 cni0 地址 `10.42.0.1`，**落在 Pod 网段里**），所以用例在跑的时候把规则**改窄成一个具体的地址**：先改成一个谁都不拥有的地址（客户端的数据报被丢），再改成客户端自己的地址（**同一个**客户端、**同一个**监听器，下一个数据报就回来了）。UDP 的授权**不是** RBAC 过滤器，是 UDP 代理自己的匹配器（`SourceIPInput` + `Ip`，只有 `on_match`、**没有** `on_no_match`）。规则只能用 `clientCIDRs`：拿请求头做 principal 的策略 **API 服务器收**（CRD 里没这条校验）、**控制面拒**（`Accepted=False`，`Invalid SecurityPolicy for UDP route: rule 0: headers not supported for UDP.`），而那条路由**因此完全没有授权** —— 同一个客户端、同一个网关：数据报发到 8111 **被丢**，发到 8112 **原样回来** |
 | T118 | a client IP allowlist (SecurityPolicy clientCIDRs) | HTTP 侧的客户端 IP 黑白名单（`principal.clientCIDRs`）：放行的网段 → 200，不在的 → **403**；规则**按顺序**比，**第一条命中的说了算**（同样的网段写两遍、先 Deny 后 Allow → 403）；一条都没命中 → 落到 `defaultAction`（显式写 Allow → 200，**不写 → 是 Deny**，不是 Allow）。但先得知道 Envoy 看到的"客户端地址"是谁：k3s 的 ServiceLB 在 TCP 上是**用户态代理**，Envoy 看到的是 ServiceLB 那个 Pod 的地址（**在 Pod 网段里**），不是外面那台机器的（`172.17.0.1`）—— 所以 IP 黑白名单在这条路上**分不出"集群内"和"集群外"**；线索只有 `X-Forwarded-For`，而它**由客户端自己写**（config_dump 里没有 `xff_num_trusted_hops`，所以头里的**最后一条**算数） |
 | T121 | the load balancer algorithms (round robin, least request, random, hash, ORCA) | `BackendTrafficPolicy.spec.loadBalancer` 的**五种算法**（五种写法，五条路由，同一批后端）：`RoundRobin` **不管忙不忙**（慢的那台照样拿它的 1/4：60 个请求里 15 个）；`LeastRequest` **照顾忙的那台**（同样 60 个请求，慢的那台只拿到 2 到 7 个 —— Envoy 从**随机抽的两台**里挑"在途请求少的"，忙的那台被抽中的概率是它份额的**平方**：四台里 1/16）；`Random` 就是**抽签**（48 个请求 21 : 27）；`ConsistentHash`（`type: Headers`）**同一个头**永远落到同一台后端（落成 Envoy 的 **maglev**）；`BackendUtilization`（ORCA）**听后端自己报的**负载（响应头 `endpoint-load-metrics`，`JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}`）—— 空闲的那台权重 **1111** 对 **10000**，40 个请求里拿了 **36** 个。**一个坑**：这些算法只在**一个 locality 内部**挑后端，而 Envoy Gateway 给**每个 backendRef 一个 locality**，所以两个 backendRef 会被 50:50 切开 —— 这一对后端必须挂在**同一个 Service** 上，比较才有意义 |
+| T129 | the metadata of the Gateway API resources in the xDS configuration | 一份 config_dump 能看出**每个 xDS 资源是从哪个 Gateway API 对象翻译过来的**：`metadata.filter_metadata["envoy-gateway"]` 里有 `resources`（来源：kind / name / namespace / sectionName）和 `policies`（挂在它上面的策略）。**只有带 `gateway.envoyproxy.io/` 前缀的注解**进得来（另一个前缀的注解被丢掉），**sectionName 只有 listener 有**（路由的来源里没有 —— 哪怕它的 `parentRefs` 写了 `sectionName`），**策略挂在路由的 match 上**（不是挂在 cluster 上 —— cluster 只带来源不带策略） |
 
 ---
 
@@ -1695,6 +1696,58 @@ the list is preferred when q-values in Accept-Encoding are equal."*，说的**�
 清单里的后端 nginx 关掉了自己的 `etag`（`etag off;`）—— 它自己给答复算的那个
 ETag 会把后端这一层搅进来，量到的就不是网关的行为了。
 
+### 网关 API 的元数据：这份配置是从哪个对象来的
+
+Envoy Gateway 在把 Gateway API 的资源翻译成 xDS 的时候，给翻译出来的每个资源
+**加一份元数据**：它是从哪个 Gateway API 对象来的（kind / name / namespace /
+sectionName），以及那个对象上带 `gateway.envoyproxy.io/` 前缀的注解。
+
+这在 Ingress 世界没有对应物 —— nginx 不会说"这条配置是从哪个 Ingress 来的"。
+手册（[Gateway API Metadata](https://gateway.envoyproxy.io/docs/tasks/observability/gateway-api-metadata/)）
+说它在 `metadata.filter_metadata.envoy-gateway.resources` 下；实测它住在 xDS 资源
+自己的 `metadata` 里（**静态**元数据），而且**有两个键**：`resources`（来源）和
+`policies`（挂在它上面的策略）：
+
+```json
+"metadata": {"filter_metadata": {"envoy-gateway": {
+    "resources": [{"kind": "HTTPRoute", "name": "eg-poc-metadata", "namespace": "eg-poc",
+                   "annotations": {"poc-metadata": "poc"}}],
+    "policies":  [{"kind": "BackendTrafficPolicy", "name": "eg-poc-metadata", "namespace": "eg-poc"}]
+}}}
+```
+
+实测出来的四件事：
+
+**一、只有带 `gateway.envoyproxy.io/` 前缀的注解进得来。** 路由上给了两个注解，
+元数据里只有带前缀的那个：
+
+| 路由上的注解 | 在元数据里？ |
+|---|---|
+| `gateway.envoyproxy.io/poc-metadata: poc` | **在** |
+| `poc.example.com/not-prefixed: poc` | 不在 |
+
+**二、来源在三个地方各写了一遍。** 路由那条规则（cluster）和路由的 match 上都
+写着来源（kind / name / namespace 一样），**策略只在 match 上** —— cluster 不带
+策略：
+
+| 地方 | 来源 | 策略 |
+|---|---|---|
+| cluster（`httproute/eg-poc/eg-poc-metadata/rule/0`） | 有 | **没有** |
+| 路由的 match | 有 | **有** |
+
+**三、sectionName 只有 listener 有。** listener 的来源挂在**路由配置的虚拟主机**
+上，它的 sectionName 就是 listener 的名字；同一个网关的另一个 listener 有自己的
+sectionName：
+
+| 虚拟主机 | 来源的 sectionName |
+|---|---|
+| `eg-poc/eg-poc/http/*` | `http` |
+| `eg-poc/eg-poc/grpc/*` | `grpc` |
+
+**四、路由的来源里没有 sectionName。** 哪怕这条路由的 `parentRefs` 明确写了
+`sectionName: http`，它的来源里也**没有**这个字段 —— 手册里说的 "when
+applicable" 在 v1.10.1 的实现上就是"listener 才 applicable"。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -2629,6 +2682,12 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
 71. **压缩会把强 ETag 弄掉**。压缩改了答复的内容，强 ETag（`"..."`，它说"答复**就是**
     这个字节"）就不成立了，Envoy 把它**删掉**；弱 ETag（`W/"..."`，它说"答复**像**
     这个"）留着。想拿 ETag 当缓存的键，得用**弱**的那种，或者别压缩（T123）。
+72. **网关 API 的元数据：路由不带 sectionName，策略不带 cluster**。手册说来源里
+    也有 sectionName（"when applicable"），实测**只有 listener 有** —— 路由的来源
+    里没有，哪怕它的 `parentRefs` 写了 `sectionName`；而策略（`policies`）挂在
+    **路由的 match** 上，**cluster 只有来源、没有策略**（cluster 的名字是
+    `httproute/<命名空间>/<路由>/rule/<i>`，容易和路由搞混）。找元数据的时候别
+    顺着"名字像路由"去找 —— 那会把 cluster 的元数据当成路由的（T129）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -2680,6 +2739,15 @@ UDP 那条用例（T117）的解析助手归 `tests/unit/test_security_policy_he
 （per-route 覆盖里的 `compressor_library`）。这些助手读错了，用例就**测不出差别**：
 两条路由只差列表的顺序（答的算法正好相反），而链的顺序是固定的 —— 助手要是把
 过滤器按名字排一下，读出来的两条路由就**一模一样**，用例照样"通过"。
+
+元数据那条用例（T129）的解析助手归 `tests/unit/test_gateway_api_metadata_helpers.sh`
+管：**从 config_dump 里挖出某个 xDS 资源的元数据**（来源和策略），以及**某个
+listener 的元数据**（虚拟主机上的那个）。这两个助手读错了，用例就**测不出差别**：
+cluster 的名字是 `httproute/<命名空间>/<路由>/rule/<i>`，跟路由的名字**只差
+后缀** —— 助手要是按名字的前半截去匹配，读出来的是 cluster 的元数据（**没有**
+策略），而"路由不带策略"和"策略挂在别的地方"读出来是一样的。listener 那边也是
+一样：一个网关有好几个 listener，**每个都有自己的虚拟主机**（各自的 sectionName
+不一样），助手要是只按网关名去挑，挑中的可能是**另一个** listener 的。
 
 ---
 

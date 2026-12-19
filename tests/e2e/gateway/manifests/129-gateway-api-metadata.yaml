@@ -1,0 +1,62 @@
+# The metadata of the Gateway API resources in the xDS configuration.
+#
+# Envoy Gateway translates the Gateway API resources into xDS, and it
+# writes the origin of every translated resource into it: the kind, the
+# name and the namespace of the Gateway API object the xDS resource
+# came from (plus the section name for listeners), and the policies
+# that were attached to it.
+#
+# That metadata lives under
+#
+#   metadata.filter_metadata["envoy-gateway"]
+#
+# with two keys: "resources" (the origin) and "policies" (what was
+# attached to it). The manual says the annotations with the
+# "gateway.envoyproxy.io/" prefix are part of it as well — whether
+# they are is what this case measures.
+#
+# The route hangs on the Gateway of the POC (the "http" listener), so
+# the case can read the metadata of a route and of a listener from the
+# same config dump. The route is not requested by anybody: the case
+# only reads the configuration.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-metadata
+  namespace: eg-poc
+  annotations:
+    # The prefix the manual talks about: an annotation with it should
+    # end up in the metadata of the xDS resource.
+    gateway.envoyproxy.io/poc-metadata: "poc"
+    # An annotation without the prefix: it should not.
+    poc.example.com/not-prefixed: "poc"
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /poc-metadata
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+# A policy attached to the route: it has to show up in the metadata
+# of the route, under "policies".
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-metadata
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-metadata
+  timeout:
+    http:
+      requestTimeout: 30s
