@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 125 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 126 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 125 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 126 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -260,6 +260,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T121 | the load balancer algorithms (round robin, least request, random, hash, ORCA) | `BackendTrafficPolicy.spec.loadBalancer` 的**五种算法**（五种写法，五条路由，同一批后端）：`RoundRobin` **不管忙不忙**（慢的那台照样拿它的 1/4：60 个请求里 15 个）；`LeastRequest` **照顾忙的那台**（同样 60 个请求，慢的那台只拿到 2 到 7 个 —— Envoy 从**随机抽的两台**里挑"在途请求少的"，忙的那台被抽中的概率是它份额的**平方**：四台里 1/16）；`Random` 就是**抽签**（48 个请求 21 : 27）；`ConsistentHash`（`type: Headers`）**同一个头**永远落到同一台后端（落成 Envoy 的 **maglev**）；`BackendUtilization`（ORCA）**听后端自己报的**负载（响应头 `endpoint-load-metrics`，`JSON {"cpu_utilization": 0.1, "rps_fractional": 1000}`）—— 空闲的那台权重 **1111** 对 **10000**，40 个请求里拿了 **36** 个。**一个坑**：这些算法只在**一个 locality 内部**挑后端，而 Envoy Gateway 给**每个 backendRef 一个 locality**，所以两个 backendRef 会被 50:50 切开 —— 这一对后端必须挂在**同一个 Service** 上，比较才有意义 |
 | T129 | the metadata of the Gateway API resources in the xDS configuration | 一份 config_dump 能看出**每个 xDS 资源是从哪个 Gateway API 对象翻译过来的**：`metadata.filter_metadata["envoy-gateway"]` 里有 `resources`（来源：kind / name / namespace / sectionName）和 `policies`（挂在它上面的策略）。**只有带 `gateway.envoyproxy.io/` 前缀的注解**进得来（另一个前缀的注解被丢掉），**sectionName 只有 listener 有**（路由的来源里没有 —— 哪怕它的 `parentRefs` 写了 `sectionName`），**策略挂在路由的 match 上**（不是挂在 cluster 上 —— cluster 只带来源不带策略） |
 | T124 | the TLS parameters of the frontend (the versions and the ciphers) | `ClientTrafficPolicy.spec.tls` 的三个旋钮（nginx 的 `ssl-protocols` / `ssl-ciphers`）：**版本范围是策略写进配置的，不是网关自己写的**（没有策略的 listener，config_dump 里**连 `tls_params` 都没有**；范围靠握手证明）；**只要有策略碰着 listener，范围就会被写进去 —— 哪怕那份策略的 `tls` 一节一个字都没有**（写的是 TLS 1.2 到 1.3，**密码套件列表是空的** —— 空的意思是"用 Envoy 自己那一份"，不是"不许用"）；`minVersion` 和 `maxVersion` **各管一头**（写 `minVersion: "1.3"` 只升地板，写 `maxVersion: "1.2"` 只降天花板）；**握手能看出来**：被拒的客户端**没有答复**（状态码 000，alert protocol version），不是错误页；**密码套件列表是收窄不是替换**（只提供列表外那个套件的客户端 —— 哪怕它在 Envoy 的默认列表里 —— 没有共同套件，握手失败）；**它管不到 TLS 1.3**（CRD：*"This setting has no effect for TLS 1.3"* —— TLS 1.3 的客户端照样通）；CRD 里的 CEL **直接拒掉**两种组合（`minVersion: "1.3"` + `ciphers`、`minVersion` 大于 `maxVersion`）—— 策略**根本不会被创建** |
+| T125 | the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes) | `listener.tls.mode` 的两个值（nginx 的 `listen 443 ssl` 和 `listen 443`）：**Terminate** 是网关握手、后端收到**明文**（后端是个只会说 HTTP 的应用，它能答就是证据）；**Passthrough** 是密文原样过去、后端自己终止 TLS（后端是个 `socat -v` 的裸 TCP 回声，**它自己的日志**里有 ClientHello 的 SNI、**没有** `GET /`）；**选后端的方式不一样**：**TCPRoute 不看 SNI**（一个 listener 只能一个后端），**TLSRoute 看 SNI**（一个 listener 挂多个后端，客户端要的名字决定去哪一个）；**Passthrough 那条客户端没有答复**（000，后端答不了密文），所以要靠**集群计数器**（`upstream_cx_total`）证明连接确实到了后端；**Passthrough 的 listener 连传输套接字都没有**（网关没有证书可握手） |
 
 ---
 
@@ -1838,6 +1839,48 @@ listener"。
 | `minVersion: "1.3"` + `ciphers` | setting ciphers has no effect if the minimum possible TLS version is 1.3 |
 | `minVersion: "1.3"` + `maxVersion: "1.2"` | minVersion must be smaller or equal to maxVersion |
 
+### TCP 上的 TLS 终止：网关解密，还是把密文原样搬过去
+
+nginx 那边的对应物是 stream 模块的 `listen 443 ssl`（代理握手，后端收到明文）和
+`listen 443`（后端自己握手，代理只把密文搬过去）。Gateway API 里这是
+`listener.tls.mode` 的两个值：**Terminate** 和 **Passthrough**。
+
+这一条钉死三件事：
+
+- **Terminate：网关握手，后端收到明文。** 后端是一个**只会说 HTTP** 的应用 ——
+  它能答，就说明它收到的是**明文的 HTTP 请求**。
+- **Passthrough：密文原样过去，后端自己终止 TLS。** 后端是一个裸 TCP 的回声
+  （`socat -v`），它的**日志**里就是它收到的东西：能看到客户端 ClientHello 里的
+  SNI（明文），**看不到** `GET /` 这样的请求行。
+- **两种路由选后端的方式不一样。** 手册里写得很直白（*"TCPRoute does not inspect
+  SNI, so each backend needs its own listener"* / *"one listener fans out to multiple
+  backends, dispatched by the client's SNI"*）：`TCPRoute` **不看 SNI**，一个
+  listener 只能有一个后端；`TLSRoute` **看 SNI**，一个 listener 可以挂很多
+  `TLSRoute`，客户端要的名字决定去哪一个。`TLSRoute` 两种模式都能用。
+
+| listener | mode | 路由 | 客户端 | 结果 |
+|---|---|---|---|---|
+| tls-terminate | Terminate | TCPRoute | `term.poc.local` | 200，后端收到**明文** HTTP（`proto` 是 HTTP/1.1） |
+| tls-sni | Terminate | TLSRoute × 2 | `sni-a.poc.local` | 200，落在 `echo-sni-a` 那个 Pod |
+| tls-sni | Terminate | TLSRoute × 2 | `sni-b.poc.local` | 200，落在 `echo-sni-b` 那个 Pod |
+| tls-passthrough | Passthrough | TLSRoute | `pass.poc.local` | **000**（后端答不了密文），但连接**确实到了后端** |
+
+**"后端收到了"不能只看答复。** Passthrough 那一条的客户端**没有答复**（000）——
+后端收到的是密文，它答不了。而"没有答复"跟"请求根本没过去"长得一模一样。所以
+这一条用**集群的计数器**（`upstream_cx_total` 前后对比）证明连接确实到了后端，
+再用**后端自己的日志**证明它收到的是密文（里面有 SNI，没有请求行）。
+
+**Passthrough 的 listener 连传输套接字都没有。** config_dump 里那个 listener
+**没有** `transport_socket`（也就没有 `common_tls_context`）—— 网关手上没有证书，
+它没有东西可以握手。Terminate 的那个 listener 的证书是 `eg-poc/eg-poc-tls`
+（SDS 名字）。
+
+**证书要盖住所有被服务的名字。** 手册里写着：listener 的证书必须覆盖挂在它上面
+的路由的主机名（通配符或者 SAN 列表），路由的主机名也必须匹配 listener 的
+主机名模式，否则**路由会被拒绝**（状态条件里写着）。这一条用的还是 POC 运行时
+生成的那张证书，它的 SAN 列表里有 `term.poc.local`、`sni-a.poc.local`、
+`sni-b.poc.local`、`pass.poc.local`。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -2798,6 +2841,21 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     "空的版本范围" —— 读出来 `TLSv1_2` / `TLSv1_3` 的那些 listener，多半是**有**
     策略的（哪怕策略跟 TLS 无关）。真正的范围那时候是 Envoy 自己的默认值
     （TLS 1.2 到 1.3），得靠**握手**去证明，不能靠读配置（T124）。
+76. **Passthrough 的 listener 在 config_dump 里连传输套接字都没有**。它不握
+    手，所以没有 `transport_socket`、没有 `common_tls_context`、没有证书 ——
+    "找不到证书"是对的，别去找（Terminate 的那个才有，证书名是 SDS 的名字
+    `<命名空间>/<Secret>`）。别把"传输套接字是空的"和"没有传输套接字"搞混：
+    前者是读错了字段，后者才是 Passthrough 的样子（T125）。
+77. **"客户端没有答复"说明不了"请求没过去"**。Passthrough 那条客户端拿到的是
+    **000** —— 后端收到的是密文，它答不了。而"请求根本没到后端"在客户端那边
+    也是 000，**长得一模一样**。要证明"连接确实到了后端"，看集群的
+    `upstream_cx_total`（前后对比）；要证明"后端收到的是密文"，看**后端自己的
+    日志**（`socat -v` 的日志里有 ClientHello 的 SNI，没有 `GET /`）（T125）。
+78. **TCPRoute 不看 SNI，TLSRoute 看**。一个 listener 挂了 `TCPRoute`，那么这个
+    listener 上的连接**全去同一个后端**（手册：*"TCPRoute does not inspect SNI,
+    so each backend needs its own listener"*）；挂了 `TLSRoute`，同一个 listener
+    上可以挂好几条路由，**客户端要的名字**（SNI）决定去哪一个。想在同一个端口
+    上按名字分流，就得用 `TLSRoute`（T125）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -2864,6 +2922,13 @@ cluster 的名字是 `httproute/<命名空间>/<路由>/rule/<i>`，跟路由的
 listener 的 transport socket 里）。读错了的话，"这个 listener 允许 TLS 1.2"和
 "这个 listener 只允许 TLS 1.3"读出来是一样的 —— 而**配置里写着**允许 1.2 的
 listener，握手时把 TLS 1.2 的客户端放过去，正是这一条要证明的事。
+
+TCP 上的 TLS 终止那条用例（T125）的解析助手归
+`tests/unit/test_tcp_tls_helpers.sh` 管：**某个 listener 手里的证书**、**某条
+路由的集群**、**那个集群的计数器**。读错了的话，"这个 listener 有证书"和"另一个
+listener 有证书"读出来是一样的 —— 而 Terminate 和 Passthrough 的差别**就在**
+有没有证书上；"这个后端收到了密文"和"这个后端什么都没收到"读出来也一样 ——
+所以那一条要看集群的**连接数**（`upstream_cx_total`）和**后端自己的日志**。
 
 ---
 

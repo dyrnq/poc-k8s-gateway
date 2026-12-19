@@ -1167,7 +1167,7 @@ setup_tls_secret() {
     openssl req -x509 -nodes -newkey rsa:2048 \
         -keyout "${tmp}/tls.key" -out "${tmp}/tls.crt" \
         -days 2 -subj "/CN=eg-poc.local" \
-        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com,DNS:${POC_TLS_HOSTNAME},DNS:echo-tls.${POC_NAMESPACE}.svc.cluster.local,DNS:grpc-ext-proc.envoygateway" \
+        -addext "subjectAltName=DNS:eg-poc.local,DNS:localhost,DNS:v2.example.com,DNS:${POC_TLS_HOSTNAME},DNS:echo-tls.${POC_NAMESPACE}.svc.cluster.local,DNS:grpc-ext-proc.envoygateway,DNS:term.poc.local,DNS:sni-a.poc.local,DNS:sni-b.poc.local,DNS:pass.poc.local" \
         >/dev/null 2>&1 || {
         echo "::error::openssl failed to generate the self-signed certificate"
         rm -rf "$tmp"
@@ -1566,6 +1566,8 @@ wait_for_workloads() {
         deployment/lb-fast-a deployment/lb-fast-b deployment/lb-fast-c \
         deployment/lb-slow deployment/lb-rand-b \
         deployment/lb-orca-idle deployment/lb-orca-hot \
+        deployment/echo-tls-term deployment/echo-sni-a \
+        deployment/echo-sni-b deployment/echo-tls-pass \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -6099,6 +6101,270 @@ EOF
     fi
 
     echo "TLS parameters: the versions and the ciphers of the frontend are the ones the policy asks for, the cipher list does not touch TLS 1.3, and the API server refuses the combinations that cannot mean anything"
+}
+
+# ---------------------------------------------------------------------------
+# The TLS termination on a TCP listener
+# ---------------------------------------------------------------------------
+
+# The gateway with the three TLS listeners, and the port of each of them.
+POC_TLS_TERM_GATEWAY="${POC_TLS_TERM_GATEWAY:-eg-poc-tls-term}"
+POC_TLS_TERM_TERMINATE_PORT="${POC_TLS_TERM_TERMINATE_PORT:-8450}"
+POC_TLS_TERM_SNI_PORT="${POC_TLS_TERM_SNI_PORT:-8451}"
+POC_TLS_TERM_PASS_PORT="${POC_TLS_TERM_PASS_PORT:-8452}"
+
+# The routes on those listeners.
+POC_TLS_TERM_ROUTE="${POC_TLS_TERM_ROUTE:-eg-poc-tls-term}"
+POC_TLS_TERM_SNI_ROUTE_A="${POC_TLS_TERM_SNI_ROUTE_A:-eg-poc-tls-sni-a}"
+POC_TLS_TERM_SNI_ROUTE_B="${POC_TLS_TERM_SNI_ROUTE_B:-eg-poc-tls-sni-b}"
+POC_TLS_TERM_PASS_ROUTE="${POC_TLS_TERM_PASS_ROUTE:-eg-poc-tls-term-pass}"
+
+# The names the client asks for. They end up in the SNI, and the SNI is
+# what a TLS listener routes on — so they are part of the test, not part
+# of the address.
+POC_TLS_TERM_NAME="${POC_TLS_TERM_NAME:-term.poc.local}"
+POC_TLS_TERM_SNI_A="${POC_TLS_TERM_SNI_A:-sni-a.poc.local}"
+POC_TLS_TERM_SNI_B="${POC_TLS_TERM_SNI_B:-sni-b.poc.local}"
+POC_TLS_TERM_PASS="${POC_TLS_TERM_PASS:-pass.poc.local}"
+
+# The ClusterIP of a Gateway's Service.
+#
+# The case asks the gateway from inside the cluster, so it connects to
+# the ClusterIP and not to the address in the Gateway's status: on k3s
+# that address is the node IP behind the ServiceLB.
+#
+# Usage: gateway_cluster_ip <gateway>
+gateway_cluster_ip() {
+    local gw="$1" ref ip
+    ref="$(envoy_service_ref "$gw")" || return 1
+    ip="$(kubectl -n "${ref%%/*}" get svc "${ref#*/}" \
+        -o jsonpath='{.spec.clusterIP}' 2>/dev/null)"
+    [ -n "${ip}" ] || return 1
+    echo "${ip}"
+}
+
+# A TLS request to a Gateway listener, with the SNI pinned.
+#
+# The name in the URL is the name in the SNI, and --resolve points that
+# name at the ClusterIP of the gateway's Service: a listener that routes
+# by SNI needs the name, and the name has to survive the address.
+#
+# Usage: tls_sni_request <gateway> <port> <name> <path> [curl args...]
+tls_sni_request() {
+    local gw="$1" port="$2" name="$3" path="$4"; shift 4
+    local ip
+    ip="$(gateway_cluster_ip "${gw}")" || {
+        echo "the service of the gateway ${gw} has no ClusterIP"
+        REQ_CODE="000"; REQ_BODY=""; REQ_ERROR="no ClusterIP"
+        return 1
+    }
+    gw_request "https://${name}:${port}${path}" -k \
+        --resolve "${name}:${port}:${ip}" "$@"
+}
+
+# The TLS certificate of a listener, as Envoy has it: the Secret the
+# certificate comes from.
+#
+# A listener that terminates TLS has one; a passthrough listener has
+# none — the gateway has nothing to offer the client, the backend
+# terminates the TLS itself.
+#
+# Usage: tls_listener_cert <config-dump> <listener name>
+tls_listener_cert() {
+    printf '%s' "$1" | jq -r --arg l "$2" '
+        [ .configs[]?
+          | select(.["@type"]? | test("ListenersConfigDump"))
+          | .dynamic_listeners[]?
+          | select(.name? | endswith("/" + $l))
+          | .active_state.listener.filter_chains[]?
+          | .transport_socket.typed_config.common_tls_context
+          | select(. != null)
+          | (.tls_certificate_sds_secret_configs // [])
+          | map(.name) | join(",") ]
+        | .[0] // ""' 2>/dev/null || echo ""
+}
+
+# The name of the Envoy cluster of a route.
+#
+# Envoy Gateway names the cluster after the route it belongs to
+# ("<kind>/<namespace>/<route>/rule/<index>"), but the index is not
+# something the test should depend on — the cluster is found by the name
+# of the route.
+#
+# Usage: route_cluster_name <clusters-output> <route-name>
+route_cluster_name() {
+    printf '%s\n' "$1" |
+        grep -oE "^[a-z]+/[a-z0-9./-]*/${2}/rule/[0-9]+" | head -1
+}
+
+# The value of a counter of one cluster.
+#
+# Usage: cluster_stat <stats-output> <cluster> <counter>
+cluster_stat() {
+    local stats="$1" cluster="$2" name="$3" value
+    value="$(printf '%s\n' "${stats}" |
+        grep -F "cluster.${cluster}.${name}:" | head -1 |
+        awk -F': ' '{print $NF}')"
+    printf '%s' "${value:-0}"
+}
+
+# TLS termination on a TCP listener.
+#
+# Two ways to terminate TLS on a TCP listener, and the difference
+# between them is what the backend receives:
+#
+#   Terminate    Envoy does the handshake, the backend gets plain bytes
+#   Passthrough  the ciphertext goes through untouched, the backend has
+#                to terminate TLS itself
+#
+# And two ways to pick the backend:
+#
+#   TCPRoute  one backend per listener — the route does not look at
+#             the SNI, so every connection goes to the same backend
+#   TLSRoute  one listener, many backends — the SNI of the client
+#             decides
+#
+# The case reads the backend's own log for the passthrough part: that
+# backend is a raw TCP echo (socat -v), so its log holds the bytes it
+# received.
+case_tcp_tls_termination() {
+    local body path proto host pod pod_a pod_b
+    local dump cert clusters cluster stats before after log
+
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_TLS_TERM_GATEWAY}" 300 || return 1
+    wait_for_tcproute_accepted "${POC_NAMESPACE}" "${POC_TLS_TERM_ROUTE}" 180 || return 1
+    wait_for_xroute_accepted tlsroute "${POC_NAMESPACE}" "${POC_TLS_TERM_SNI_ROUTE_A}" 180 || return 1
+    wait_for_xroute_accepted tlsroute "${POC_NAMESPACE}" "${POC_TLS_TERM_SNI_ROUTE_B}" 180 || return 1
+    wait_for_xroute_accepted tlsroute "${POC_NAMESPACE}" "${POC_TLS_TERM_PASS_ROUTE}" 180 || return 1
+
+    # 1. The configuration: the terminating listener holds the
+    #    certificate, the passthrough one has none.
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_TLS_TERM_GATEWAY}")" || {
+        echo "no config dump for ${POC_TLS_TERM_GATEWAY}"
+        return 1
+    }
+    cert="$(tls_listener_cert "${dump}" "tls-terminate")"
+    echo "the certificate of the Terminate listener: '${cert}'"
+    if [ -z "${cert}" ]; then
+        echo "the Terminate listener has no certificate"
+        return 1
+    fi
+    cert="$(tls_listener_cert "${dump}" "tls-passthrough")"
+    echo "the certificate of the Passthrough listener: '${cert}'"
+    if [ -n "${cert}" ]; then
+        echo "the Passthrough listener has a certificate — it would terminate the TLS itself"
+        return 1
+    fi
+
+    # 2. The Terminate listener: the client speaks TLS, the backend
+    #    answers in plain HTTP. It can only do that if it received a
+    #    plain HTTP request — the gateway decrypted the client's TLS.
+    tls_sni_request "${POC_TLS_TERM_GATEWAY}" "${POC_TLS_TERM_TERMINATE_PORT}" \
+        "${POC_TLS_TERM_NAME}" "/tls-term"
+    body="${REQ_BODY}"
+    echo "the Terminate listener: ${REQ_CODE} — $(printf '%s' "${body}" | head -c 200)"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the Terminate listener did not answer: ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    path="$(printf '%s' "${body}" | jq -r '.path // ""' 2>/dev/null)"
+    proto="$(printf '%s' "${body}" | jq -r '.proto // ""' 2>/dev/null)"
+    host="$(printf '%s' "${body}" | jq -r '.host // ""' 2>/dev/null)"
+    pod="$(printf '%s' "${body}" | jq -r '.pod // ""' 2>/dev/null)"
+    echo "the backend got path=${path} proto=${proto} host=${host} pod=${pod}"
+    if [ "${path}" != "/tls-term" ] || [ "${proto}" != "HTTP/1.1" ]; then
+        echo "the backend did not get a plain HTTP request: ${body}"
+        return 1
+    fi
+    if [[ "${pod}" != echo-tls-term-* ]]; then
+        echo "the answer came from another backend: ${pod}"
+        return 1
+    fi
+
+    # 3. The SNI listener: one listener, two backends, the name the
+    #    client asks for decides.
+    tls_sni_request "${POC_TLS_TERM_GATEWAY}" "${POC_TLS_TERM_SNI_PORT}" \
+        "${POC_TLS_TERM_SNI_A}" "/sni-a"
+    body="${REQ_BODY}"
+    pod_a="$(printf '%s' "${body}" | jq -r '.pod // ""' 2>/dev/null)"
+    echo "the SNI ${POC_TLS_TERM_SNI_A}: ${REQ_CODE} — pod=${pod_a}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the SNI ${POC_TLS_TERM_SNI_A} did not answer: ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if [[ "${pod_a}" != echo-sni-a-* ]]; then
+        echo "the SNI ${POC_TLS_TERM_SNI_A} did not reach its backend: ${pod_a}"
+        return 1
+    fi
+
+    tls_sni_request "${POC_TLS_TERM_GATEWAY}" "${POC_TLS_TERM_SNI_PORT}" \
+        "${POC_TLS_TERM_SNI_B}" "/sni-b"
+    body="${REQ_BODY}"
+    pod_b="$(printf '%s' "${body}" | jq -r '.pod // ""' 2>/dev/null)"
+    echo "the SNI ${POC_TLS_TERM_SNI_B}: ${REQ_CODE} — pod=${pod_b}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the SNI ${POC_TLS_TERM_SNI_B} did not answer: ${REQ_CODE} ${REQ_ERROR}"
+        return 1
+    fi
+    if [[ "${pod_b}" != echo-sni-b-* ]]; then
+        echo "the SNI ${POC_TLS_TERM_SNI_B} did not reach its backend: ${pod_b}"
+        return 1
+    fi
+    if [ "${pod_a}" = "${pod_b}" ]; then
+        echo "both SNIs reached the same backend: ${pod_a}"
+        return 1
+    fi
+
+    # 4. The Passthrough listener: the backend gets the ciphertext, so
+    #    it cannot answer the client — and the client cannot read what
+    #    comes back either.
+    clusters="$(envoy_admin_all_pods "/clusters" \
+        "tlsroute/.*${POC_TLS_TERM_PASS_ROUTE}" "${POC_TLS_TERM_GATEWAY}")"
+    cluster="$(route_cluster_name "${clusters}" "${POC_TLS_TERM_PASS_ROUTE}")"
+    if [ -z "${cluster}" ]; then
+        echo "no cluster for the route ${POC_TLS_TERM_PASS_ROUTE}"
+        return 1
+    fi
+    echo "the cluster of the passthrough route: ${cluster}"
+
+    stats="$(envoy_admin_all_pods "/stats?filter=upstream_cx_total" \
+        "cluster\..*upstream_cx_total" "${POC_TLS_TERM_GATEWAY}")"
+    before="$(cluster_stat "${stats}" "${cluster}" "upstream_cx_total")"
+
+    tls_sni_request "${POC_TLS_TERM_GATEWAY}" "${POC_TLS_TERM_PASS_PORT}" \
+        "${POC_TLS_TERM_PASS}" "/tls-pass"
+    echo "the Passthrough listener: ${REQ_CODE} — ${REQ_ERROR}"
+
+    stats="$(envoy_admin_all_pods "/stats?filter=upstream_cx_total" \
+        "cluster\..*upstream_cx_total" "${POC_TLS_TERM_GATEWAY}")"
+    after="$(cluster_stat "${stats}" "${cluster}" "upstream_cx_total")"
+    echo "the connections to the backend: ${before} -> ${after}"
+    if [ "${after}" -le "${before}" ]; then
+        echo "the connection never reached the backend — the request did not go through at all"
+        return 1
+    fi
+    if [ "${REQ_CODE}" != "000" ]; then
+        echo "the backend answered the client with ${REQ_CODE} — it should not understand the ciphertext"
+        return 1
+    fi
+
+    # 5. What the backend really got. The backend is a raw TCP echo
+    #    started with socat -v, so its log holds a dump of the bytes it
+    #    received: the client's TLS records (the SNI is in the clear
+    #    inside them) and no request at all.
+    log="$(kubectl -n "${POC_NAMESPACE}" logs "deployment/echo-tls-pass" 2>&1 |
+        tr -d '\n')"
+    echo "the log of the passthrough backend: $(printf '%s' "${log}" | head -c 300)"
+    if ! grep -q "${POC_TLS_TERM_PASS}" <<<"${log}"; then
+        echo "the backend did not get the client's TLS bytes"
+        return 1
+    fi
+    if grep -q "GET /" <<<"${log}"; then
+        echo "the backend got a plain request — the gateway decrypted after all"
+        return 1
+    fi
+
+    echo "TLS termination: the Terminate listener hands the backend plain bytes, the Passthrough listener hands it the ciphertext, and the SNI of the client picks the backend"
 }
 
 # A Lua filter in the data plane.
@@ -12224,6 +12490,7 @@ validate() {
     run_case "T123 the compression of the response (the algorithms, the q-value, the order, the threshold, the ETag)" case_response_compression_algorithms
     run_case "T129 the metadata of the Gateway API resources in the xDS configuration" case_gateway_api_metadata
     run_case "T124 the TLS parameters of the frontend (the versions and the ciphers)" case_client_traffic_policy_tls
+    run_case "T125 the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes)" case_tcp_tls_termination
 
     echo
     echo "=========================================="

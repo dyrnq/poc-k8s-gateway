@@ -1,0 +1,427 @@
+# TLS termination on a TCP listener: Envoy terminates the client's TLS
+# and forwards the plain bytes to the backend.
+#
+# The nginx equivalent is `listen 443 ssl` of the stream module — the
+# proxy does the handshake, the backend sees plain TCP. The other half
+# of that story is the passthrough, where the ciphertext goes to the
+# backend untouched and the backend has to terminate TLS itself.
+#
+# Three listeners on one Gateway:
+#
+#   tls-terminate   Terminate, one TCPRoute   -> one backend
+#   tls-sni         Terminate, two TLSRoutes  -> the SNI picks the backend
+#   tls-passthrough Passthrough, one TLSRoute -> the backend gets the
+#                   ciphertext and has to terminate TLS itself
+#
+# A TCPRoute does not look at the SNI, so a listener with one can only
+# serve one backend; a TLSRoute looks at the SNI, so one listener can
+# serve many.
+#
+# The certificate is the one the POC generates at test time (eg-poc-tls,
+# a self-signed RSA certificate) — no credential material in here.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-tls-term-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # The case asks this Gateway from inside the cluster (the
+        # client pod), so the Service does not have to be reachable
+        # from outside.
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+# The backend of the Terminate listener.
+#
+# A plain HTTP application: it can only answer if it receives a plain
+# HTTP request, so its answer is the proof that the gateway decrypted
+# the client's TLS.
+#
+# The echo image answers with the request it received (path, host,
+# method) and the name of its pod — the pod name is what tells the two
+# SNI backends apart.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-tls-term
+  namespace: eg-poc
+  labels:
+    app: echo-tls-term
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-tls-term
+  template:
+    metadata:
+      labels:
+        app: echo-tls-term
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-tls-term
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-tls-term
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 3000
+---
+# The two backends of the SNI listener. Two deployments, because two
+# TLSRoutes have to reach two different pods: one Service over both
+# would spread the connections over the two of them and the answer
+# would not say which one answered.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-sni-a
+  namespace: eg-poc
+  labels:
+    app: echo-sni-a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-sni-a
+  template:
+    metadata:
+      labels:
+        app: echo-sni-a
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-sni-a
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-sni-a
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-sni-b
+  namespace: eg-poc
+  labels:
+    app: echo-sni-b
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-sni-b
+  template:
+    metadata:
+      labels:
+        app: echo-sni-b
+    spec:
+      containers:
+        - name: echo
+          image: registry.k8s.io/gateway-api/echo-basic:v1.5.1
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-sni-b
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-sni-b
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 3000
+---
+# The backend of the Passthrough listener.
+#
+# A raw TCP echo, not an HTTP application: it answers with the bytes it
+# received. That is what tells the two listeners apart — the backend
+# behind a Terminate listener gets a request it can read, the one
+# behind a Passthrough listener gets the client's TLS records, which
+# look like noise.
+#
+# socat is started with -v, so the pod's log holds a dump of every byte
+# it received: the case reads that log to see what the backend really
+# got.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-tls-pass
+  namespace: eg-poc
+  labels:
+    app: echo-tls-pass
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-tls-pass
+  template:
+    metadata:
+      labels:
+        app: echo-tls-pass
+    spec:
+      containers:
+        - name: socat
+          image: alpine/socat:1.7.4.3-r0
+          args:
+            - "-v"
+            - "TCP-LISTEN:8080,reuseaddr,fork"
+            - "SYSTEM:echo $POD_NAME; cat"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: tcp
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-tls-pass
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-tls-pass
+  ports:
+    - name: tcp
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-tls-term
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-tls-term-proxy
+  listeners:
+    # Envoy terminates the TLS and forwards the plain bytes. One
+    # backend — a TCPRoute does not look at the SNI, so every
+    # connection of this listener goes to the same one.
+    - name: tls-terminate
+      protocol: TLS
+      port: 8450
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        kinds:
+          - kind: TCPRoute
+        namespaces:
+          from: Same
+    # The same, but the SNI of the client decides the backend: two
+    # TLSRoutes on one listener.
+    - name: tls-sni
+      protocol: TLS
+      port: 8451
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        kinds:
+          - kind: TLSRoute
+        namespaces:
+          from: Same
+    # Passthrough: the ciphertext goes to the backend untouched, so
+    # the backend has to terminate TLS itself. No certificate here —
+    # the gateway has none to offer.
+    - name: tls-passthrough
+      protocol: TLS
+      port: 8452
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        kinds:
+          - kind: TLSRoute
+        namespaces:
+          from: Same
+---
+# The single backend of the Terminate listener.
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata:
+  name: eg-poc-tls-term
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-tls-term
+      namespace: eg-poc
+      sectionName: tls-terminate
+  rules:
+    - backendRefs:
+        - name: echo-tls-term
+          port: 8080
+---
+# The two routes of the SNI listener: the name the client asks for
+# decides the backend.
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: eg-poc-tls-sni-a
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-tls-term
+      namespace: eg-poc
+      sectionName: tls-sni
+  hostnames:
+    - sni-a.poc.local
+  rules:
+    - backendRefs:
+        - name: echo-sni-a
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: eg-poc-tls-sni-b
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-tls-term
+      namespace: eg-poc
+      sectionName: tls-sni
+  hostnames:
+    - sni-b.poc.local
+  rules:
+    - backendRefs:
+        - name: echo-sni-b
+          port: 8080
+---
+# The route of the Passthrough listener.
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: eg-poc-tls-term-pass
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-tls-term
+      namespace: eg-poc
+      sectionName: tls-passthrough
+  hostnames:
+    - pass.poc.local
+  rules:
+    - backendRefs:
+        - name: echo-tls-pass
+          port: 8080
