@@ -6191,10 +6191,14 @@ tls_listener_cert() {
 # something the test should depend on — the cluster is found by the name
 # of the route.
 #
+# The index is not always a number: an HTTPRoute has rules and gets
+# their number ("rule/0"), while a TCPRoute or a TLSRoute has none and
+# gets "rule/-1".
+#
 # Usage: route_cluster_name <clusters-output> <route-name>
 route_cluster_name() {
     printf '%s\n' "$1" |
-        grep -oE "^[a-z]+/[a-z0-9./-]*/${2}/rule/[0-9]+" | head -1
+        grep -oE "^[a-z]+/[a-z0-9./-]*/${2}/rule/-?[0-9]+" | head -1
 }
 
 # The value of a counter of one cluster.

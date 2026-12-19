@@ -1870,6 +1870,13 @@ nginx 那边的对应物是 stream 模块的 `listen 443 ssl`（代理握手，�
 这一条用**集群的计数器**（`upstream_cx_total` 前后对比）证明连接确实到了后端，
 再用**后端自己的日志**证明它收到的是密文（里面有 SNI，没有请求行）。
 
+**那个 cluster 的名字以 `rule/-1` 结尾。** Envoy Gateway 按路由来命名 cluster
+（`<种类>/<命名空间>/<路由>/rule/<序号>`），而 `HTTPRoute` 有规则、序号是 `0`，
+**`TCPRoute` 和 `TLSRoute` 没有规则** —— 它们的 cluster 是
+`tcproute/eg-poc/eg-poc-tls-term/rule/-1`、
+`tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1`。按名字找 cluster 的正则要是只认
+数字，就永远找不到它们。
+
 **Passthrough 的 listener 连传输套接字都没有。** config_dump 里那个 listener
 **没有** `transport_socket`（也就没有 `common_tls_context`）—— 网关手上没有证书，
 它没有东西可以握手。Terminate 的那个 listener 的证书是 `eg-poc/eg-poc-tls`
@@ -2856,6 +2863,12 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
     so each backend needs its own listener"*）；挂了 `TLSRoute`，同一个 listener
     上可以挂好几条路由，**客户端要的名字**（SNI）决定去哪一个。想在同一个端口
     上按名字分流，就得用 `TLSRoute`（T125）。
+79. **TCP/TLS 路由的 cluster 名字以 `rule/-1` 结尾**。`HTTPRoute` 的 cluster 是
+   `httproute/<命名空间>/<路由>/rule/<规则的序号>`（`rule/0`），而 `TCPRoute` 和
+   `TLSRoute` **没有规则**可编号 —— 它们的 cluster 是
+   `tcproute/eg-poc/eg-poc-tls-term/rule/-1`、
+   `tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1`。按名字找 cluster 的正则要是
+   只认数字，就永远找不到它们（T125）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -2929,6 +2942,11 @@ TCP 上的 TLS 终止那条用例（T125）的解析助手归
 listener 有证书"读出来是一样的 —— 而 Terminate 和 Passthrough 的差别**就在**
 有没有证书上；"这个后端收到了密文"和"这个后端什么都没收到"读出来也一样 ——
 所以那一条要看集群的**连接数**（`upstream_cx_total`）和**后端自己的日志**。
+
+那些 fixture 是**从真的代理上抄下来的** —— cluster 的名字、规则的序号都是。
+抄错了，单测就会替错误的解析背书：把 `rule/-1` 写成 `rule/0`，单测照样是绿的，
+真跑起来却找不到那个集群（用例报“没有 cluster”）。CI 第一次跑这条用例就是这么
+发现的。
 
 ---
 

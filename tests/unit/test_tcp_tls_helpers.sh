@@ -123,20 +123,29 @@ check "a dump that is not a dump" "" \
 
 # The /clusters output: one line per cluster, the name first and the
 # rest of the line separated by "::".
+#
+# The names are copied from a real proxy: a TCPRoute and a TLSRoute have
+# no rules of their own, so their cluster ends in "rule/-1" — an
+# HTTPRoute has rules and gets their number ("rule/0").
 CLUSTERS="$(cat <<'CLUSTERS'
-tcproute/eg-poc/eg-poc-tls-term/rule/0::observability_name::tcproute/eg-poc/eg-poc-tls-term/rule/0::default::...
-tlsroute/eg-poc/eg-poc-tls-sni-a/rule/0::observability_name::tlsroute/eg-poc/eg-poc-tls-sni-a/rule/0::default::...
-tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0::observability_name::tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0::default::...
+tcproute/eg-poc/eg-poc-tls-term/rule/-1::observability_name::tcproute/eg-poc/eg-poc-tls-term/rule/-1
+tcproute/eg-poc/eg-poc-tls-term/rule/-1::added_via_api::true
+tlsroute/eg-poc/eg-poc-tls-sni-a/rule/-1::observability_name::tlsroute/eg-poc/eg-poc-tls-sni-a/rule/-1
+tlsroute/eg-poc/eg-poc-tls-sni-b/rule/-1::observability_name::tlsroute/eg-poc/eg-poc-tls-sni-b/rule/-1
+tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1::observability_name::tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1
+httproute/eg-poc/eg-poc-tls-term-http/rule/0::observability_name::httproute/eg-poc/eg-poc-tls-term-http/rule/0
 CLUSTERS
 )"
 
 echo "== the cluster of a route =="
-check "the cluster of the TCP route" "tcproute/eg-poc/eg-poc-tls-term/rule/0" \
+check "the cluster of the TCP route" "tcproute/eg-poc/eg-poc-tls-term/rule/-1" \
     "$(route_cluster_name "${CLUSTERS}" "eg-poc-tls-term")"
-check "the cluster of the passthrough route" "tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0" \
+check "the cluster of the passthrough route" "tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1" \
     "$(route_cluster_name "${CLUSTERS}" "eg-poc-tls-term-pass")"
-check "the cluster of the SNI route" "tlsroute/eg-poc/eg-poc-tls-sni-a/rule/0" \
+check "the cluster of the SNI route" "tlsroute/eg-poc/eg-poc-tls-sni-a/rule/-1" \
     "$(route_cluster_name "${CLUSTERS}" "eg-poc-tls-sni-a")"
+check "the cluster of a route with rules" "httproute/eg-poc/eg-poc-tls-term-http/rule/0" \
+    "$(route_cluster_name "${CLUSTERS}" "eg-poc-tls-term-http")"
 check "a route without a cluster" "" \
     "$(route_cluster_name "${CLUSTERS}" "eg-poc-nothing")"
 check "no clusters at all" "" \
@@ -145,21 +154,21 @@ check "no clusters at all" "" \
 # The stats output: one line per counter, the name first and the value
 # after a colon.
 STATS="$(cat <<'STATS'
-cluster.tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0.upstream_cx_active: 0
-cluster.tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0.upstream_cx_total: 3
-cluster.tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0.upstream_rq_total: 0
+cluster.tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1.upstream_cx_active: 0
+cluster.tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1.upstream_cx_total: 3
+cluster.tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1.upstream_rq_total: 0
 STATS
 )"
 
 echo "== a counter of a cluster =="
 check "the connections to the backend" "3" \
-    "$(cluster_stat "${STATS}" "tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0" "upstream_cx_total")"
+    "$(cluster_stat "${STATS}" "tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1" "upstream_cx_total")"
 check "a counter that is not there" "0" \
-    "$(cluster_stat "${STATS}" "tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0" "upstream_cx_connect_fail")"
+    "$(cluster_stat "${STATS}" "tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1" "upstream_cx_connect_fail")"
 check "a cluster that is not there" "0" \
-    "$(cluster_stat "${STATS}" "tlsroute/eg-poc/eg-poc-nothing/rule/0" "upstream_cx_total")"
+    "$(cluster_stat "${STATS}" "tlsroute/eg-poc/eg-poc-nothing/rule/-1" "upstream_cx_total")"
 check "no stats at all" "0" \
-    "$(cluster_stat "" "tlsroute/eg-poc/eg-poc-tls-term-pass/rule/0" "upstream_cx_total")"
+    "$(cluster_stat "" "tlsroute/eg-poc/eg-poc-tls-term-pass/rule/-1" "upstream_cx_total")"
 
 echo
 if [ "${fail}" -eq 0 ]; then
