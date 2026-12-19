@@ -1570,6 +1570,7 @@ wait_for_workloads() {
         deployment/echo-sni-b deployment/echo-tls-pass \
         deployment/echo-connect-proxy deployment/echo-connect-term \
         deployment/echo-connect-plain \
+        deployment/echo-grpc-slow \
         --timeout=180s || rc=1
     kubectl -n "$POC_NAMESPACE" wait --for=condition=Ready \
         pod/"$POC_CLIENT" pod/"$POC_TCP_CLIENT" --timeout=180s || rc=1
@@ -6710,6 +6711,414 @@ case_http_connect_tunnel() {
     echo "HTTP CONNECT: the CONNECT request is proxied upstream or terminated by the gateway, and without the upgrade it is refused"
 
     stop_connect_client
+}
+
+# ---------------------------------------------------------------------------
+# The timeouts of a gRPC call
+# ---------------------------------------------------------------------------
+
+# The gateway with the four HTTP listeners, and the port of each of them.
+POC_GRPC_TIMEOUT_GATEWAY="${POC_GRPC_TIMEOUT_GATEWAY:-eg-poc-grpc-timeout}"
+POC_GRPC_TIMEOUT_CONTROL_PORT="${POC_GRPC_TIMEOUT_CONTROL_PORT:-8470}"
+POC_GRPC_TIMEOUT_REQUEST_PORT="${POC_GRPC_TIMEOUT_REQUEST_PORT:-8471}"
+POC_GRPC_TIMEOUT_STREAM_PORT="${POC_GRPC_TIMEOUT_STREAM_PORT:-8472}"
+POC_GRPC_TIMEOUT_IDLE_PORT="${POC_GRPC_TIMEOUT_IDLE_PORT:-8473}"
+
+# The routes on those listeners.
+POC_GRPC_TIMEOUT_CONTROL_ROUTE="${POC_GRPC_TIMEOUT_CONTROL_ROUTE:-eg-poc-grpc-timeout-control}"
+POC_GRPC_TIMEOUT_REQUEST_ROUTE="${POC_GRPC_TIMEOUT_REQUEST_ROUTE:-eg-poc-grpc-timeout-request}"
+POC_GRPC_TIMEOUT_STREAM_ROUTE="${POC_GRPC_TIMEOUT_STREAM_ROUTE:-eg-poc-grpc-timeout-stream}"
+POC_GRPC_TIMEOUT_IDLE_ROUTE="${POC_GRPC_TIMEOUT_IDLE_ROUTE:-eg-poc-grpc-timeout-idle}"
+
+# The policies on the three routes that have one. A GRPCRoute can have
+# at most one BackendTrafficPolicy, so the policy of a route cannot
+# hang on the Gateway instead.
+POC_GRPC_TIMEOUT_REQUEST_POLICY="${POC_GRPC_TIMEOUT_REQUEST_POLICY:-eg-poc-grpc-timeout-request}"
+POC_GRPC_TIMEOUT_STREAM_POLICY="${POC_GRPC_TIMEOUT_STREAM_POLICY:-eg-poc-grpc-timeout-stream}"
+POC_GRPC_TIMEOUT_IDLE_POLICY="${POC_GRPC_TIMEOUT_IDLE_POLICY:-eg-poc-grpc-timeout-idle}"
+
+# The backend they all point at: the program of the repository that
+# takes its time.
+POC_GRPC_TIMEOUT_BACKEND="${POC_GRPC_TIMEOUT_BACKEND:-echo-grpc-slow}"
+
+# The image of that program. The CI builds it and imports it into the
+# containerd of k3s — the image is not in any registry.
+POC_GRPC_TIMEOUT_IMAGE="${POC_GRPC_TIMEOUT_IMAGE:-poc-grpc-timeout:local}"
+
+# The client of this case: a Pod of its own, one call at a time.
+#
+# The shared client Pod sleeps for an hour and then exits, and a Pod
+# that has exited cannot be exec'd into any more — so the case starts
+# its own client instead of borrowing that one. The calls of this case
+# take half a minute each, so the client is not kept either.
+POC_GRPC_TIMEOUT_CLIENT="${POC_GRPC_TIMEOUT_CLIENT:-poc-grpc-timeout-client}"
+
+# The timeouts of a route, as Envoy has them.
+#
+# The route of a policy carries the timeouts in its action: the
+# request timeout in "timeout", the maximum duration of a stream in
+# "max_stream_duration" and the idle timeout in "idle_timeout". A route
+# without a policy carries none of them — the defaults of Envoy (a
+# request timeout of 15 seconds) apply then.
+#
+# The route is found by its name or by the name of its cluster — the
+# two carry the name of the route ("grpcroute/<namespace>/<route>"),
+# and the cluster is there whatever the route is called.
+#
+# The result is the fields that are there, comma separated:
+# "timeout=0s,max_stream_duration=5s,idle_timeout=2s".
+#
+# Usage: route_timeouts <config-dump> <route name>
+route_timeouts() {
+    printf '%s' "$1" | jq -r --arg n "$2" '
+        [ .. | objects
+          | select(.match? != null and .route? != null)
+          | select((.name? | type == "string" and contains($n))
+                   or (.route.cluster? | type == "string" and contains($n))) ]
+        | .[0].route // {}
+        | [ (if .timeout? then "timeout=" + .timeout else empty end),
+            (if .max_stream_duration?.max_stream_duration?
+             then "max_stream_duration=" + .max_stream_duration.max_stream_duration
+             else empty end),
+            (if .idle_timeout? then "idle_timeout=" + .idle_timeout else empty end) ]
+        | join(",")' 2>/dev/null || echo ""
+}
+
+# Whether a route has one of the timeout fields.
+#
+# The fields of a route are a comma separated list, so a field is
+# looked up as a whole: "timeout=0s" is *not* in a list that holds
+# "idle_timeout=0s" — the first one is a substring of the second one.
+#
+# Usage: route_has_timeout <timeouts> <field>
+route_has_timeout() {
+    case ",${1}," in
+        *",${2},"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Wait until a policy of this case is accepted.
+#
+# A policy can be Accepted before the proxy has it, so the case waits
+# for the configuration too (wait_for_route_timeout).
+#
+# Usage: wait_for_backend_policy_accepted <policy> [timeout]
+wait_for_backend_policy_accepted() {
+    local name="$1" timeout="${2:-120}"
+    wait_until "${timeout}" "the policy ${name} is accepted" \
+        _backend_policy_is_accepted "${name}"
+}
+
+# The policy is accepted.
+#
+# Usage: _backend_policy_is_accepted <policy>
+_backend_policy_is_accepted() {
+    [ "$(backend_traffic_policy_accepted "$1")" = "True" ]
+}
+
+# Wait until a timeout is in the configuration of a route.
+#
+# Usage: wait_for_route_timeout <gateway> <route> <timeout-field> [timeout]
+wait_for_route_timeout() {
+    local gw="$1" route="$2" want="$3" timeout="${4:-120}"
+    wait_until "${timeout}" "the timeouts of the route ${route}" \
+        _route_timeout_is "${gw}" "${route}" "${want}"
+}
+
+# The route carries the wanted timeout.
+#
+# Usage: _route_timeout_is <gateway> <route> <timeout-field>
+_route_timeout_is() {
+    local dump timeouts
+    dump="$(envoy_admin_fetch "/config_dump" "$1")" || return 1
+    timeouts="$(route_timeouts "${dump}" "$2")"
+    route_has_timeout "${timeouts}" "$3"
+}
+
+# A field of the report of the gRPC client.
+#
+# The report is one line:
+#
+#   RESULT frames=3 elapsed=5.02 grpc_status=4 http_status=504 error=...
+#
+# The error is the last field and may hold spaces, so it is taken as
+# the rest of the line.
+#
+# Usage: grpc_result_field <report line> <field>
+grpc_result_field() {
+    local report="$1" field="$2"
+    if [ "${field}" = "error" ]; then
+        printf '%s' "${report}" | sed -n 's/^.* error=//p'
+        return
+    fi
+    printf '%s' "${report}" | tr ' ' '\n' | sed -n "s/^${field}=//p" | head -1
+}
+
+# Whether a duration is between two values (in seconds).
+#
+# The boundaries are inside: a duration of exactly the lower bound is
+# in the range, and so is one of exactly the upper bound.
+#
+# Usage: duration_in_range <value> <min> <max>
+duration_in_range() {
+    awk -v value="$1" -v low="$2" -v high="$3" \
+        'BEGIN { exit !(value >= low && value <= high) }'
+}
+
+# A gRPC call through the gateway, and the report of the client.
+#
+# The client is a Pod of its own: the calls of this case take half a
+# minute, and the shared client Pod cannot be exec'd into any more
+# once it has exited.
+#
+# Usage: grpc_timeout_call <host> <port> <path> [timeout]
+grpc_timeout_call() {
+    local host="$1" port="$2" path="$3" timeout="${4:-120}"
+    local i phase out
+    kubectl -n "${POC_NAMESPACE}" delete pod "${POC_GRPC_TIMEOUT_CLIENT}" \
+        --ignore-not-found >/dev/null 2>&1
+    kubectl -n "${POC_NAMESPACE}" run "${POC_GRPC_TIMEOUT_CLIENT}" --restart=Never \
+        --image="${POC_GRPC_TIMEOUT_IMAGE}" -- \
+        client "${host}:${port}" "${path}" >/dev/null 2>&1 || {
+        echo "could not start the client pod ${POC_GRPC_TIMEOUT_CLIENT}"
+        return 1
+    }
+    for i in $(seq 1 $((timeout / 2))); do
+        phase="$(kubectl -n "${POC_NAMESPACE}" get pod "${POC_GRPC_TIMEOUT_CLIENT}" \
+            -o jsonpath='{.status.phase}' 2>/dev/null)"
+        case "${phase}" in
+            Succeeded|Failed) break ;;
+        esac
+        sleep 2
+    done
+    out="$(kubectl -n "${POC_NAMESPACE}" logs "${POC_GRPC_TIMEOUT_CLIENT}" 2>&1)"
+    kubectl -n "${POC_NAMESPACE}" delete pod "${POC_GRPC_TIMEOUT_CLIENT}" \
+        --ignore-not-found >/dev/null 2>&1
+    printf '%s\n' "${out}"
+}
+
+# The timeouts of a gRPC call.
+#
+# Envoy's default request timeout is 15 seconds, and it covers the
+# whole upstream response: a streaming RPC that runs longer is cut in
+# the middle. The BackendTrafficPolicy has three timeouts for that,
+# and the case measures each of them:
+#
+#   requestTimeout      the whole response (the default is 15s)
+#   maxStreamDuration   the whole stream (the streaming calls only)
+#   streamIdleTimeout   the silence between two events of the stream
+#
+# The backend takes its time, and the client reports what came back:
+# how many frames, how long the call took, the status of the call and
+# the HTTP status.
+case_grpc_timeouts() {
+    local ref host dump out report frames elapsed grpc_status http_status failure
+    local timeouts policy
+
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_GRPC_TIMEOUT_GATEWAY}" 300 || return 1
+    wait_for_envoy_proxy_ready "${POC_GRPC_TIMEOUT_GATEWAY}" 300 || return 1
+    wait_for_xroute_accepted grpcroute "${POC_NAMESPACE}" \
+        "${POC_GRPC_TIMEOUT_CONTROL_ROUTE}" 180 || return 1
+    wait_for_xroute_accepted grpcroute "${POC_NAMESPACE}" \
+        "${POC_GRPC_TIMEOUT_REQUEST_ROUTE}" 180 || return 1
+    wait_for_xroute_accepted grpcroute "${POC_NAMESPACE}" \
+        "${POC_GRPC_TIMEOUT_STREAM_ROUTE}" 180 || return 1
+    wait_for_xroute_accepted grpcroute "${POC_NAMESPACE}" \
+        "${POC_GRPC_TIMEOUT_IDLE_ROUTE}" 180 || return 1
+
+    # A policy that was not accepted never reaches the data plane, and
+    # the case would then compare two routes that behave the same for
+    # a reason that has nothing to do with the setting under test.
+    for policy in "${POC_GRPC_TIMEOUT_REQUEST_POLICY}" \
+        "${POC_GRPC_TIMEOUT_STREAM_POLICY}" "${POC_GRPC_TIMEOUT_IDLE_POLICY}"; do
+        wait_for_backend_policy_accepted "${policy}" 180 || {
+            echo "the policy ${policy} was not accepted"
+            return 1
+        }
+    done
+
+    ref="$(envoy_service_ref "${POC_GRPC_TIMEOUT_GATEWAY}")" || {
+        echo "the service of the gateway ${POC_GRPC_TIMEOUT_GATEWAY} was not found"
+        return 1
+    }
+    host="${ref#*/}.${ref%%/*}.svc.cluster.local"
+
+    # The configuration follows the policy: the case waits for the
+    # timeouts to be in the route, not only for the status of the
+    # policy.
+    wait_for_route_timeout "${POC_GRPC_TIMEOUT_GATEWAY}" \
+        "${POC_GRPC_TIMEOUT_REQUEST_ROUTE}" "timeout=0s" 180 || return 1
+    wait_for_route_timeout "${POC_GRPC_TIMEOUT_GATEWAY}" \
+        "${POC_GRPC_TIMEOUT_STREAM_ROUTE}" "max_stream_duration=5s" 180 || return 1
+    wait_for_route_timeout "${POC_GRPC_TIMEOUT_GATEWAY}" \
+        "${POC_GRPC_TIMEOUT_IDLE_ROUTE}" "idle_timeout=2s" 180 || return 1
+
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GRPC_TIMEOUT_GATEWAY}")" || {
+        echo "no config dump for ${POC_GRPC_TIMEOUT_GATEWAY}"
+        return 1
+    }
+
+    # 1. The configuration: the three policies are in the routes, and
+    #    the control has no timeout of its own.
+    timeouts="$(route_timeouts "${dump}" "${POC_GRPC_TIMEOUT_REQUEST_ROUTE}")"
+    echo "the timeouts of the route ${POC_GRPC_TIMEOUT_REQUEST_ROUTE}: ${timeouts}"
+    if ! route_has_timeout "${timeouts}" "timeout=0s"; then
+        echo "the route ${POC_GRPC_TIMEOUT_REQUEST_ROUTE} has no request timeout turned off"
+        return 1
+    fi
+
+    timeouts="$(route_timeouts "${dump}" "${POC_GRPC_TIMEOUT_STREAM_ROUTE}")"
+    echo "the timeouts of the route ${POC_GRPC_TIMEOUT_STREAM_ROUTE}: ${timeouts}"
+    if ! route_has_timeout "${timeouts}" "max_stream_duration=5s"; then
+        echo "the route ${POC_GRPC_TIMEOUT_STREAM_ROUTE} has no maximum stream duration"
+        return 1
+    fi
+
+    timeouts="$(route_timeouts "${dump}" "${POC_GRPC_TIMEOUT_IDLE_ROUTE}")"
+    echo "the timeouts of the route ${POC_GRPC_TIMEOUT_IDLE_ROUTE}: ${timeouts}"
+    if ! route_has_timeout "${timeouts}" "idle_timeout=2s"; then
+        echo "the route ${POC_GRPC_TIMEOUT_IDLE_ROUTE} has no idle timeout"
+        return 1
+    fi
+
+    timeouts="$(route_timeouts "${dump}" "${POC_GRPC_TIMEOUT_CONTROL_ROUTE}")"
+    echo "the timeouts of the control route: ${timeouts}"
+    if [ -n "${timeouts}" ]; then
+        echo "the control route has a timeout of its own: ${timeouts}"
+        return 1
+    fi
+
+    # 2. The control: the default request timeout of Envoy is 15
+    #    seconds, and it cuts a call that takes longer. The answer is
+    #    the gateway's own — a 504 with the status DEADLINE_EXCEEDED.
+    out="$(grpc_timeout_call "${host}" "${POC_GRPC_TIMEOUT_CONTROL_PORT}" \
+        "/poc.Timeout/Sleep?seconds=20")"
+    report="$(printf '%s\n' "${out}" | grep -E '^RESULT ' | head -1)"
+    echo "the call of the control: ${report}"
+    if [ -z "${report}" ]; then
+        echo "the client of the control returned nothing"
+        return 1
+    fi
+    elapsed="$(grpc_result_field "${report}" elapsed)"
+    http_status="$(grpc_result_field "${report}" http_status)"
+    grpc_status="$(grpc_result_field "${report}" grpc_status)"
+    if ! duration_in_range "${elapsed}" 13 18; then
+        echo "the call of the control took ${elapsed}s — the default timeout of 15s did not cut it"
+        return 1
+    fi
+    if [ "${http_status}" != "504" ]; then
+        echo "the control answered ${http_status}, not the 504 of the request timeout"
+        return 1
+    fi
+    if [ "${grpc_status}" != "4" ]; then
+        echo "the status of the call of the control is ${grpc_status}, not 4 (DEADLINE_EXCEEDED)"
+        return 1
+    fi
+
+    # 3. The route whose request timeout is turned off: the same call
+    #    goes through, and it takes as long as the backend needs.
+    out="$(grpc_timeout_call "${host}" "${POC_GRPC_TIMEOUT_REQUEST_PORT}" \
+        "/poc.Timeout/Sleep?seconds=20")"
+    report="$(printf '%s\n' "${out}" | grep -E '^RESULT ' | head -1)"
+    echo "the call with the request timeout off: ${report}"
+    if [ -z "${report}" ]; then
+        echo "the client of the request route returned nothing"
+        return 1
+    fi
+    elapsed="$(grpc_result_field "${report}" elapsed)"
+    http_status="$(grpc_result_field "${report}" http_status)"
+    grpc_status="$(grpc_result_field "${report}" grpc_status)"
+    frames="$(grpc_result_field "${report}" frames)"
+    failure="$(grpc_result_field "${report}" error)"
+    if ! duration_in_range "${elapsed}" 18 26; then
+        echo "the call with the request timeout off took ${elapsed}s — it should have taken 20s"
+        return 1
+    fi
+    if [ "${http_status}" != "200" ] || [ "${grpc_status}" != "0" ]; then
+        echo "the call with the request timeout off failed: ${report}"
+        return 1
+    fi
+    if [ "${frames}" != "1" ] || [ -n "${failure}" ]; then
+        echo "the answer of the call with the request timeout off is wrong: ${report}"
+        return 1
+    fi
+
+    # 4. The route whose stream has a maximum duration: the stream is
+    #    cut after five seconds, in the middle of the answer. The
+    #    frames that came before the cut are the ones of the backend.
+    out="$(grpc_timeout_call "${host}" "${POC_GRPC_TIMEOUT_STREAM_PORT}" \
+        "/poc.Timeout/Stream?seconds=2&count=10")"
+    report="$(printf '%s\n' "${out}" | grep -E '^RESULT ' | head -1)"
+    echo "the call with the maximum stream duration: ${report}"
+    if [ -z "${report}" ]; then
+        echo "the client of the stream route returned nothing"
+        return 1
+    fi
+    elapsed="$(grpc_result_field "${report}" elapsed)"
+    frames="$(grpc_result_field "${report}" frames)"
+    failure="$(grpc_result_field "${report}" error)"
+    if ! duration_in_range "${elapsed}" 4 7; then
+        echo "the stream ran for ${elapsed}s — the maximum duration of 5s did not cut it"
+        return 1
+    fi
+    if [ -z "${failure}" ]; then
+        echo "the stream with the maximum duration ended without an error: ${report}"
+        return 1
+    fi
+    if [ "${frames}" -gt 3 ] 2>/dev/null; then
+        echo "the stream with the maximum duration held ${frames} frames — it should have been cut after three"
+        return 1
+    fi
+
+    # 5. The route whose idle streams are reclaimed: an idle stream is
+    #    cut after two seconds, and a stream that keeps moving is not.
+    out="$(grpc_timeout_call "${host}" "${POC_GRPC_TIMEOUT_IDLE_PORT}" \
+        "/poc.Timeout/Idle?seconds=10")"
+    report="$(printf '%s\n' "${out}" | grep -E '^RESULT ' | head -1)"
+    echo "the idle call: ${report}"
+    if [ -z "${report}" ]; then
+        echo "the client of the idle route returned nothing"
+        return 1
+    fi
+    elapsed="$(grpc_result_field "${report}" elapsed)"
+    frames="$(grpc_result_field "${report}" frames)"
+    failure="$(grpc_result_field "${report}" error)"
+    if ! duration_in_range "${elapsed}" 1.5 4; then
+        echo "the idle stream ran for ${elapsed}s — the idle timeout of 2s did not reclaim it"
+        return 1
+    fi
+    if [ -z "${failure}" ]; then
+        echo "the idle stream ended without an error: ${report}"
+        return 1
+    fi
+    if [ "${frames}" != "1" ]; then
+        echo "the idle stream held ${frames} frames, want 1: ${report}"
+        return 1
+    fi
+
+    out="$(grpc_timeout_call "${host}" "${POC_GRPC_TIMEOUT_IDLE_PORT}" \
+        "/poc.Timeout/Stream?seconds=1&count=10")"
+    report="$(printf '%s\n' "${out}" | grep -E '^RESULT ' | head -1)"
+    echo "the busy call of the idle route: ${report}"
+    if [ -z "${report}" ]; then
+        echo "the client of the idle route returned nothing"
+        return 1
+    fi
+    elapsed="$(grpc_result_field "${report}" elapsed)"
+    frames="$(grpc_result_field "${report}" frames)"
+    failure="$(grpc_result_field "${report}" error)"
+    grpc_status="$(grpc_result_field "${report}" grpc_status)"
+    if ! duration_in_range "${elapsed}" 8 12; then
+        echo "the busy stream ran for ${elapsed}s — it should have run for 9s"
+        return 1
+    fi
+    if [ "${frames}" != "10" ] || [ -n "${failure}" ] || [ "${grpc_status}" != "0" ]; then
+        echo "the busy stream of the idle route did not go through: ${report}"
+        return 1
+    fi
+
+    echo "gRPC timeouts: the request timeout cuts a long call, the maximum duration cuts a long stream, and the idle timeout cuts only the streams that stand still"
 }
 
 # A Lua filter in the data plane.
@@ -12837,6 +13246,7 @@ validate() {
     run_case "T124 the TLS parameters of the frontend (the versions and the ciphers)" case_client_traffic_policy_tls
     run_case "T125 the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes)" case_tcp_tls_termination
     run_case "T126 the HTTP CONNECT tunnel (the gateway proxies the CONNECT or terminates it)" case_http_connect_tunnel
+    run_case "T127 the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout)" case_grpc_timeouts
 
     echo
     echo "=========================================="

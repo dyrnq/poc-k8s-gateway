@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 127 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 128 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -73,7 +73,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 127 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 128 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -262,6 +262,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T124 | the TLS parameters of the frontend (the versions and the ciphers) | `ClientTrafficPolicy.spec.tls` 的三个旋钮（nginx 的 `ssl-protocols` / `ssl-ciphers`）：**版本范围是策略写进配置的，不是网关自己写的**（没有策略的 listener，config_dump 里**连 `tls_params` 都没有**；范围靠握手证明）；**只要有策略碰着 listener，范围就会被写进去 —— 哪怕那份策略的 `tls` 一节一个字都没有**（写的是 TLS 1.2 到 1.3，**密码套件列表是空的** —— 空的意思是"用 Envoy 自己那一份"，不是"不许用"）；`minVersion` 和 `maxVersion` **各管一头**（写 `minVersion: "1.3"` 只升地板，写 `maxVersion: "1.2"` 只降天花板）；**握手能看出来**：被拒的客户端**没有答复**（状态码 000，alert protocol version），不是错误页；**密码套件列表是收窄不是替换**（只提供列表外那个套件的客户端 —— 哪怕它在 Envoy 的默认列表里 —— 没有共同套件，握手失败）；**它管不到 TLS 1.3**（CRD：*"This setting has no effect for TLS 1.3"* —— TLS 1.3 的客户端照样通）；CRD 里的 CEL **直接拒掉**两种组合（`minVersion: "1.3"` + `ciphers`、`minVersion` 大于 `maxVersion`）—— 策略**根本不会被创建** |
 | T125 | the TLS termination on a TCP listener (the gateway decrypts, the backend gets plain bytes) | `listener.tls.mode` 的两个值（nginx 的 `listen 443 ssl` 和 `listen 443`）：**Terminate** 是网关握手、后端收到**明文**（后端是个只会说 HTTP 的应用，它能答就是证据）；**Passthrough** 是密文原样过去、后端自己终止 TLS（后端是个 `socat -v` 的裸 TCP 回声，**它自己的日志**里有 ClientHello 的 SNI、**没有** `GET /`）；**选后端的方式不一样**：**TCPRoute 不看 SNI**（一个 listener 只能一个后端），**TLSRoute 看 SNI**（一个 listener 挂多个后端，客户端要的名字决定去哪一个）；**Passthrough 那条客户端没有答复**（000，后端答不了密文），所以要靠**集群计数器**（`upstream_cx_total`）证明连接确实到了后端；**Passthrough 的 listener 连传输套接字都没有**（网关没有证书可握手） |
 | T126 | the HTTP CONNECT tunnel (the gateway proxies the CONNECT, or terminates it) | `BackendTrafficPolicy.spec.httpUpgrade` 的 CONNECT（nginx 的 `proxy_connect`）：**转发**（默认）是**后端**终结 CONNECT —— 后端（`socat -v`）的**日志**里有 CONNECT 请求行，客户端拿到 **101**；**网关终结**（`connect: {terminate: true}`）是**网关**终结 —— 请求头被剥掉、负载当**裸 TCP** 转过去，后端的日志里**只有负载**，客户端拿到网关自己编的 **200**；**没有策略的那条是 404**（那条路由还是 path match，而 HTTP/1.1 的 CONNECT **没有路径**，压根匹配不上）；有 CONNECT 升级的路由在 config_dump 里**不是 path match**（是 `connect_matcher`：HTTP/1.1 的 CONNECT **没有路径**）；`terminate` 在 xDS 里是**空的 `connect_config: {}`**（Envoy 的 `ConnectConfig` 里没有这个字段，**它在不在**才是区别）；上游那头的 101 **得带 `Connection: upgrade`**，光秃秃的 101 不算升级（隧道起不来，负载回不来） |
+| T127 | the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout) | `BackendTrafficPolicy.spec.timeout.http` 的三个字段（**GRPCRoute 自己没有超时字段** —— 手册：*"the Gateway API GRPCRoute resource does not (yet) expose a native timeouts field"*）：**`requestTimeout`** 是**整个答复**的时限（**Envoy 默认 15 秒**，而且它盖的是"上游答复被处理完为止"，所以长流会被砍）；**`maxStreamDuration`** 是**整条流**从发出到读完（**只管流式的请求**，非流式不管；`0s` 是无限）；**`streamIdleTimeout`** 是**没动静**的时限（**流在动就不算空闲**）；一条 GRPCRoute **只能挂一条** BackendTrafficPolicy（多一条是 Conflicted）—— 所以三条路由三条策略；对照组（没有策略）**config_dump 里连超时都没有**（用的是 Envoy 的默认值）；被砍的那次调用客户端拿到 **504 + grpc-status 4**（DEADLINE_EXCEEDED）；答复头已经到过的流被砍，是**流重置**（不是 408） |
 
 ---
 
@@ -1970,6 +1971,77 @@ CONNECT request has no defined semantics, and may be rejected"*），带
 是**隧道里的数据**了（不是 body，也不是再来一个请求）—— 所以客户端可以不等答复
 就先发负载（终结模式里必须这样：网关要等**上游先有数据**才编得出那个 200）。
 
+### gRPC 的三个超时：请求超时、流的最长时长、空闲超时
+
+GRPCRoute **自己没有超时字段** —— 手册开头就写着：*"Unlike HTTPRoute, the Gateway
+API GRPCRoute resource does not (yet) expose a native timeouts field"*（上游的跟踪
+issue 叫 "Support Request Timeouts for GRPCRoute"）。所以 gRPC 的超时只能走
+`BackendTrafficPolicy`，而且是**挂在 GRPCRoute 上**（`targetRefs` 里写
+`kind: GRPCRoute`）。
+
+三个字段，测出来是三件不同的事：
+
+| 字段 | 管的是 | 手册的说法 |
+|---|---|---|
+| `requestTimeout` | **整个答复** | *"the maximum duration for the entire response to be received from the upstream. This bounds unary RPCs. Set it to 0s to disable it for streaming RPCs, which otherwise would be cut off once the timeout elapses"* |
+| `maxStreamDuration` | **整条流**（从请求发出到答复读完） | *"the maximum duration of a stream... It does not apply to non-streaming requests. Set it to 0s to allow streams to run indefinitely"* |
+| `streamIdleTimeout` | **流里没动静的那段时间** | *"the amount of time a stream may exist with no upstream or downstream activity. Use this to reclaim idle streams without capping a healthy long-lived stream's total duration"* |
+
+**默认的请求超时是 15 秒，而且它盖的是整个上游答复。** Envoy 自己的路由文档写得很
+清楚：*"This spans between the point at which the entire downstream request (i.e.
+end-of-stream) has been processed and when the upstream response has been completely
+processed"* —— 它**不是**"等答复头的超时"，而是**整条流**的时限。手册开头那句
+*"The default request timeout is 15 seconds in Envoy Proxy, which will terminate
+long-lived streaming RPCs"* 就是这个意思。
+
+**一条 GRPCRoute 只能挂一条 BackendTrafficPolicy。** 手册：*"A GRPCRoute can have at
+most one BackendTrafficPolicy attached to it; a second policy targeting the same route
+is rejected as Conflicted"* —— 所以这条用例是**三条路由三条策略**，而不是在一条路由
+上写三个旋钮。
+
+用例的做法：一个**自己会拖时间**的后端（`tests/e2e/gateway/grpc-timeout-server`，
+三种慢法：**答复来得很晚**、**每几秒一个帧**、**一个帧之后就不吭声了**）和一个
+**会报告结果**的客户端（**帧数、耗时、gRPC 状态、HTTP 状态**）。
+
+| 路由 | 策略 | 这次调用 | 结果 |
+|---|---|---|---|
+| control | 没有策略 | 答复晚 20 秒 | **15 秒被砍**：**504**，gRPC 状态 **4**（DEADLINE_EXCEEDED） |
+| request | `requestTimeout: 0s` | 答复晚 20 秒 | **通了**：200，gRPC 状态 0，**20 秒** |
+| stream | `maxStreamDuration: 5s` | 每 2 秒一个帧，10 个 | **5 秒被砍**：来了 3 个帧，然后流重置 |
+| idle | `streamIdleTimeout: 2s` | 一个帧之后沉默 10 秒 | **2 秒被砍**：1 个帧，然后流重置 |
+| idle | `streamIdleTimeout: 2s` | 每 1 秒一个帧，10 个 | **通了**：10 个帧，**9 秒** —— **流在动就不算空闲** |
+
+配置这一侧也钉死了：**策略里的超时写进了路由的动作里** —— `timeout: 0s`、
+`max_stream_duration: {max_stream_duration: 5s}`、`idle_timeout: 2s`；而**对照那条
+路由的 config_dump 里连超时都没有**（没有策略就没有这些字段，用的是 Envoy 的默认
+值 15 秒）。
+
+还有四处容易看错：
+
+- **空闲超时不是"流的最长时长"。** Envoy 的 `idle_timeout` 文档：*"Each time an
+  encode/decode event for headers or data is processed for the stream, the timer will
+  be reset"* —— **流在动，计时器就一直被重置**。上表最后一行就是证据：每 1 秒一个帧
+  的流活了 9 秒（比空闲超时 2 秒长得多），**照样通**。
+- **被砍的时候客户端看到什么，取决于答复头到没到。** Envoy 的 `idle_timeout` 文档：
+  *"If the timeout fires, the stream is terminated with a 408 Request Timeout error
+  code if no upstream response header has been received, otherwise a stream reset
+  occurs"*。这条用例里被砍的流**答复头早就到了**（第一个帧一来就带上了头），所以
+  客户端看到的是**流重置**，不是 408；而**请求超时**那一次（后端 20 秒后才答复）拿到
+  的是**网关自己编的 504**，外加 gRPC 状态 **4**（DEADLINE_EXCEEDED）。两种情况别
+  当成同一个。手册在验证那一节里也是这么说的：*"a unary call that exceeds
+  requestTimeout returns gRPC status DEADLINE_EXCEEDED (HTTP 504)"*。
+- **网关自己编的答复不是 gRPC 帧。** 那个 504 的正文是**文本**（Envoy 的
+  `upstream request timeout`），不是 gRPC 的帧 —— 客户端要是把它当帧读，前五个字节
+  会"宣布"一个两 GB 的帧，然后把整个答复读成"流断了"。客户端因此**按状态码**分
+  两路：200 才当 gRPC 帧读，其余当文本读（客户端自己的离线单测守着这一条）。
+- **`maxStreamDuration` 只管流式的请求。** 手册：*"It does not apply to non-streaming
+  requests"* —— 一次性到齐的答复由 `requestTimeout` 管。
+
+还有一处**配置上的连带**：那条把请求超时刻成 `0s` 的路由，**空闲超时也变成了
+`0s`**（也就是关掉）。Envoy Gateway 怕**空闲超时比请求超时短**（流先被空闲超时
+砍掉，请求超时还没到），所以没有策略写空闲超时时，它拿请求超时来当空闲超时；
+请求超时被关掉了，空闲超时也就一起关掉（`idle_timeout: 0s`）。
+
 ### 被动健康检查、熔断阈值与重试的细节
 
 `BackendTrafficPolicy` 里三个看起来只差几个字、实际行为差得很远的旋钮。
@@ -2975,6 +3047,39 @@ kubectl -n eg-poc port-forward pod/<envoy-pod> 19000:19000   # 然后看 /stats�
    `HTTP/1.1 101 Switching Protocols` **不算**升级：Envoy 把它当**普通答复**转给
    客户端、把流结束掉（答复里带着 `connection: close`），隧道**根本没起来** ——
    负载也就回不来（T126）。
+85. **GRPCRoute 自己没有超时字段**，超时得靠一条 `BackendTrafficPolicy` 挂在**那条
+   路由**上（`targetRefs` 里写 `kind: GRPCRoute`）。而且**一条 GRPCRoute 只能挂
+   一条** BackendTrafficPolicy —— 手册：*"A GRPCRoute can have at most one
+   BackendTrafficPolicy attached to it; a second policy targeting the same route is
+   rejected as Conflicted"*。所以三个旋钮得分给三条路由（一条路由上挂三个旋钮的
+   写法根本创建不出来）（T127）。
+86. **默认的请求超时是 15 秒，而且它盖的是整个上游答复**。Envoy 的路由文档：*"This
+   spans between the point at which the entire downstream request (i.e. end-of-stream)
+   has been processed and when the upstream response has been completely processed"*
+   —— 它**不是**"等答复头的超时"，所以**长流会被砍**。想放行长流，得
+   `requestTimeout: 0s`（把它关掉），再用 `maxStreamDuration` 单独给流一个上限
+   （T127）。
+87. **空闲超时不是"流的最长时长"**。Envoy 的 `idle_timeout` 文档：*"Each time an
+   encode/decode event for headers or data is processed for the stream, the timer will
+   be reset"* —— **流在动，计时器就一直被重置**。每 1 秒一个帧的流活了 9 秒（比空闲
+   超时 2 秒长得多），**照样通**。拿空闲超时当"流能活多久"的限制，就会砍掉健康的
+   长流（T127）。
+88. **流被砍的时候客户端看到什么，取决于答复头到没到**。Envoy 的 `idle_timeout`
+   文档：*"If the timeout fires, the stream is terminated with a 408 Request Timeout
+   error code if no upstream response header has been received, otherwise a stream
+   reset occurs"*。答复头**还没到**的那次（后端 20 秒后才答复）拿到的是**网关自己
+   编的 504**，外加 gRPC 状态 **4**（DEADLINE_EXCEEDED）；答复头**已经到过**的流被
+   砍，是**流重置**（客户端看到流错误，不是状态码）。两种情况别当成同一个（T127）。
+89. **网关自己编的答复不是 gRPC 帧**。那个 504 的正文是**文本**（Envoy 的
+   `upstream request timeout`）。客户端要是把它当帧读，前五个字节会"宣布"一个两
+   GB 的帧（`0x75707472`），然后要么读出一个两 GB 的缓冲，要么报"流断了"—— 把
+   "网关超时了"读成"后端的流断了"。按**状态码**分两路才对：200 才当 gRPC 帧读，
+   其余当文本读（T127）。
+90. **把请求超时刻成 `0s`，空闲超时也跟着变成 `0s`**。Envoy Gateway 怕**空闲超时
+   比请求超时短**（流先被空闲超时砍掉，请求超时还没到），所以没有策略写空闲超时时
+   它拿请求超时当空闲超时；请求超时一关，空闲超时也就一起关了（`idle_timeout: 0s`，
+   也就是**没有**空闲超时）。看 config_dump 的时候别把这个当成"策略写了空闲超时"
+   （T127）。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -3061,6 +3166,22 @@ HTTP CONNECT 那条用例（T126）的解析助手归
 路由终结 CONNECT"和"这条路由转发 CONNECT"读出来是一样的 —— 而那正是这一条要
 证明的差别；"控制组的路由没有 CONNECT 升级"和"控制组的路由有 CONNECT 升级"
 读出来也一样。
+
+gRPC 超时那条用例（T127）的解析助手归
+`tests/unit/test_grpc_timeout_helpers.sh` 管：**某条路由的三个超时**（请求超时、
+流的最长时长、空闲超时）、**那几个超时里有没有某一个字段**、**客户端报告里的一个
+字段**、**一个时长在不在区间里**。
+读错了的话，"请求超时被关掉了"和"请求超时是 0 秒之外的值"读出来是一样的；更要紧
+的是**把一条路由的超时读成另一条路由的**（四条路由的名字只差一个后缀）。找字段
+的那一条要**按字段找**，不能拿子串凑 —— `"timeout=0s"` 是 `"idle_timeout=0s"` 的
+子串，拿子串凑会把**空闲超时**读成**请求超时**，而那正是这条用例要分开的两件事。
+
+那条用例的后端和客户端是**一个 Go 程序**（`tests/e2e/gateway/grpc-timeout-server`，
+两种模式：`server` 是会拖时间的后端，`client` 是会报告结果的客户端）。它自己也有一
+份离线单测（`go test ./...`）：**客户端是这条用例所有数字的来源** —— 客户端坏了，
+用例会把"网关砍了流"读成"网关什么都没做"。单测里也有一回**网关自己编的答复**
+（504 + 文本正文）：客户端得把它**当文本读**，不然会把它当帧读出一个两 GB 的
+缓冲。
 
 ---
 

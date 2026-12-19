@@ -1,0 +1,270 @@
+# The timeouts of a gRPC call.
+#
+# Envoy's default request timeout is 15 seconds, and it covers the
+# whole upstream response: a streaming RPC that runs longer is cut in
+# the middle. The Gateway API has no timeout field of its own for a
+# GRPCRoute, so the timeouts come from a BackendTrafficPolicy that
+# targets the route:
+#
+#   requestTimeout      the whole response — the default is 15s
+#   maxStreamDuration   the whole stream — the streaming calls only
+#   streamIdleTimeout   the silence between two events of the stream
+#
+# Four listeners on one Gateway, four routes, three policies:
+#
+#   grpc-control  no policy at all — the control
+#   grpc-request  requestTimeout: 0s — the request timeout is off
+#   grpc-stream   maxStreamDuration: 5s — the stream is cut after 5s
+#   grpc-idle     streamIdleTimeout: 2s — an idle stream is reclaimed
+#
+# One policy per route: a GRPCRoute can have at most one
+# BackendTrafficPolicy, a second one is rejected as Conflicted.
+#
+# The backend is the program of the repository
+# (tests/e2e/gateway/grpc-timeout-server): it takes its time, and it
+# takes it in three ways — one answer late, a frame every few seconds,
+# and one frame followed by silence.
+#
+# No credential material in here: the backend answers on its own.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-grpc-timeout-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # The case asks this Gateway from inside the cluster (the
+        # client pod), so the Service does not have to be reachable
+        # from outside.
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+# The backend of the four routes: a gRPC server that takes its time.
+#
+# The port speaks HTTP/2 cleartext: the appProtocol of the Service port
+# is what tells Envoy to talk h2c to it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-grpc-slow
+  namespace: eg-poc
+  labels:
+    app: echo-grpc-slow
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-grpc-slow
+  template:
+    metadata:
+      labels:
+        app: echo-grpc-slow
+    spec:
+      containers:
+        - name: server
+          image: poc-grpc-timeout:local
+          args:
+            - server
+            - ":8080"
+          ports:
+            - name: grpc
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-grpc-slow
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-grpc-slow
+  ports:
+    - name: grpc
+      port: 8080
+      targetPort: 8080
+      appProtocol: kubernetes.io/h2c
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-grpc-timeout
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-grpc-timeout-proxy
+  listeners:
+    # The control: no policy at all, so the default timeout of Envoy
+    # is the one under test.
+    - name: grpc-control
+      protocol: HTTP
+      port: 8470
+      allowedRoutes:
+        kinds:
+          - kind: GRPCRoute
+        namespaces:
+          from: Same
+    # The request timeout is turned off.
+    - name: grpc-request
+      protocol: HTTP
+      port: 8471
+      allowedRoutes:
+        kinds:
+          - kind: GRPCRoute
+        namespaces:
+          from: Same
+    # The stream has a maximum duration.
+    - name: grpc-stream
+      protocol: HTTP
+      port: 8472
+      allowedRoutes:
+        kinds:
+          - kind: GRPCRoute
+        namespaces:
+          from: Same
+    # An idle stream is reclaimed.
+    - name: grpc-idle
+      protocol: HTTP
+      port: 8473
+      allowedRoutes:
+        kinds:
+          - kind: GRPCRoute
+        namespaces:
+          from: Same
+---
+# The route of the control: the default request timeout of 15 seconds.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: eg-poc-grpc-timeout-control
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-grpc-timeout
+      namespace: eg-poc
+      sectionName: grpc-control
+  rules:
+    - backendRefs:
+        - name: echo-grpc-slow
+          port: 8080
+---
+# The route whose request timeout is turned off.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: eg-poc-grpc-timeout-request
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-grpc-timeout
+      namespace: eg-poc
+      sectionName: grpc-request
+  rules:
+    - backendRefs:
+        - name: echo-grpc-slow
+          port: 8080
+---
+# The route whose stream has a maximum duration.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: eg-poc-grpc-timeout-stream
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-grpc-timeout
+      namespace: eg-poc
+      sectionName: grpc-stream
+  rules:
+    - backendRefs:
+        - name: echo-grpc-slow
+          port: 8080
+---
+# The route whose idle streams are reclaimed.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: eg-poc-grpc-timeout-idle
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-grpc-timeout
+      namespace: eg-poc
+      sectionName: grpc-idle
+  rules:
+    - backendRefs:
+        - name: echo-grpc-slow
+          port: 8080
+---
+# The policy of the route whose request timeout is turned off.
+#
+# Without it the call of the case is cut after 15 seconds — the default
+# of Envoy.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-grpc-timeout-request
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: GRPCRoute
+      name: eg-poc-grpc-timeout-request
+  timeout:
+    http:
+      requestTimeout: 0s
+---
+# The policy of the route whose stream has a maximum duration.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-grpc-timeout-stream
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: GRPCRoute
+      name: eg-poc-grpc-timeout-stream
+  timeout:
+    http:
+      maxStreamDuration: 5s
+---
+# The policy of the route whose idle streams are reclaimed.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-grpc-timeout-idle
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: GRPCRoute
+      name: eg-poc-grpc-timeout-idle
+  timeout:
+    http:
+      streamIdleTimeout: 2s

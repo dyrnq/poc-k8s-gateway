@@ -160,6 +160,37 @@ jobs:
           docker save poc-grpc-health:local | sudo k3s ctr -n k8s.io images import -
           sudo k3s ctr -n k8s.io images ls | grep poc-grpc-health
 
+      # The gRPC timeout case needs a backend that takes its time: a
+      # program that answers late, that streams, and that falls silent.
+      # It lives in the repository
+      # (tests/e2e/gateway/grpc-timeout-server) because the three
+      # timeouts of the case want three different kinds of slowness —
+      # and the program is also the client of the case.
+      - name: Build the gRPC timeout server image
+        run: |
+          set -euo pipefail
+          SRC=/tmp/grpc-timeout-server
+          rm -rf "${SRC}"
+          mkdir -p "${SRC}"
+          cp -r "${GITHUB_WORKSPACE}/tests/e2e/gateway/grpc-timeout-server/." "${SRC}/"
+          cd "${SRC}"
+          CGO_ENABLED=0 go build -o "${SRC}/grpc-timeout-server" .
+          printf 'FROM alpine:3.21\nCOPY grpc-timeout-server /grpc-timeout-server\nENTRYPOINT ["/grpc-timeout-server"]\n' \
+            > "${SRC}/Dockerfile"
+          docker build -t poc-grpc-timeout:local "${SRC}"
+          docker save poc-grpc-timeout:local | sudo k3s ctr -n k8s.io images import -
+          sudo k3s ctr -n k8s.io images ls | grep poc-grpc-timeout
+
+      # The Go programs of the repository have their own offline test:
+      # the client of the gRPC timeout case is the piece the case reads
+      # its numbers from, and a broken client would make the case
+      # meaningless.
+      - name: Run the offline tests of the Go programs
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}/tests/e2e/gateway/grpc-timeout-server"
+          go test ./...
+
       # Applies the Gateway API objects and runs the assertion matrix.
       # The POC script exits non-zero when any assertion fails.
       - name: Run Envoy Gateway POC
