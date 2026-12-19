@@ -1,0 +1,183 @@
+# The TLS parameters of the frontend: which versions are allowed and
+# which cipher suites are offered.
+#
+# `ClientTrafficPolicy.spec.tls` has three knobs that matter for the
+# handshake:
+#
+#   minVersion / maxVersion — the range of TLS versions the listener
+#                             accepts (the defaults are 1.2 and 1.3)
+#   ciphers                  — the cipher suites the listener offers
+#                             (TLS 1.0-1.2 only — TLS 1.3 has its own)
+#
+# The nginx equivalents are `ssl-protocols` and `ssl-ciphers` on the
+# server side.
+#
+# All four listeners live on one Gateway: a ClientTrafficPolicy can
+# target a **listener** (the sectionName of the targetRef is the name
+# of the listener), so one proxy serves all four variants.
+#
+# The certificate is the one the POC generates at test time (eg-poc-tls,
+# a self-signed RSA certificate) — no credential material in here.
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-tls-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # The case asks this Gateway from inside the cluster (the
+        # client pod), so the Service does not have to be reachable
+        # from outside.
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-tls
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-tls-proxy
+  listeners:
+    # No policy on this one: the defaults are what it shows.
+    - name: default
+      protocol: HTTPS
+      port: 8446
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # TLS 1.3 and nothing below.
+    - name: tls13
+      protocol: HTTPS
+      port: 8447
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # The whole range, but only one cipher suite.
+    - name: tls12
+      protocol: HTTPS
+      port: 8448
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # TLS 1.2 and nothing above.
+    - name: tls12only
+      protocol: HTTPS
+      port: 8449
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-tls13
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-tls
+      sectionName: tls13
+  tls:
+    minVersion: "1.3"
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-tls12
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-tls
+      sectionName: tls12
+  tls:
+    minVersion: "1.2"
+    maxVersion: "1.3"
+    # One cipher suite only — and one that is in Envoy's default list,
+    # so the policy has to narrow it, not replace it with something
+    # exotic.
+    ciphers:
+      - ECDHE-RSA-AES128-GCM-SHA256
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-tls12only
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-tls
+      sectionName: tls12only
+  tls:
+    minVersion: "1.2"
+    maxVersion: "1.2"
+---
+# One route for all four listeners: the case asks each of them on its
+# own port.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-tls
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-tls
+      namespace: eg-poc
+      sectionName: default
+    - name: eg-poc-tls
+      namespace: eg-poc
+      sectionName: tls13
+    - name: eg-poc-tls
+      namespace: eg-poc
+      sectionName: tls12
+    - name: eg-poc-tls
+      namespace: eg-poc
+      sectionName: tls12only
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /tls-policy
+      backendRefs:
+        - name: echo-v1
+          port: 8080

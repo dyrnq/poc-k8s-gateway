@@ -7,7 +7,7 @@ name: Envoy Gateway POC
 # result only depends on the code in this repository, not on the state
 # of a long-lived cluster.
 #
-#   k3s ──► Envoy Gateway (Helm) ──► Gateway API objects ──► 124 assertions
+#   k3s ──► Envoy Gateway (Helm) ──► Gateway API objects ──► 125 assertions
 #
 # The k3s install step is shared with mntrs' setup-k3s-test-env action.
 #

@@ -5657,6 +5657,363 @@ case_client_certificate_validation() {
     echo "the client certificate was accepted, and the request without one was rejected at the handshake"
 }
 
+# ---------------------------------------------------------------------------
+# The TLS parameters of the frontend (ClientTrafficPolicy.spec.tls)
+# ---------------------------------------------------------------------------
+
+# The gateway with the four TLS listeners, and the port of each of them.
+POC_TLS_POLICY_GATEWAY="${POC_TLS_POLICY_GATEWAY:-eg-poc-tls}"
+POC_TLS_POLICY_ROUTE="${POC_TLS_POLICY_ROUTE:-eg-poc-tls}"
+POC_TLS_POLICY_DEFAULT_PORT="${POC_TLS_POLICY_DEFAULT_PORT:-8446}"
+POC_TLS_POLICY_13_PORT="${POC_TLS_POLICY_13_PORT:-8447}"
+POC_TLS_POLICY_12_PORT="${POC_TLS_POLICY_12_PORT:-8448}"
+POC_TLS_POLICY_12ONLY_PORT="${POC_TLS_POLICY_12ONLY_PORT:-8449}"
+
+# The cipher suite the policy of the `tls12` listener allows — and one
+# it does not. Both are in Envoy's **default** list, so the policy has
+# to narrow the list, not replace it with something exotic: a client
+# that offers only the second one is refused.
+POC_TLS_POLICY_CIPHER="${POC_TLS_POLICY_CIPHER:-ECDHE-RSA-AES128-GCM-SHA256}"
+POC_TLS_POLICY_OTHER_CIPHER="${POC_TLS_POLICY_OTHER_CIPHER:-ECDHE-RSA-CHACHA20-POLY1305}"
+
+# What the last handshake came back with: the status code (000 when
+# the handshake never got that far) and the verbose output of curl.
+TLS_CODE=""
+TLS_VERBOSE=""
+
+# The words curl uses when the **handshake** failed: the connection was
+# made, the server refused the TLS version or the cipher, and the
+# request never reached the backend. A refused version comes back as
+# an "alert protocol version" (the manual shows the same), a cipher
+# that is not on the list as a handshake failure.
+POC_TLS_HANDSHAKE_ERROR="alert|protocol version|no protocols|handshake failure|ssl connect error|recv failure|connection reset|connection closed|no shared cipher|wrong version"
+
+# The TLS parameters of a listener, as Envoy has them: the range of the
+# TLS versions and the cipher suites. An empty cipher list means
+# "Envoy's own default list" — the configuration does not carry one.
+#
+# The cipher list lives in the TLS **parameters** of the common TLS
+# context (`tls_params.cipher_suites`); Envoy renamed it from
+# `tls_params.tls_cipher_suites`, so both are read here.
+#
+# Usage: tls_listener_params <config-dump> <listener name>
+tls_listener_params() {
+    printf '%s' "$1" | jq -r --arg l "$2" '
+        [ .configs[]?
+          | select(.["@type"]? | test("ListenersConfigDump"))
+          | .dynamic_listeners[]?
+          | select(.name? | endswith("/" + $l))
+          | .active_state.listener.filter_chains[]?
+          | .transport_socket.typed_config.common_tls_context
+          | select(. != null)
+          | {min: (.tls_params.tls_minimum_protocol_version // ""),
+             max: (.tls_params.tls_maximum_protocol_version // ""),
+             ciphers: (.tls_params.cipher_suites
+                       // .tls_params.tls_cipher_suites
+                       // [])} ]
+        | .[0] // "{}"' 2>/dev/null || echo "{}"
+}
+
+# A TLS handshake against a Gateway, from the client pod.
+#
+# The status code is 000 when the handshake never got that far — the
+# server refused the TLS version, or there was no cipher in common —
+# and the verbose output says what was negotiated:
+#
+#   * SSL connection using TLSv1.2 / ECDHE-RSA-AES128-GCM-SHA256 / ...
+#
+# Usage: tls_handshake <url> [curl args...]
+tls_handshake() {
+    local url="$1"; shift
+    local err
+    err="$(mktemp)"
+    TLS_CODE="$(kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS -k -v --max-time 15 -o /dev/null -w '%{http_code}' \
+        "$@" "${url}" 2>"${err}")"
+    TLS_VERBOSE="$(cat "${err}")"
+    rm -f "${err}"
+}
+
+# The HTTPS URL of any Gateway's Service, on one of its ports.
+#
+# Usage: gateway_service_url_tls_for <gateway> <port>
+gateway_service_url_tls_for() {
+    local gw="$1" port="$2" ref
+    ref="$(envoy_service_ref "$gw")" || return 1
+    echo "https://${ref#*/}.${ref%%/*}.svc.cluster.local:${port}"
+}
+
+# The ClientTrafficPolicy of the `tls12` listener is accepted.
+_client_traffic_policy_accepted() {
+    local got
+    got="$(kubectl -n "$POC_NAMESPACE" get clienttrafficpolicy "$1" \
+        -o jsonpath='{.status.ancestors[0].conditions[?(@.type=="Accepted")].status}' 2>/dev/null)"
+    [ "${got}" = "True" ]
+}
+
+# The TLS versions and the cipher suites of the frontend.
+#
+# `ClientTrafficPolicy.spec.tls` has three knobs: minVersion,
+# maxVersion and ciphers. The nginx equivalents are `ssl-protocols`
+# and `ssl-ciphers` on the server side.
+#
+# Four listeners on one Gateway, because a ClientTrafficPolicy can
+# target a **listener** (the sectionName of the targetRef is the name
+# of the listener):
+#
+#   default   no policy at all — the defaults of the CRD
+#   tls13     minVersion 1.3 — nothing below is allowed
+#   tls12     minVersion 1.2, maxVersion 1.3, one cipher suite
+#   tls12only minVersion 1.2, maxVersion 1.2 — nothing above
+#
+# The case reads the configuration **and** shakes hands: the
+# configuration says what was asked for, the handshake says what the
+# server made of it.
+case_client_traffic_policy_tls() {
+    local dump url code verbose out rc
+    local params min max ciphers
+
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_TLS_POLICY_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_TLS_POLICY_ROUTE}" 180 || return 1
+    if ! wait_until 60 "ClientTrafficPolicy/eg-poc-tls12 Accepted" \
+        _client_traffic_policy_accepted "eg-poc-tls12"; then
+        return 1
+    fi
+
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_TLS_POLICY_GATEWAY}")" || {
+        echo "no config dump for ${POC_TLS_POLICY_GATEWAY}"
+        return 1
+    }
+
+    # 1. The listener without a policy: the defaults are TLS 1.2 to
+    #    TLS 1.3, and the cipher list is Envoy's own (the configuration
+    #    carries none).
+    params="$(tls_listener_params "${dump}" "default")"
+    min="$(printf '%s' "${params}" | jq -r '.min // ""')"
+    max="$(printf '%s' "${params}" | jq -r '.max // ""')"
+    ciphers="$(printf '%s' "${params}" | jq -r '.ciphers | join(",")')"
+    echo "the defaults: ${min} .. ${max}, ciphers: '${ciphers}'"
+    if [ "${min}" != "TLSv1_2" ] || [ "${max}" != "TLSv1_3" ] || [ -n "${ciphers}" ]; then
+        echo "the defaults are not what the CRD says: ${params}"
+        return 1
+    fi
+
+    # 2. minVersion: 1.3 — the floor moves up, the ceiling stays.
+    params="$(tls_listener_params "${dump}" "tls13")"
+    min="$(printf '%s' "${params}" | jq -r '.min // ""')"
+    max="$(printf '%s' "${params}" | jq -r '.max // ""')"
+    echo "the listener with minVersion 1.3: ${min} .. ${max}"
+    if [ "${min}" != "TLSv1_3" ] || [ "${max}" != "TLSv1_3" ]; then
+        echo "the minimum version did not move up to 1.3: ${params}"
+        return 1
+    fi
+
+    # 3. maxVersion: 1.2 — the ceiling moves down, the floor stays.
+    params="$(tls_listener_params "${dump}" "tls12only")"
+    min="$(printf '%s' "${params}" | jq -r '.min // ""')"
+    max="$(printf '%s' "${params}" | jq -r '.max // ""')"
+    echo "the listener with maxVersion 1.2: ${min} .. ${max}"
+    if [ "${min}" != "TLSv1_2" ] || [ "${max}" != "TLSv1_2" ]; then
+        echo "the maximum version did not move down to 1.2: ${params}"
+        return 1
+    fi
+
+    # 4. The cipher list of the listener that has one.
+    params="$(tls_listener_params "${dump}" "tls12")"
+    min="$(printf '%s' "${params}" | jq -r '.min // ""')"
+    max="$(printf '%s' "${params}" | jq -r '.max // ""')"
+    ciphers="$(printf '%s' "${params}" | jq -r '.ciphers | join(",")')"
+    echo "the listener with a cipher list: ${min} .. ${max}, ciphers: '${ciphers}'"
+    if [ "${min}" != "TLSv1_2" ] || [ "${max}" != "TLSv1_3" ] \
+        || [ "${ciphers}" != "${POC_TLS_POLICY_CIPHER}" ]; then
+        echo "the cipher list did not reach the listener: ${params}"
+        return 1
+    fi
+
+    # 5. The handshake: the default listener takes both versions.
+    url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_DEFAULT_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    tls_handshake "${url}/tls-policy" --tlsv1.2 --tls-max 1.2
+    verbose="${TLS_VERBOSE}"
+    echo "the default listener with TLS 1.2: ${TLS_CODE} — $(grep -o "SSL connection using.*" <<<"${verbose}" | head -1)"
+    if [ "${TLS_CODE}" != "200" ]; then
+        echo "the default listener refused TLS 1.2: ${TLS_CODE}"
+        return 1
+    fi
+    if ! grep -q "TLSv1.2" <<<"${verbose}"; then
+        echo "the default listener did not negotiate TLS 1.2: $(grep -o "SSL connection using.*" <<<"${verbose}" | head -1)"
+        return 1
+    fi
+
+    tls_handshake "${url}/tls-policy"
+    verbose="${TLS_VERBOSE}"
+    echo "the default listener without a version: ${TLS_CODE} — $(grep -o "SSL connection using.*" <<<"${verbose}" | head -1)"
+    if [ "${TLS_CODE}" != "200" ] || ! grep -q "TLSv1.3" <<<"${verbose}"; then
+        echo "the default listener did not negotiate TLS 1.3: ${TLS_CODE}"
+        return 1
+    fi
+
+    # 6. The handshake: the listener with minVersion 1.3 refuses
+    #    TLS 1.2 — the request never reaches the backend, so there is
+    #    no answer at all, not an error page.
+    url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_13_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    tls_handshake "${url}/tls-policy" --tlsv1.2 --tls-max 1.2
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with minVersion 1.3 and a TLS 1.2 client: ${TLS_CODE}"
+    if [ "${TLS_CODE}" != "000" ]; then
+        echo "the listener with minVersion 1.3 answered ${TLS_CODE} to a TLS 1.2 client"
+        return 1
+    fi
+    if ! grep -qiE "${POC_TLS_HANDSHAKE_ERROR}" <<<"${verbose}"; then
+        echo "the handshake failed, but not with a TLS error: ${verbose}"
+        return 1
+    fi
+
+    tls_handshake "${url}/tls-policy"
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with minVersion 1.3 and a TLS 1.3 client: ${TLS_CODE}"
+    if [ "${TLS_CODE}" != "200" ] || ! grep -q "TLSv1.3" <<<"${verbose}"; then
+        echo "the listener with minVersion 1.3 did not take TLS 1.3: ${TLS_CODE}"
+        return 1
+    fi
+
+    # 7. The handshake: the listener with maxVersion 1.2 refuses
+    #    TLS 1.3.
+    url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_12ONLY_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    tls_handshake "${url}/tls-policy" --tlsv1.3
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with maxVersion 1.2 and a TLS 1.3 client: ${TLS_CODE}"
+    if [ "${TLS_CODE}" != "000" ]; then
+        echo "the listener with maxVersion 1.2 answered ${TLS_CODE} to a TLS 1.3 client"
+        return 1
+    fi
+    if ! grep -qiE "${POC_TLS_HANDSHAKE_ERROR}" <<<"${verbose}"; then
+        echo "the handshake failed, but not with a TLS error: ${verbose}"
+        return 1
+    fi
+
+    tls_handshake "${url}/tls-policy" --tlsv1.2 --tls-max 1.2
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with maxVersion 1.2 and a TLS 1.2 client: ${TLS_CODE}"
+    if [ "${TLS_CODE}" != "200" ] || ! grep -q "TLSv1.2" <<<"${verbose}"; then
+        echo "the listener with maxVersion 1.2 did not take TLS 1.2: ${TLS_CODE}"
+        return 1
+    fi
+
+    # 8. The handshake: the cipher list. The client offers only the
+    #    cipher the policy allows — and it is the one that is
+    #    negotiated.
+    url="$(gateway_service_url_tls_for "${POC_TLS_POLICY_GATEWAY}" "${POC_TLS_POLICY_12_PORT}")" || {
+        echo "gateway service not found"
+        return 1
+    }
+    tls_handshake "${url}/tls-policy" --tlsv1.2 --tls-max 1.2
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with a cipher list and a TLS 1.2 client: ${TLS_CODE} — $(grep -o "SSL connection using.*" <<<"${verbose}" | head -1)"
+    if [ "${TLS_CODE}" != "200" ]; then
+        echo "the listener with a cipher list refused the allowed cipher: ${TLS_CODE}"
+        return 1
+    fi
+    if ! grep -q "${POC_TLS_POLICY_CIPHER}" <<<"${verbose}"; then
+        echo "the negotiated cipher is not the one of the policy: $(grep -o "SSL connection using.*" <<<"${verbose}" | head -1)"
+        return 1
+    fi
+
+    # 9. The same client, but with the cipher that the policy does
+    #    **not** allow — and that Envoy's default list does allow.
+    #    No cipher in common, so the handshake fails.
+    tls_handshake "${url}/tls-policy" --tlsv1.2 --tls-max 1.2 \
+        --ciphers "${POC_TLS_POLICY_OTHER_CIPHER}"
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with a cipher list and a client with another cipher: ${TLS_CODE}"
+    if [ "${TLS_CODE}" != "000" ]; then
+        echo "the listener with a cipher list answered ${TLS_CODE} to a client with another cipher"
+        return 1
+    fi
+    if ! grep -qiE "${POC_TLS_HANDSHAKE_ERROR}" <<<"${verbose}"; then
+        echo "the handshake failed, but not with a TLS error: ${verbose}"
+        return 1
+    fi
+
+    # 10. The cipher list is about TLS 1.0-1.2 only: a TLS 1.3
+    #     client still gets through, with a TLS 1.3 cipher suite.
+    tls_handshake "${url}/tls-policy" --tlsv1.3
+    verbose="${TLS_VERBOSE}"
+    echo "the listener with a cipher list and a TLS 1.3 client: ${TLS_CODE} — $(grep -o "SSL connection using.*" <<<"${verbose}" | head -1)"
+    if [ "${TLS_CODE}" != "200" ] || ! grep -q "TLSv1.3" <<<"${verbose}"; then
+        echo "the cipher list did not spare the TLS 1.3 client: ${TLS_CODE}"
+        return 1
+    fi
+
+    # 11. Two combinations the API server refuses: a cipher list with
+    #     a minimum of TLS 1.3 (where the list has no effect at all)
+    #     and a minimum above the maximum.
+    out="$(kubectl apply -f - 2>&1 <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-tls-invalid
+  namespace: ${POC_NAMESPACE}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ${POC_TLS_POLICY_GATEWAY}
+      sectionName: tls13
+  tls:
+    minVersion: "1.3"
+    ciphers:
+      - ${POC_TLS_POLICY_CIPHER}
+EOF
+)"; rc=$?
+    echo "the API server and a cipher list with minVersion 1.3: ${out}"
+    if [ "${rc}" -eq 0 ]; then
+        echo "the API server accepted a cipher list with minVersion 1.3"
+        return 1
+    fi
+    if ! grep -q "no effect if the minimum possible TLS version is 1.3" <<<"${out}"; then
+        echo "the API server refused the policy for another reason: ${out}"
+        return 1
+    fi
+
+    out="$(kubectl apply -f - 2>&1 <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-tls-invalid
+  namespace: ${POC_NAMESPACE}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ${POC_TLS_POLICY_GATEWAY}
+      sectionName: tls13
+  tls:
+    minVersion: "1.3"
+    maxVersion: "1.2"
+EOF
+)"; rc=$?
+    echo "the API server and a minimum above the maximum: ${out}"
+    if [ "${rc}" -eq 0 ]; then
+        echo "the API server accepted a minimum above the maximum"
+        return 1
+    fi
+    if ! grep -q "minVersion must be smaller or equal to maxVersion" <<<"${out}"; then
+        echo "the API server refused the policy for another reason: ${out}"
+        return 1
+    fi
+
+    echo "TLS parameters: the versions and the ciphers of the frontend are the ones the policy asks for, the cipher list does not touch TLS 1.3, and the API server refuses the combinations that cannot mean anything"
+}
+
 # A Lua filter in the data plane.
 #
 # The EnvoyExtensionPolicy attaches a Lua script to the /lua route. The
@@ -11779,6 +12136,7 @@ validate() {
     run_case "T121 the load balancer algorithms (round robin, least request, random, hash, ORCA)" case_load_balancer_algorithms
     run_case "T123 the compression of the response (the algorithms, the q-value, the order, the threshold, the ETag)" case_response_compression_algorithms
     run_case "T129 the metadata of the Gateway API resources in the xDS configuration" case_gateway_api_metadata
+    run_case "T124 the TLS parameters of the frontend (the versions and the ciphers)" case_client_traffic_policy_tls
 
     echo
     echo "=========================================="
