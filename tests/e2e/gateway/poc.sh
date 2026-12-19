@@ -12812,7 +12812,7 @@ udproute_securitypolicy_matcher_cidrs() {
 # environment: the source address the gateway sees for the runner
 # depends on the path its datagram takes, and in the CI environment
 # the runner *is* the node — the address is rewritten into the Pod
-# CIDR on the way (see the README). Narrowing the rule to the
+# CIDR on the way (see docs/protocols.md). Narrowing the rule to the
 # address of the client pod makes the other client provably outside
 # the rule, in every environment.
 #
