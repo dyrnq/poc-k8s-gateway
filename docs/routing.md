@@ -2,7 +2,31 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T07–T10、T21–T23、T53、T61–T66、T73–T74、T97–T98、T106–T111
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`23-httproute.yaml`](../tests/e2e/gateway/manifests/23-httproute.yaml) | T06、T07、T08、T09、T11、T12、T13、T14、T19、T20 |
+| [`24-httproute-host.yaml`](../tests/e2e/gateway/manifests/24-httproute-host.yaml) | T10 |
+| [`25-tcproute.yaml`](../tests/e2e/gateway/manifests/25-tcproute.yaml) | T21、T22、T23 |
+| [`26-grpcroute.yaml`](../tests/e2e/gateway/manifests/26-grpcroute.yaml) | T24 |
+| [`32-backendtrafficpolicy-timeout.yaml`](../tests/e2e/gateway/manifests/32-backendtrafficpolicy-timeout.yaml) | T32 |
+| [`41-dynamic-resolver.yaml`](../tests/e2e/gateway/manifests/41-dynamic-resolver.yaml) | T41、T82 |
+| [`53-proxy-protocol.yaml`](../tests/e2e/gateway/manifests/53-proxy-protocol.yaml) | T53 |
+| [`61-rewrite-path.yaml`](../tests/e2e/gateway/manifests/61-rewrite-path.yaml) | T61 |
+| [`62-strip-prefix.yaml`](../tests/e2e/gateway/manifests/62-strip-prefix.yaml) | T62 |
+| [`63-prefix-path.yaml`](../tests/e2e/gateway/manifests/63-prefix-path.yaml) | T63 |
+| [`64-set-path.yaml`](../tests/e2e/gateway/manifests/64-set-path.yaml) | T64 |
+| [`65-strip-context-path.yaml`](../tests/e2e/gateway/manifests/65-strip-context-path.yaml) | T65 |
+| [`66-envoy-patch-policy.yaml`](../tests/e2e/gateway/manifests/66-envoy-patch-policy.yaml) | T66 |
+| [`73-client-traffic-policy-proxy-protocol.yaml`](../tests/e2e/gateway/manifests/73-client-traffic-policy-proxy-protocol.yaml) | T73 |
+| [`74-client-traffic-policy-headers.yaml`](../tests/e2e/gateway/manifests/74-client-traffic-policy-headers.yaml) | T74 |
+| [`97-envoyproxy-merge-gateways.yaml`](../tests/e2e/gateway/manifests/97-envoyproxy-merge-gateways.yaml) | T97 |
+| [`98-envoyproxy-merge-backends.yaml`](../tests/e2e/gateway/manifests/98-envoyproxy-merge-backends.yaml) | T98 |
+| [`106-httproute-timeouts.yaml`](../tests/e2e/gateway/manifests/106-httproute-timeouts.yaml) | T106、T107、T108 |
+| [`109-httproute-query-params.yaml`](../tests/e2e/gateway/manifests/109-httproute-query-params.yaml) | T109 |
+| [`110-httproutefilter-cookie-match.yaml`](../tests/e2e/gateway/manifests/110-httproutefilter-cookie-match.yaml) | T110 |
+| [`111-udproute.yaml`](../tests/e2e/gateway/manifests/111-udproute.yaml) | T111 |
 
 ---
 

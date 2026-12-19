@@ -2,7 +2,25 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T44–T45、T66–T67、T71–T72、T81、T94–T95
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`28-securitypolicy-basic-auth.yaml`](../tests/e2e/gateway/manifests/28-securitypolicy-basic-auth.yaml) | T28 |
+| [`40-ext-auth.yaml`](../tests/e2e/gateway/manifests/40-ext-auth.yaml) | T40 |
+| [`44-lua-extension.yaml`](../tests/e2e/gateway/manifests/44-lua-extension.yaml) | T44 |
+| [`45-lua-backend.yaml`](../tests/e2e/gateway/manifests/45-lua-backend.yaml) | T45 |
+| [`46-extproc.yaml`](../tests/e2e/gateway/manifests/46-extproc.yaml) | T46 |
+| [`60-wasm.yaml`](../tests/e2e/gateway/manifests/60-wasm.yaml) | T60 |
+| [`66-envoy-patch-policy.yaml`](../tests/e2e/gateway/manifests/66-envoy-patch-policy.yaml) | T66 |
+| [`67-sds-certificate.yaml`](../tests/e2e/gateway/manifests/67-sds-certificate.yaml) | T67 |
+| [`69-api-key-auth.yaml`](../tests/e2e/gateway/manifests/69-api-key-auth.yaml) | T69 |
+| [`70-jwt-auth.yaml`](../tests/e2e/gateway/manifests/70-jwt-auth.yaml) | T70 |
+| [`71-securitypolicy-authorization.yaml`](../tests/e2e/gateway/manifests/71-securitypolicy-authorization.yaml) | T71 |
+| [`72-securitypolicy-csrf.yaml`](../tests/e2e/gateway/manifests/72-securitypolicy-csrf.yaml) | T72 |
+| [`81-envoyproxy-lua-validation.yaml`](../tests/e2e/gateway/manifests/81-envoyproxy-lua-validation.yaml) | T81 |
+| [`94-envoyextensionpolicy-lua-filter-context.yaml`](../tests/e2e/gateway/manifests/94-envoyextensionpolicy-lua-filter-context.yaml) | T94 |
+| [`95-envoyextensionpolicy-extproc-shadow.yaml`](../tests/e2e/gateway/manifests/95-envoyextensionpolicy-extproc-shadow.yaml) | T95 |
 
 ---
 

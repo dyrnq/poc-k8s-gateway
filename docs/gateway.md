@@ -2,7 +2,30 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T68、T96–T105、T129
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`20-gatewayclass.yaml`](../tests/e2e/gateway/manifests/20-gatewayclass.yaml) | T03 |
+| [`21-envoyproxy.yaml`](../tests/e2e/gateway/manifests/21-envoyproxy.yaml) | T17、T18、T26 |
+| [`22-gateway.yaml`](../tests/e2e/gateway/manifests/22-gateway.yaml) | T04、T05、T27 |
+| [`29-securitypolicy-cors.yaml`](../tests/e2e/gateway/manifests/29-securitypolicy-cors.yaml) | T29 |
+| [`35-backendtlspolicy.yaml`](../tests/e2e/gateway/manifests/35-backendtlspolicy.yaml) | T35 |
+| [`36-backend-insecure-skip-verify.yaml`](../tests/e2e/gateway/manifests/36-backend-insecure-skip-verify.yaml) | T36 |
+| [`42-mtls-backend.yaml`](../tests/e2e/gateway/manifests/42-mtls-backend.yaml) | T42 |
+| [`50-shared-namespace.yaml`](../tests/e2e/gateway/manifests/50-shared-namespace.yaml) | T50 |
+| [`68-extproc-failopen.yaml`](../tests/e2e/gateway/manifests/68-extproc-failopen.yaml) | T68 |
+| [`96-envoyproxy-shutdown.yaml`](../tests/e2e/gateway/manifests/96-envoyproxy-shutdown.yaml) | T96 |
+| [`97-envoyproxy-merge-gateways.yaml`](../tests/e2e/gateway/manifests/97-envoyproxy-merge-gateways.yaml) | T97 |
+| [`98-envoyproxy-merge-backends.yaml`](../tests/e2e/gateway/manifests/98-envoyproxy-merge-backends.yaml) | T98 |
+| [`99-backend-tls-sni.yaml`](../tests/e2e/gateway/manifests/99-backend-tls-sni.yaml) | T99 |
+| [`100-securitypolicy-cors-more.yaml`](../tests/e2e/gateway/manifests/100-securitypolicy-cors-more.yaml) | T100 |
+| [`101-securitypolicy-extauth-failopen.yaml`](../tests/e2e/gateway/manifests/101-securitypolicy-extauth-failopen.yaml) | T101 |
+| [`102-policy-target-selectors.yaml`](../tests/e2e/gateway/manifests/102-policy-target-selectors.yaml) | T102 |
+| [`103-backend-kubernetes-service.yaml`](../tests/e2e/gateway/manifests/103-backend-kubernetes-service.yaml) | T103 |
+| [`104-backend-app-protocols.yaml`](../tests/e2e/gateway/manifests/104-backend-app-protocols.yaml) | T104 |
+| [`105-securitypolicy-merge-type.yaml`](../tests/e2e/gateway/manifests/105-securitypolicy-merge-type.yaml) | T105 |
+| [`129-gateway-api-metadata.yaml`](../tests/e2e/gateway/manifests/129-gateway-api-metadata.yaml) | T129 |
 
 ---
 
@@ -259,18 +282,18 @@ Envoy Gateway v1.10.1 在 `gateway.envoyproxy.io/v1alpha1` 下装了**八个 CRD
 （文档里还列了一个 `EnvoyGateway`，那是控制面自己的配置资源，不是 CRD）。
 这八个这里全都有用例，每个都跑在真的 Envoy 上：
 
-| Kind | 干什么 | 用例 | 清单 | 默认是否生效 |
-|------|--------|------|------|--------------|
-| `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护、**SNI**（写死的名字 / 跟着 endpoint 的主机名走）、**指向 Service 的端点**（`type: KubernetesService`）、**后端的协议**（`appProtocols`） | T36、T37、T41、T42、T82、T99、T103、T104 | 36、37、41、42、99、103、104 | 否，要开 `enableBackend` |
-| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议、**路由方式**（ClusterIP 还是 Pod）、**上游协议**、**预连接**、**准入控制**、**按标签挂** | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79、T88、T89、T90、T91、T102 | 32、33、34、37、38、39、47、48、49、53、58、59、75、76、77、78、79、88、89、90、91、102 | 是 |
-| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化（转义斜杠、相邻斜杠）、下游 PROXY 协议、请求头处理、客户端证书头、**客户端侧超时**、连接数上限、`:scheme`、**按标签挂**（只能挂 Gateway/ListenerSet） | T51、T52、T73、T74、T83、T84、T85、T86、T87、T102 | 51、73、74、83、84、85、86、87、102 | 是 |
-| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua（含 filter context）、Wasm、extProc（含影子模式）、**按标签挂** | T44、T45、T46、T60、T68、T94、T95、T102 | 44、45、46、60、68、94、95、102 | 是（Lua 另需 `enableLua`） |
-| `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 66 | 否，要开 `enableEnvoyPatchPolicy` |
-| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）、**Lua 校验级别**（`lua.validationType`）、**优雅退出**（`shutdown`）、**合网关**（`mergeGateways`）、**合后端**（`mergeBackends`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81、T96、T97、T98 | 20、21、76、80、81、96、97、98 | 是 |
-| `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径、**改写 Host**、**按优先级做故障转移**、**按 cookie 匹配** | T30、T54、T55、T61、T62、T63、T65、T92、T93、T110 | 30、54、55、61、62、63、65、92、93、110 | 是 |
-| `SecurityPolicy` | 认证与授权：basicAuth、CORS（**凭据、暴露的头、来源正则**）、外部认证（**服务没了怎么办**）、API key、JWT、授权规则、CSRF 防护、**按标签挂**、**和父策略合并**（`mergeType`） | T28、T29、T40、T69、T70、T71、T72、T100、T101、T102、T105 | 28、29、40、69、70、71、72、100、101、102、105 | 是 |
+| Kind | 干什么 | 用例 | 默认是否生效 |
+|------|--------|------|--------------|
+| `Backend` | 把后端从 `backendRefs` 里拿出来单独描述：动态解析地址、CA 校验、mTLS、故障转移、回环地址防护、**SNI**（写死的名字 / 跟着 endpoint 的主机名走）、**指向 Service 的端点**（`type: KubernetesService`）、**后端的协议**（`appProtocols`） | T36、T37、T41、T42、T82、T99、T103、T104 | 否，要开 `enableBackend` |
+| `BackendTrafficPolicy` | 后端侧策略：超时、重试（每次尝试的时限、触发条件）、一致性哈希、健康检查（主动/被动）、限流（本地/全局）、熔断阈值、故障注入、压缩、限带宽、请求缓冲、PROXY 协议、**路由方式**（ClusterIP 还是 Pod）、**上游协议**、**预连接**、**准入控制**、**按标签挂** | T32、T33、T34、T37、T38、T39、T47、T48、T49、T53、T58、T59、T75、T76、T77、T78、T79、T88、T89、T90、T91、T102 | 是 |
+| `ClientTrafficPolicy` | 连接侧策略：还原真实客户端 IP、路径规范化（转义斜杠、相邻斜杠）、下游 PROXY 协议、请求头处理、客户端证书头、**客户端侧超时**、连接数上限、`:scheme`、**按标签挂**（只能挂 Gateway/ListenerSet） | T51、T52、T73、T74、T83、T84、T85、T86、T87、T102 | 是 |
+| `EnvoyExtensionPolicy` | 把扩展装进数据面：Lua（含 filter context）、Wasm、extProc（含影子模式）、**按标签挂** | T44、T45、T46、T60、T68、T94、T95、T102 | 是（Lua 另需 `enableLua`） |
+| `EnvoyPatchPolicy` | 逃生舱：直接对生成的 xDS 打 JSON Patch | T66 | 否，要开 `enableEnvoyPatchPolicy` |
+| `EnvoyProxy` | 数据面基础设施与可观测性：Service 类型、副本数、工作线程数（`concurrency`）、访问日志格式、Prometheus 指标；外加**过滤器顺序**（`filterOrder`）、**Lua 校验级别**（`lua.validationType`）、**优雅退出**（`shutdown`）、**合网关**（`mergeGateways`）、**合后端**（`mergeBackends`） | T03、T04、T05、T16、T17、T18、T26、T76、T80、T81、T96、T97、T98 | 是 |
+| `HTTPRouteFilter` | 标准 API 装不下的过滤器：直接应答、gRPC 转码、注入凭据、正则改路径、**改写 Host**、**按优先级做故障转移**、**按 cookie 匹配** | T30、T54、T55、T61、T62、T63、T65、T92、T93、T110 | 是 |
+| `SecurityPolicy` | 认证与授权：basicAuth、CORS（**凭据、暴露的头、来源正则**）、外部认证（**服务没了怎么办**）、API key、JWT、授权规则、CSRF 防护、**按标签挂**、**和父策略合并**（`mergeType`） | T28、T29、T40、T69、T70、T71、T72、T100、T101、T102、T105 | 是 |
 
-"清单"列是 `tests/e2e/gateway/manifests/` 下的文件名前缀。
+每条用例的对象由哪个清单文件部署，见 [manifests.md](manifests.md) 的「按用例查」那张表。
 
 `config.envoyGateway.extensionApis` 下一共六个开关（v1.10.1）：
 

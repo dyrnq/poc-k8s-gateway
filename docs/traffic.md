@@ -2,7 +2,21 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T59、T112、T114–T115、T119、T121、T123
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`34-backendtrafficpolicy-consistent-hash.yaml`](../tests/e2e/gateway/manifests/34-backendtrafficpolicy-consistent-hash.yaml) | T34 |
+| [`38-consistent-hash-cookie.yaml`](../tests/e2e/gateway/manifests/38-consistent-hash-cookie.yaml) | T38 |
+| [`56-request-mirror.yaml`](../tests/e2e/gateway/manifests/56-request-mirror.yaml) | T56 |
+| [`57-session-persistence.yaml`](../tests/e2e/gateway/manifests/57-session-persistence.yaml) | T57 |
+| [`59-compression.yaml`](../tests/e2e/gateway/manifests/59-compression.yaml) | T59 |
+| [`112-canary-routing.yaml`](../tests/e2e/gateway/manifests/112-canary-routing.yaml) | T112 |
+| [`114-weight-boundaries.yaml`](../tests/e2e/gateway/manifests/114-weight-boundaries.yaml) | T114 |
+| [`115-preserve-route-order.yaml`](../tests/e2e/gateway/manifests/115-preserve-route-order.yaml) | T115 |
+| [`119-backendtrafficpolicy-upstream-params.yaml`](../tests/e2e/gateway/manifests/119-backendtrafficpolicy-upstream-params.yaml) | T119 |
+| [`121-backendtrafficpolicy-load-balancer.yaml`](../tests/e2e/gateway/manifests/121-backendtrafficpolicy-load-balancer.yaml) | T121 |
+| [`123-response-compression-algorithms.yaml`](../tests/e2e/gateway/manifests/123-response-compression-algorithms.yaml) | T123 |
 
 ---
 

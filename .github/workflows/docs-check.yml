@@ -1,0 +1,54 @@
+name: Docs check
+
+# Offline checks for the documentation: the cross references between the
+# docs and the manifests, and the rest of the unit tests that do not
+# need a cluster.
+#
+# The main pipeline (envoy-gateway-poc.yml) deliberately does not watch
+# docs/ and README.md: it exercises the manifests and the scripts, so a
+# documentation-only commit has nothing to prove there and would burn a
+# k3s cluster for nothing. But the docs DO carry machine-checkable
+# claims now — which manifest deploys which case, which doc explains
+# which case — and those claims are kept honest by a unit test that
+# lives in tests/unit/. Without this workflow that test would only run
+# when somebody happens to touch tests/, which is not a plan.
+#
+# No cluster, no Helm, no image builds: this job is seconds long.
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/docs-check.yml'
+      - 'README.md'
+      - 'docs/**'
+      - 'tests/**'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/docs-check.yml'
+      - 'README.md'
+      - 'docs/**'
+      - 'tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A group of its own: the main pipeline's group cancels an in-flight
+# e2e run, and a documentation push must not cancel that.
+concurrency:
+  group: docs-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-check:
+    name: Offline doc and unit checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run offline unit tests
+        run: bash tests/unit/run.sh

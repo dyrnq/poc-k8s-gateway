@@ -2,7 +2,19 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T75–T77、T113、T116、T122、T128
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`33-backendtrafficpolicy-retry.yaml`](../tests/e2e/gateway/manifests/33-backendtrafficpolicy-retry.yaml) | T33 |
+| [`37-failover.yaml`](../tests/e2e/gateway/manifests/37-failover.yaml) | T37 |
+| [`75-backendtrafficpolicy-passive-health-check.yaml`](../tests/e2e/gateway/manifests/75-backendtrafficpolicy-passive-health-check.yaml) | T75 |
+| [`76-backendtrafficpolicy-circuit-breaker-thresholds.yaml`](../tests/e2e/gateway/manifests/76-backendtrafficpolicy-circuit-breaker-thresholds.yaml) | T76 |
+| [`77-backendtrafficpolicy-retry-per-try.yaml`](../tests/e2e/gateway/manifests/77-backendtrafficpolicy-retry-per-try.yaml) | T77 |
+| [`113-active-health-check.yaml`](../tests/e2e/gateway/manifests/113-active-health-check.yaml) | T113 |
+| [`116-active-health-check-grpc.yaml`](../tests/e2e/gateway/manifests/116-active-health-check-grpc.yaml) | T116 |
+| [`122-health-check-protocol-and-connection.yaml`](../tests/e2e/gateway/manifests/122-health-check-protocol-and-connection.yaml) | T122 |
+| [`128-health-check-log.yaml`](../tests/e2e/gateway/manifests/128-health-check-log.yaml) | T128 |
 
 ---
 

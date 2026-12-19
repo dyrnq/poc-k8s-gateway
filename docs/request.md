@@ -2,7 +2,33 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T24、T52、T83–T95、T104、T119–T120
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`26-grpcroute.yaml`](../tests/e2e/gateway/manifests/26-grpcroute.yaml) | T24 |
+| [`30-httproutefilter-direct-response.yaml`](../tests/e2e/gateway/manifests/30-httproutefilter-direct-response.yaml) | T30 |
+| [`31-httproute-response-headers.yaml`](../tests/e2e/gateway/manifests/31-httproute-response-headers.yaml) | T31 |
+| [`39-response-override.yaml`](../tests/e2e/gateway/manifests/39-response-override.yaml) | T39 |
+| [`51-client-traffic-policy.yaml`](../tests/e2e/gateway/manifests/51-client-traffic-policy.yaml) | T52 |
+| [`54-grpc-json-transcoder.yaml`](../tests/e2e/gateway/manifests/54-grpc-json-transcoder.yaml) | T54 |
+| [`55-credential-injection.yaml`](../tests/e2e/gateway/manifests/55-credential-injection.yaml) | T55 |
+| [`83-client-traffic-policy-timeout.yaml`](../tests/e2e/gateway/manifests/83-client-traffic-policy-timeout.yaml) | T83 |
+| [`84-client-traffic-policy-connection-limit.yaml`](../tests/e2e/gateway/manifests/84-client-traffic-policy-connection-limit.yaml) | T84 |
+| [`85-client-traffic-policy-merge-slashes.yaml`](../tests/e2e/gateway/manifests/85-client-traffic-policy-merge-slashes.yaml) | T85 |
+| [`86-client-traffic-policy-scheme.yaml`](../tests/e2e/gateway/manifests/86-client-traffic-policy-scheme.yaml) | T86 |
+| [`87-client-traffic-policy-xfcc.yaml`](../tests/e2e/gateway/manifests/87-client-traffic-policy-xfcc.yaml) | T87 |
+| [`88-backendtrafficpolicy-routing-type.yaml`](../tests/e2e/gateway/manifests/88-backendtrafficpolicy-routing-type.yaml) | T88 |
+| [`89-backendtrafficpolicy-use-client-protocol.yaml`](../tests/e2e/gateway/manifests/89-backendtrafficpolicy-use-client-protocol.yaml) | T89 |
+| [`90-backendtrafficpolicy-preconnect.yaml`](../tests/e2e/gateway/manifests/90-backendtrafficpolicy-preconnect.yaml) | T90 |
+| [`91-backendtrafficpolicy-admission-control.yaml`](../tests/e2e/gateway/manifests/91-backendtrafficpolicy-admission-control.yaml) | T91 |
+| [`92-httproutefilter-rewrite-hostname.yaml`](../tests/e2e/gateway/manifests/92-httproutefilter-rewrite-hostname.yaml) | T92 |
+| [`93-httproutefilter-backend-priority.yaml`](../tests/e2e/gateway/manifests/93-httproutefilter-backend-priority.yaml) | T93 |
+| [`94-envoyextensionpolicy-lua-filter-context.yaml`](../tests/e2e/gateway/manifests/94-envoyextensionpolicy-lua-filter-context.yaml) | T94 |
+| [`95-envoyextensionpolicy-extproc-shadow.yaml`](../tests/e2e/gateway/manifests/95-envoyextensionpolicy-extproc-shadow.yaml) | T95 |
+| [`104-backend-app-protocols.yaml`](../tests/e2e/gateway/manifests/104-backend-app-protocols.yaml) | T104 |
+| [`119-backendtrafficpolicy-upstream-params.yaml`](../tests/e2e/gateway/manifests/119-backendtrafficpolicy-upstream-params.yaml) | T119 |
+| [`120-clienttrafficpolicy-header-mutations.yaml`](../tests/e2e/gateway/manifests/120-clienttrafficpolicy-header-mutations.yaml) | T120 |
 
 ---
 

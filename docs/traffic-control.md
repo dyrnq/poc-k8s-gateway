@@ -2,7 +2,22 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T47–T49、T75–T77、T79–T80、T130
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`47-rate-limit.yaml`](../tests/e2e/gateway/manifests/47-rate-limit.yaml) | T47 |
+| [`48-circuit-breaker.yaml`](../tests/e2e/gateway/manifests/48-circuit-breaker.yaml) | T48 |
+| [`49-fault-injection.yaml`](../tests/e2e/gateway/manifests/49-fault-injection.yaml) | T49 |
+| [`58-bandwidth-limit.yaml`](../tests/e2e/gateway/manifests/58-bandwidth-limit.yaml) | T58 |
+| [`75-backendtrafficpolicy-passive-health-check.yaml`](../tests/e2e/gateway/manifests/75-backendtrafficpolicy-passive-health-check.yaml) | T75 |
+| [`76-backendtrafficpolicy-circuit-breaker-thresholds.yaml`](../tests/e2e/gateway/manifests/76-backendtrafficpolicy-circuit-breaker-thresholds.yaml) | T76 |
+| [`77-backendtrafficpolicy-retry-per-try.yaml`](../tests/e2e/gateway/manifests/77-backendtrafficpolicy-retry-per-try.yaml) | T77 |
+| [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | T78 |
+| [`79-backendtrafficpolicy-request-buffer.yaml`](../tests/e2e/gateway/manifests/79-backendtrafficpolicy-request-buffer.yaml) | T79 |
+| [`80-envoyproxy-filter-order.yaml`](../tests/e2e/gateway/manifests/80-envoyproxy-filter-order.yaml) | T80 |
+| [`81-envoyproxy-lua-validation.yaml`](../tests/e2e/gateway/manifests/81-envoyproxy-lua-validation.yaml) | T81 |
+| [`130-overload-manager-defaults.yaml`](../tests/e2e/gateway/manifests/130-overload-manager-defaults.yaml) | T130 |
 
 ---
 

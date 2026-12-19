@@ -2,7 +2,17 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T17、T28、T55、T69–T70、T78
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`21-envoyproxy.yaml`](../tests/e2e/gateway/manifests/21-envoyproxy.yaml) | T17、T18 |
+| [`22-gateway.yaml`](../tests/e2e/gateway/manifests/22-gateway.yaml) | T16 |
+| [`28-securitypolicy-basic-auth.yaml`](../tests/e2e/gateway/manifests/28-securitypolicy-basic-auth.yaml) | T28 |
+| [`55-credential-injection.yaml`](../tests/e2e/gateway/manifests/55-credential-injection.yaml) | T55 |
+| [`69-api-key-auth.yaml`](../tests/e2e/gateway/manifests/69-api-key-auth.yaml) | T69 |
+| [`70-jwt-auth.yaml`](../tests/e2e/gateway/manifests/70-jwt-auth.yaml) | T70 |
+| [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | T78 |
 
 ---
 

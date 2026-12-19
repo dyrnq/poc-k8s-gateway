@@ -2,7 +2,21 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-覆盖的用例：T71、T117–T118、T124–T127
+这一页讲的用例，以及每个用例的对象由哪个清单文件部署（全量对照见 [manifests.md](manifests.md)）：
+
+| 清单 | 用例 |
+|---|---|
+| [`22-gateway.yaml`](../tests/e2e/gateway/manifests/22-gateway.yaml) | T15 |
+| [`27-tlsroute.yaml`](../tests/e2e/gateway/manifests/27-tlsroute.yaml) | T25 |
+| [`43-client-cert-frontend.yaml`](../tests/e2e/gateway/manifests/43-client-cert-frontend.yaml) | T43 |
+| [`51-client-traffic-policy.yaml`](../tests/e2e/gateway/manifests/51-client-traffic-policy.yaml) | T51 |
+| [`71-securitypolicy-authorization.yaml`](../tests/e2e/gateway/manifests/71-securitypolicy-authorization.yaml) | T71 |
+| [`117-udproute-securitypolicy.yaml`](../tests/e2e/gateway/manifests/117-udproute-securitypolicy.yaml) | T117 |
+| [`118-securitypolicy-client-cidr.yaml`](../tests/e2e/gateway/manifests/118-securitypolicy-client-cidr.yaml) | T118 |
+| [`124-clienttrafficpolicy-tls.yaml`](../tests/e2e/gateway/manifests/124-clienttrafficpolicy-tls.yaml) | T124 |
+| [`125-tcp-tls-termination.yaml`](../tests/e2e/gateway/manifests/125-tcp-tls-termination.yaml) | T125 |
+| [`126-http-connect-tunnel.yaml`](../tests/e2e/gateway/manifests/126-http-connect-tunnel.yaml) | T126 |
+| [`127-grpc-timeouts.yaml`](../tests/e2e/gateway/manifests/127-grpc-timeouts.yaml) | T127 |
 
 ---
 
