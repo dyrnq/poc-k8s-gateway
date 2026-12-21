@@ -20,6 +20,12 @@
 # The rule only counts the requests that carry the tenant header, so
 # the case can also show that a request which does not match the
 # selector is not limited at all.
+#
+# The second rule of this file is the same global rate limit, but the
+# selector is a header with the type **Distinct**: the value of the
+# header is not compared with anything, it *is* the name of the
+# bucket. Every user gets a budget of his own, and the budgets live
+# in Redis, so they are shared between the replicas (T131).
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -161,4 +167,56 @@ spec:
             unit: Minute
           # Emit X-RateLimit-* headers, so the response says how much
           # of the budget is left.
+          xRateLimitHeaders: DraftVersion03
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-global-ratelimit-per-user
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-global
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /per-user-ratelimit
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-global-ratelimit-per-user
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-global-ratelimit-per-user
+  rateLimit:
+    global:
+      rules:
+        - clientSelectors:
+            - headers:
+                - name: x-poc-user
+                  # Distinct: the value of the header is not compared
+                  # with a fixed one, it *is* the name of the bucket.
+                  # Every user gets a bucket of his own — and the
+                  # buckets live in Redis, so they are shared between
+                  # the replicas.
+                  type: Distinct
+          limit:
+            # Two requests per hour, per user. The window is an hour
+            # (and not a minute like the rule above): the counter of
+            # the global rate limit is a *fixed window* — it is reset
+            # when the window turns over, so a window that is as short
+            # as the case is long would let the bucket refill in the
+            # middle of it.
+            requests: 2
+            unit: Hour
           xRateLimitHeaders: DraftVersion03

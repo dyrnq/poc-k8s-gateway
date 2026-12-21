@@ -2,7 +2,7 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-130 条用例的对象各由哪个清单文件部署，这一页是全仓库的对照表。**按用例查**那张表是
+131 条用例的对象各由哪个清单文件部署，这一页是全仓库的对照表。**按用例查**那张表是
 唯一的真源；[README 的验证矩阵](../README.md#验证矩阵)和各文档文件开头的落点表都是
 从它核对出来的，有一条离线单测守着（`tests/unit/test_doc_crossrefs.sh`）。
 
@@ -38,7 +38,7 @@
 
 ## 按用例查
 
-真源表。130 行，一行一条用例。
+真源表。131 行，一行一条用例。
 
 | 用例 | 主清单 | 其它清单 | 用例函数 | 文档 |
 |---|---|---|---|---|
@@ -172,6 +172,7 @@
 | T128 | [`128-health-check-log.yaml`](../tests/e2e/gateway/manifests/128-health-check-log.yaml) | — | `case_health_check_log` | [health.md](health.md) |
 | T129 | [`129-gateway-api-metadata.yaml`](../tests/e2e/gateway/manifests/129-gateway-api-metadata.yaml) | `10-backends.yaml` | `case_gateway_api_metadata` | [gateway.md](gateway.md) |
 | T130 | [`130-overload-manager-defaults.yaml`](../tests/e2e/gateway/manifests/130-overload-manager-defaults.yaml) | `10-backends.yaml` | `case_overload_manager_defaults` | [traffic-control.md](traffic-control.md) |
+| T131 | [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | `10-backends.yaml` | `case_global_rate_limit_per_user` | [traffic-control.md](traffic-control.md) |
 
 ## 按清单查
 
@@ -180,7 +181,7 @@
 | 清单文件 | 主清单的用例 | 被当依赖的用例数 | 文档 |
 |---|---|---|---|
 | [`00-namespace.yaml`](../tests/e2e/gateway/manifests/00-namespace.yaml) | — | 2 | — |
-| [`10-backends.yaml`](../tests/e2e/gateway/manifests/10-backends.yaml) | — | 56 | — |
+| [`10-backends.yaml`](../tests/e2e/gateway/manifests/10-backends.yaml) | — | 57 | — |
 | [`11-tcp-backend.yaml`](../tests/e2e/gateway/manifests/11-tcp-backend.yaml) | — | 3 | — |
 | [`12-grpc-backend.yaml`](../tests/e2e/gateway/manifests/12-grpc-backend.yaml) | — | 2 | — |
 | [`13-tls-backend.yaml`](../tests/e2e/gateway/manifests/13-tls-backend.yaml) | — | 4 | — |
@@ -242,7 +243,7 @@
 | [`75-backendtrafficpolicy-passive-health-check.yaml`](../tests/e2e/gateway/manifests/75-backendtrafficpolicy-passive-health-check.yaml) | T75 | 1 | [health.md](health.md)、[traffic-control.md](traffic-control.md) |
 | [`76-backendtrafficpolicy-circuit-breaker-thresholds.yaml`](../tests/e2e/gateway/manifests/76-backendtrafficpolicy-circuit-breaker-thresholds.yaml) | T76 | 0 | [health.md](health.md)、[traffic-control.md](traffic-control.md) |
 | [`77-backendtrafficpolicy-retry-per-try.yaml`](../tests/e2e/gateway/manifests/77-backendtrafficpolicy-retry-per-try.yaml) | T77 | 0 | [health.md](health.md)、[traffic-control.md](traffic-control.md) |
-| [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | T78 | 0 | [traffic-control.md](traffic-control.md)、[operations.md](operations.md) |
+| [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | T78、T131 | 0 | [traffic-control.md](traffic-control.md)、[operations.md](operations.md) |
 | [`79-backendtrafficpolicy-request-buffer.yaml`](../tests/e2e/gateway/manifests/79-backendtrafficpolicy-request-buffer.yaml) | T79 | 0 | [traffic-control.md](traffic-control.md) |
 | [`80-envoyproxy-filter-order.yaml`](../tests/e2e/gateway/manifests/80-envoyproxy-filter-order.yaml) | T80 | 0 | [traffic-control.md](traffic-control.md) |
 | [`81-envoyproxy-lua-validation.yaml`](../tests/e2e/gateway/manifests/81-envoyproxy-lua-validation.yaml) | T81 | 0 | [extensions.md](extensions.md)、[traffic-control.md](traffic-control.md) |

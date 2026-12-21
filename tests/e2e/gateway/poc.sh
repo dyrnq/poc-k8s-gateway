@@ -1987,6 +1987,7 @@ setup() {
     wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_GLOBAL_GATEWAY}" 300 || return 1
     wait_for_envoy_proxy_ready "${POC_GLOBAL_GATEWAY}" 300 || return 1
     wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-global-ratelimit" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "eg-poc-global-ratelimit-per-user" 180 || return 1
 
     # The rate limit service of Envoy Gateway started with the control
     # plane, before the Redis of this POC existed — it is ready now.
@@ -8445,6 +8446,141 @@ case_global_rate_limit() {
     echo "the budget was spent on one replica and refused on the other one"
 }
 
+# The global rate limit per user: one bucket per distinct value of the
+# user header.
+#
+# The selector of the rule is a header with the type Distinct: the
+# value of the header is not compared with a fixed one, it *is* the
+# name of the bucket. Every user gets a budget of his own — and the
+# budgets live in Redis, so they are shared between the replicas.
+#
+# That is the third axis of the rate limit of Envoy Gateway: where the
+# bucket lives (local: in the memory of the proxy, global: in Redis)
+# and how coarse it is (one bucket for the whole rule, or one bucket
+# per value of a selector). T47 is local and coarse, T78 is global and
+# coarse, this one is global and fine.
+#
+# The case spends the budget of one user on one replica, asks the
+# other replica about the same user (it has to be refused — the bucket
+# is shared), and then asks about a second user (it has to be served:
+# the budget of the first user is not his).
+case_global_rate_limit_per_user() {
+    local ns pods pod_a pod_b port_a port_b headers code i
+    local -a pod_list
+
+    ns="$(envoy_proxy_namespace "${POC_GLOBAL_GATEWAY}")" || {
+        echo "no envoy pods found"; return 1; }
+    pods="$(kubectl -n "$ns" get pods \
+        -l "gateway.envoyproxy.io/owning-gateway-name=${POC_GLOBAL_GATEWAY}" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)"
+    read -r -a pod_list <<<"${pods}"
+    if [ "${#pod_list[@]}" -lt 2 ]; then
+        echo "the global rate limit needs two replicas, got ${#pod_list[@]}"
+        return 1
+    fi
+    pod_a="${pod_list[0]}"
+    pod_b="${pod_list[1]}"
+
+    # Both port-forwards are open at the same time: the requests have
+    # to follow each other closely, or the bucket could refill in
+    # between.
+    port_a="$(replica_forward_start "${POC_GLOBAL_GATEWAY}" "${pod_a}" "${POC_GLOBAL_PORT}")" || {
+        replica_forward_stop; return 1; }
+    port_b="$(replica_forward_start "${POC_GLOBAL_GATEWAY}" "${pod_b}" "${POC_GLOBAL_PORT}")" || {
+        replica_forward_stop; return 1; }
+
+    # The budget of the user is two requests: both of them go to the
+    # first replica.
+    for i in 1 2; do
+        headers="$(replica_request "${port_a}" "/per-user-ratelimit" "x-poc-user: alice")"
+        code="${headers##*$'\n'}"
+        echo "alice, replica ${pod_a}, request ${i}: ${code}"
+        if [ "${code}" != "200" ]; then
+            echo "expected 200, got ${code}"
+            echo "${headers}"
+            replica_forward_stop
+            return 1
+        fi
+    done
+
+    # The second replica has an empty counter of its own — but the
+    # bucket of the user is in Redis and it is spent, so the request
+    # has to be refused.
+    headers="$(replica_request "${port_b}" "/per-user-ratelimit" "x-poc-user: alice")"
+    code="${headers##*$'\n'}"
+    echo "alice, replica ${pod_b}: ${code}"
+    if [ "${code}" != "429" ]; then
+        echo "expected 429 — either the bucket of the user is not shared between the replicas or the rate limit service is not working"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+    if ! grep -qiE "^x-ratelimit-remaining: 0([^0-9]|$)" <<<"${headers}"; then
+        echo "the refusal does not report an exhausted budget"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+
+    # The bucket of alice is hers alone: the second user has a budget
+    # of his own, and the first request of it has to be served — even
+    # though the budget of alice is spent.
+    headers="$(replica_request "${port_b}" "/per-user-ratelimit" "x-poc-user: bob")"
+    code="${headers##*$'\n'}"
+    echo "bob, replica ${pod_b}: ${code}"
+    if [ "${code}" != "200" ]; then
+        echo "expected 200 — the budget of alice must not be the budget of bob"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+    # One of the two requests is left in the bucket of *bob* — not in
+    # the exhausted one of alice.
+    if ! grep -qiE "^x-ratelimit-remaining: 1([^0-9]|$)" <<<"${headers}"; then
+        echo "the served request does not report the remaining budget of the user"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+
+    # The bucket of bob is in Redis as well, so it is shared too: the
+    # second request of bob is the last one of his budget, and it is
+    # served — by the other replica. The third one has to be refused.
+    headers="$(replica_request "${port_a}" "/per-user-ratelimit" "x-poc-user: bob")"
+    code="${headers##*$'\n'}"
+    echo "bob, replica ${pod_a}, request 2: ${code}"
+    if [ "${code}" != "200" ]; then
+        echo "expected 200, got ${code}"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+    headers="$(replica_request "${port_a}" "/per-user-ratelimit" "x-poc-user: bob")"
+    code="${headers##*$'\n'}"
+    echo "bob, replica ${pod_a}, request 3: ${code}"
+    if [ "${code}" != "429" ]; then
+        echo "expected 429 — the budget of bob is not shared between the replicas"
+        echo "${headers}"
+        replica_forward_stop
+        return 1
+    fi
+
+    # A request without the user header has no bucket at all: the
+    # selector does not match it, so it is neither counted nor
+    # limited.
+    headers="$(replica_request "${port_a}" "/per-user-ratelimit")"
+    code="${headers##*$'\n'}"
+    echo "without the user header, replica ${pod_a}: ${code}"
+    if [ "${code}" != "200" ]; then
+        echo "expected 200 for a request that does not match the selector, got ${code}"
+        replica_forward_stop
+        return 1
+    fi
+
+    replica_forward_stop
+    echo "every user has a bucket of his own, and the buckets are shared between the replicas"
+}
+
 # How much of a request body the gateway may buffer.
 #
 # The limit is 1 KiB, the body of the case is 2 KiB. On the route with
@@ -13894,6 +14030,7 @@ validate() {
     run_case "T127 the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout)" case_grpc_timeouts
     run_case "T128 the health check log (a line per probe, a line per transition)" case_health_check_log
     run_case "T130 the defaults of the overload manager (the connections, the heap, the actions)" case_overload_manager_defaults
+    run_case "T131 the global rate limit per user (a Distinct header, one bucket per user)" case_global_rate_limit_per_user
 
     echo
     echo "=========================================="

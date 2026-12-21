@@ -11,9 +11,9 @@ README 是这个仓库的**目录**（每条用例证明了什么），这里是
 | [health.md](health.md) | 主动健康检查、GRPC 健康探针、探针的协议、健康检查日志、被动健康检查与熔断 | T33、T37、T75–T77、T113、T116、T122、T128 |
 | [protocols.md](protocols.md) | 前端 TLS、TCP 上的 TLS 终止、HTTP CONNECT 隧道、gRPC 的超时、UDP 的授权、IP 黑白名单 | T15、T25、T43、T51、T71、T117–T118、T124–T127 |
 | [extensions.md](extensions.md) | 认证与授权、CSRF、EnvoyExtensionPolicy、EnvoyPatchPolicy、外部 SDS、Lua 校验级别 | T28、T40、T44–T46、T60、T66–T67、T69–T72、T81、T94–T95 |
-| [traffic-control.md](traffic-control.md) | 限流与故障注入、全局限流、请求缓冲、过滤器顺序、Overload Manager | T47–T49、T58、T75–T81、T130 |
+| [traffic-control.md](traffic-control.md) | 限流与故障注入、全局限流、请求缓冲、过滤器顺序、Overload Manager | T47–T49、T58、T75–T81、T130–T131 |
 | [operations.md](operations.md) | 三种后端镜像、k3s ServiceLB、证书与凭据的运行时生成、访问日志与指标、版本固定 | T16–T18、T28、T55、T69–T70、T78 |
-| [pitfalls.md](pitfalls.md) | 写这个 POC 时真正踩到的坑（101 条） | 全部 |
+| [pitfalls.md](pitfalls.md) | 写这个 POC 时真正踩到的坑（103 条） | 全部 |
 | [manifests.md](manifests.md) | 文档 ↔ 清单文件的双向对照：每条用例的对象由哪个 yaml 部署 | 全部 |
 
 ## routing.md — 路由：拓扑、路径改写、L4 与 PROXY 协议
@@ -78,6 +78,7 @@ README 是这个仓库的**目录**（每条用例证明了什么），这里是
 
 - [流控：限流、熔断、故障注入](traffic-control.md#流控限流熔断故障注入)
 - [全局限流：预算得放在 Redis 里](traffic-control.md#全局限流预算得放在-redis-里)
+- [全局限流按用户分桶：头的值就是桶的名字](traffic-control.md#全局限流按用户分桶头的值就是桶的名字)
 - [请求缓冲：两种模式差在"缓不缓存 body"](traffic-control.md#请求缓冲两种模式差在缓不缓存-body)
 - [过滤器顺序：谁先跑，谁说了算](traffic-control.md#过滤器顺序谁先跑谁说了算)
 - [Overload Manager 的默认值：连接数、堆的监控和两个动作](traffic-control.md#overload-manager-的默认值连接数堆的监控和两个动作)
@@ -98,5 +99,5 @@ README 是这个仓库的**目录**（每条用例证明了什么），这里是
 ## manifests.md — 文档与清单文件的双向对照
 
 - [怎么读这一页](manifests.md#怎么读这一页) — 主清单是什么、那 5 条例外、共用的基础设施
-- [按用例查](manifests.md#按用例查) — 真源表，130 行，一行一条用例
+- [按用例查](manifests.md#按用例查) — 真源表，131 行，一行一条用例
 - [按清单查](manifests.md#按清单查) — 反向表，113 行，一行一个清单文件

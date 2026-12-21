@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 130 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 131 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -86,7 +86,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 130 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 131 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -99,7 +99,7 @@ gh workflow run envoy-gateway-poc.yml -f eg_version=v1.10.1
 ### Gateway API conformance
 
 **这一段还没进仓库** —— `.github/workflows/` 里目前只有两条流水线：
-`envoy-gateway-poc.yml`（跑这个 POC 自己的 130 条断言）和 `docs-check.yml`（跑离线
+`envoy-gateway-poc.yml`（跑这个 POC 自己的 131 条断言）和 `docs-check.yml`（跑离线
 单测）。**没有**跑官方 conformance 套件的那条。
 
 官方 Gateway API 的 conformance 套件要 clone 外部仓库、自己建 Gateway / Route /
@@ -145,7 +145,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 
 ## 文档
 
-130 条用例的详细说明按主题拆在 [`docs/`](docs/README.md) 里：每个文件讲一个主题，
+131 条用例的详细说明按主题拆在 [`docs/`](docs/README.md) 里：每个文件讲一个主题，
 里面的每一节对应一条（或一组）用例。这一页只留两样东西——**矩阵**（每条用例证明了
 什么）和**怎么跑**。
 
@@ -304,6 +304,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T127 | the timeouts of a gRPC call (the request timeout, the maximum duration of a stream, the idle timeout) | [`127-grpc-timeouts.yaml`](tests/e2e/gateway/manifests/127-grpc-timeouts.yaml) | `BackendTrafficPolicy.spec.timeout.http` 的三个字段（**GRPCRoute 自己没有超时字段** —— 手册：*"the Gateway API GRPCRoute resource does not (yet) expose a native timeouts field"*）：**`requestTimeout`** 是**整个答复**的时限（**Envoy 默认 15 秒**，而且它盖的是"上游答复被处理完为止"，所以长流会被砍）；**`maxStreamDuration`** 是**整条流**从发出到读完（**只管流式的请求**，非流式不管；`0s` 是无限）；**`streamIdleTimeout`** 是**没动静**的时限（**流在动就不算空闲**）；一条 GRPCRoute **只能挂一条** BackendTrafficPolicy（多一条是 Conflicted）—— 所以三条路由三条策略；对照组（没有策略）**config_dump 里连超时都没有**（用的是 Envoy 的默认值）；被砍的那次调用客户端拿到 **200 + grpc-status 14**（UNAVAILABLE）—— gRPC 的答复把状态放在 **trailer** 里，所以那是个 **trailers-only** 的答复（HTTP 200），Envoy 自己那个 504 按 gRPC 的对照表就是 UNAVAILABLE；答复头已经到过的流被砍，是**流重置**（不是 408） |
 | T128 | the health check log (a line per probe, a line per transition) | [`128-health-check-log.yaml`](tests/e2e/gateway/manifests/128-health-check-log.yaml) | Envoy 能把**每一次探针的结果**写成日志（每个事件是**一行 JSON**，Envoy 的 `HealthCheckEvent` 消息的转储），Envoy Gateway 有**两个地方**能开这个日志：`EnvoyProxy.spec.telemetry.healthCheckLog`（**这个网关的所有 xRoute 集群**）和 `BackendTrafficPolicy.spec.healthCheck.active.healthCheckLog`（**一个集群**，并且**它赢** —— 手册：*"takes precedence over the EnvoyProxy.spec.telemetry.healthCheckLog for that specific cluster"*）。旋钮是**去哪儿**（`sinks`，默认 `/dev/stdout`，也就是**容器自己的日志**）和**记什么**（`matches`，四个值，**失败的和成功的必须各写一个**）。实测：**网关那条设置**（`Success` + `Failure`）是**一次探针一行**；**策略那条设置**（`FailureSeriesStart` + `HealthyTransition`）是**一次转折一行** —— 一串失败只记**第一行**，探针一直成功就**一行都不记**（除了主机被加进池子的那一次）。事件本身带探针类型、主机、集群名、时间戳和**恰好一种**事件 |
 | T130 | the defaults of the overload manager (the connections, the heap, the actions) | [`130-overload-manager-defaults.yaml`](tests/e2e/gateway/manifests/130-overload-manager-defaults.yaml) | Envoy Gateway 往**每一个**代理的 **bootstrap** 里写一个 **overload manager**（过载管理器）：它在进程撑不住之前先**卸掉一部分负载**。**没有字段能配它**（手册指向上游 issue #3604，说这些是**实现上的默认值**），所以这一条钉的是**默认值**：**连接数**（每个代理都有：`envoy.resource_monitors.global_downstream_max_connections`，**50000** 条活动的下游连接，**所有 listener 共用**；到了那个数 Envoy **不再接受新的连接**）；**堆**（**只有容器带内存限额的时候才有**：`envoy.resource_monitors.fixed_heap`，最大堆是限额的 **80%**）；**两个动作**（`shrink_heap` 在堆压力 **95%**、`stop_accepting_requests` 在 **98%** —— 后者让**每个新的** HTTP 请求拿到 **503** 和正文 `envoy overloaded`，**已经在跑的**请求和 TCP/UDP 不受影响）；**bypass 的两个 listener**（**就绪探针**和**指标**都写着 `bypass_overload_manager: true` —— **过载的代理照样报 ready**；数据面那个**没有**这个字段）。**没有内存限额是默认**：那个代理**既没有堆的监控，也没有堆的动作**，只有连接数那一条 |
+| T131 | global rate limit per user (BackendTrafficPolicy) | [`78-backendtrafficpolicy-global-rate-limit.yaml`](tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | 全局限流**按用户分桶**：选择器是 `type: Distinct` 的请求头 —— 头的**值就是桶的名字**（不是拿它跟什么比），所以每个用户一份预算；预算在 Redis 里，**跨副本共享**。一个用户把预算花光（**429**）**不影响别人**：另一个用户照常 200，而且响应头里的 `x-ratelimit-remaining` 是**他自己**的余额 |
 
 「清单」列是这个用例的**对象**由哪个清单文件部署；共用的后端和基础设施清单（`10-backends.yaml` 之类）不在这一列里。全部 113 个清单文件的反向对照，以及每条用例的完整依赖，见 [docs/manifests.md](docs/manifests.md)。
 

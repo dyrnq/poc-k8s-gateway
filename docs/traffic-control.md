@@ -13,7 +13,7 @@
 | [`75-backendtrafficpolicy-passive-health-check.yaml`](../tests/e2e/gateway/manifests/75-backendtrafficpolicy-passive-health-check.yaml) | T75 |
 | [`76-backendtrafficpolicy-circuit-breaker-thresholds.yaml`](../tests/e2e/gateway/manifests/76-backendtrafficpolicy-circuit-breaker-thresholds.yaml) | T76 |
 | [`77-backendtrafficpolicy-retry-per-try.yaml`](../tests/e2e/gateway/manifests/77-backendtrafficpolicy-retry-per-try.yaml) | T77 |
-| [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | T78 |
+| [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | T78、T131 |
 | [`79-backendtrafficpolicy-request-buffer.yaml`](../tests/e2e/gateway/manifests/79-backendtrafficpolicy-request-buffer.yaml) | T79 |
 | [`80-envoyproxy-filter-order.yaml`](../tests/e2e/gateway/manifests/80-envoyproxy-filter-order.yaml) | T80 |
 | [`81-envoyproxy-lua-validation.yaml`](../tests/e2e/gateway/manifests/81-envoyproxy-lua-validation.yaml) | T81 |
@@ -34,6 +34,7 @@
 | T76 | `circuitBreaker.maxConnections` / `maxPendingRequests` | `limit_conn`（nginx 只会拒绝，没有"排一个队"这一档） |
 | T77 | `retry.perRetry.timeout` / `retryOn.triggers` | 部分对标 `proxy_next_upstream`（但 nginx 的重试条件只有连接错误和超时，没有"409 也重试"） |
 | T78 | `rateLimit.type: Global` | 没有 —— nginx 的 `limit_req` 是每个 worker 各算各的，跨实例共享得自己接 njs/lua 共享字典 |
+| T131 | `rateLimit.global.rules[].clientSelectors[].headers[].type: Distinct` | 部分对标 `limit_req_zone`（nginx 按 `$binary_remote_addr` 之类的 key 分桶，EG 得显式说"按这个头的值分桶"；而且 nginx 的桶也是每个 worker 一份） |
 | T79 | `requestBuffer.limit` / `mode` | 部分对标 `client_max_body_size`（但 nginx 是直接拒；EG 的 `LimitOnly` 只是把缓冲上限抬高，body 照样流过去） |
 | T80 | `filterOrder` | 没有 —— nginx 的模块顺序（`ngx_http_*_module`）编译时就定死了 |
 | T81 | `lua.validationType` | 没有 —— nginx 的 Lua 模块要靠 LuaJIT 挂在 nginx 里，没有"控制面先验一遍"这一层 |
@@ -89,6 +90,46 @@ manifest 装的话得改 ConfigMap `envoy-gateway-config` 再重启控制面。�
 （这个 Gateway 带自己的 EnvoyProxy，**两个副本** —— 一个副本没有"共享"可
 说。Service 会把请求随机摊到两个副本上，所以用例是直接 port-forward 到
 某一个副本上去问的。规则的预算按"分钟"算，桶不会在用例跑到一半时补满。）
+
+## 全局限流按用户分桶：头的值就是桶的名字
+
+T78 那条规则的选择器是 `x-poc-tenant: poc` —— 头的值跟配置里写的那个值
+**比**，只有匹配的请求才进这个桶，**整个规则一个桶**。选择器换成
+`type: Distinct`，语义就变了：
+
+```yaml
+clientSelectors:
+  - headers:
+      - name: x-poc-user
+        type: Distinct
+```
+
+`Distinct` **不是**拿头的值去比什么 —— 头的**值本身就是桶的名字**。带
+`x-poc-user: alice` 的请求落到 alice 那个桶里，带 `bob` 的落到 bob 那个桶里。
+每个用户一份预算，而预算在 Redis 里，所以**跨副本共享**（跟 T78 一样），
+只是**用户之间不共享**。
+
+用例问的是这四件事：
+
+- alice 在**一个**副本上把预算（2 次/小时）花光，另一个副本再问她 →
+  **429**（桶在 Redis 里，跨副本是一份）；
+- 然后问 bob → **200**，而且响应头里 `x-ratelimit-remaining: 1` —— 那是
+  **bob 自己**的余额，不是 alice 那个已经见底的桶；
+- bob 的第三次请求（换个副本）→ **429**，bob 的桶也是共享的；
+- 不带那个头的请求 → **200**：选择器匹配不上它，它**不进任何桶**，既不被
+  计数也不被限，也不占任何人的预算。
+
+（这条规则的窗口是**一小时**，不是 T78 那个一分钟：全局限流的计数器是
+**固定窗口**（Redis 里 `INCRBY` + `EXPIRE`），窗口一转就归零 —— 窗口比用例
+还短的话，桶会在用例跑到一半的时候自己满格。Envoy 的**本地**限流是令牌桶，
+没有这个问题。）
+
+（**本地**限流也支持 `Distinct`，但是另一回事：桶在**每个代理自己的内存**里
+（每条规则一个上限一万条的 LRU 缓存），所以**每个副本一份**、代理重启就满格。
+同一个选择器，两条路径的语义不一样 —— 要跨副本共享，还是得用全局限流。）
+
+（手册里的例子还用了 `invert: true`，做出"除了管理员之外都限"的效果 —— 这条
+用例没有测它。）
 
 ## 请求缓冲：两种模式差在"缓不缓存 body"
 
