@@ -533,6 +533,21 @@
     那条规则是 `!has(self.http3) || !has(self.useClientProtocol) ||
     !self.useClientProtocol` —— `http3: {}`（**空的**）跟 `http3: {mode: Always}`
     **一样**算数。想"避开"这条规则，唯一的办法是**整个字段不写**。
+110. **被盖掉的那份策略一声不吭**。路由上写了标准通道的 `filters[].type: CORS`
+    **又**挂了 SecurityPolicy 的 `cors`，赢的是**路由级那份**（不是合并，是**整个
+    替换**）—— 而那份 SecurityPolicy 的状态还是 `Accepted=True`，**一条 `Warning`
+    都没有**。控制面**不提**自己被盖掉了：想知道自己被盖掉，只能去数据面看那条
+    路由的 `typed_per_filter_config["envoy.filters.http.cors"]` 里装的是谁的配置。
+    所以用例里**必须有一条对照组**（只有策略、没有路由级过滤器的那条路由）——
+    没有它，"策略被扔掉了"和"策略本来就是坏的"分不开。
+111. **两种 CORS 写法不是同一个 schema**。标准通道的 `filters[].type: CORS` 里，
+    `maxAge` 是**整数**（秒，最小 1，默认 5），SecurityPolicy 的 `cors.maxAge` 是
+    **时长**（`"222s"`）；反过来，`allowOriginRegexes` **只有策略有**，标准过滤器
+    里是**未知字段**（`strict decoding error: unknown field
+    "spec.rules[0].filters[0].cors.allowOriginRegexes"`）。两份配置**互相抄不过
+    去**：从策略抄到过滤器，`maxAge` 存不进去；从过滤器抄到策略，正则存不进去。
+    标准过滤器要"一批来源"用的是**通配**（`allowOrigins: ["http://*.foo.com"]`，
+    主机名里的 `*`），**不是正则**。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -676,3 +691,14 @@ manager**、**某个监控的某个字段**（连接数、堆）、**监控和�
 代理的**：连接数那个数**两个代理都一样**（50000），所以**读错代理也看不出来**。
 单测里还有**两份 config_dump**（一份带堆的监控和两个动作，一份不带），以及**不是
 config_dump 的东西** —— 解析助手不能因为输入不是 dump 就整个崩掉。
+
+T135 那条用例（标准 API 的 CORS 过滤器）的解析助手归
+`tests/unit/test_cors_helpers.sh` 管：**从响应头里取出某一个头的值**，以及
+**从 config_dump 里取出某一条路由的 CORS 设置**。
+读错了的话，"这条路由的 CORS 是路由级那份"和"这条路由的 CORS 是策略那份"读出来
+是一样的 —— 而那正是这一条要证明的差别；更要紧的是**头的名字是另一个头的开头**
+（`access-control-allow-origin` 和 `access-control-allow-origin-extra`）：匹配
+的时候**不带冒号**，就会把另一个头的值当成答案。单测里还有**CRLF 行尾**（curl
+打印响应头就是那样 —— 值末尾的 `\r` 不去掉，**每个**比较都会失败）、**同一个头
+出现两次**（取最后一个）、**没有那个头的应答**，以及**不是 config_dump 的东西**
+—— 解析助手不能因为输入不是 dump 就整个崩掉。

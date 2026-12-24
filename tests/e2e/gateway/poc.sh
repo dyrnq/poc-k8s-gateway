@@ -256,6 +256,20 @@ POC_HTTP3_OFF_NOTLS="${POC_HTTP3_OFF_NOTLS:-eg-poc-http3-off-notls}"
 POC_HTTP3_OFF_SKIP="${POC_HTTP3_OFF_SKIP:-eg-poc-http3-off-skip}"
 POC_HTTP3_OFF_H2C="${POC_HTTP3_OFF_H2C:-eg-poc-http3-off-h2c}"
 POC_HTTP3_OFF_H2C_SERVICE="${POC_HTTP3_OFF_H2C_SERVICE:-eg-poc-http3-off-h2c-service}"
+# The routes of the case where the CORS of the standard API meets the
+# CORS of a SecurityPolicy. The route with both of them and the
+# policy on it have different names; the control route and the policy
+# on it have the same one.
+POC_CORS_STANDARD_ROUTE="${POC_CORS_STANDARD_ROUTE:-eg-poc-cors-standard}"
+POC_CORS_BOTH_ROUTE="${POC_CORS_BOTH_ROUTE:-eg-poc-cors-both}"
+POC_CORS_BOTH_POLICY="${POC_CORS_BOTH_POLICY:-eg-poc-cors-both-policy}"
+POC_CORS_POLICY_ROUTE="${POC_CORS_POLICY_ROUTE:-eg-poc-cors-policy}"
+POC_CORS_POLICY="${POC_CORS_POLICY:-eg-poc-cors-policy}"
+# The origins of the two configurations. Every field of them is
+# different, so a header of the answer says which one the gateway
+# used.
+POC_CORS_STD_ORIGIN="${POC_CORS_STD_ORIGIN:-https://std.example.com}"
+POC_CORS_POLICY_ORIGIN="${POC_CORS_POLICY_ORIGIN:-https://policy.example.com}"
 # The names of the Envoy clusters of the timeout routes. Envoy Gateway
 # names a cluster after the route it belongs to:
 # "httproute/<namespace>/<route>/rule/<n>".
@@ -480,6 +494,22 @@ alt_svc_of() {
 # Usage: alt_svc_has_port <ports> <port>
 alt_svc_has_port() {
     printf '%s\n' "$1" | grep -qx -- "$2"
+}
+
+# The value of one header of a response.
+#
+# The headers of a response are the lines of a block of text, one per
+# line, and the name of the header is followed by a colon and the
+# value. The value is what is left after the colon — with the spaces
+# around it and the carriage return at the end of the line taken off.
+#
+# A response without the header has no value at all: the helper
+# answers with an empty string.
+#
+# Usage: header_value <response headers> <header name>
+header_value() {
+    printf '%s\n' "$1" | grep -i "^$2:" | tail -1 |
+        sed -E 's/^[^:]*:[[:space:]]*//; s/\r$//'
 }
 
 # The name of the alt-svc cache of a cluster.
@@ -5204,6 +5234,311 @@ case_cors_more() {
         return 1
     fi
     echo "the credentials, the exposed headers and the origin regular expression all took effect"
+}
+
+# The CORS settings of a route, as they are in the configuration of the
+# gateway: the `CorsPolicy` that the CORS filter of Envoy reads.
+#
+# The settings of a route hang on the route itself, under the name of
+# the filter: `typed_per_filter_config["envoy.filters.http.cors"]`. A
+# route without a CORS configuration has none of them — the helper
+# answers with an empty object.
+#
+# The name of a route in the configuration is
+# "httproute/<namespace>/<route>/rule/<n>/match/<n>/*", so the route is
+# looked for by the part of that name that is its own.
+#
+# Usage: route_cors_policy <config-dump> <route-name>
+route_cors_policy() {
+    printf '%s' "$1" | jq -c --arg r "$2" '
+        [ .configs[]? | select(.["@type"]? | test("RoutesConfigDump"))
+          | .dynamic_route_configs[]?.route_config.virtual_hosts[]?.routes[]?
+          | select((.name // "") | test("/" + $r + "/"))
+          | .typed_per_filter_config["envoy.filters.http.cors"] // empty ]
+        | .[0] // {}' 2>/dev/null || echo "{}"
+}
+
+# The CORS filter of the standard API, next to the CORS of a
+# SecurityPolicy.
+#
+# There are two ways to say "these origins may talk to this route":
+#
+#   * the filter of the Gateway API — `HTTPRoute.spec.rules[].filters[]`
+#     with `type: CORS`. That is the **standard** API: the filter is in
+#     the standard channel of the Gateway API CRDs since v1.5.0 (before
+#     that it was an experimental one).
+#   * the CORS of an Envoy Gateway **SecurityPolicy** — the extension.
+#
+# When both of them are on the same route, one of them has to win.
+# The manual does not say which, so the case measures it: the two
+# configurations differ in **every** field they set, so every header
+# of the answer says which one the gateway used.
+#
+# Three routes:
+#
+#   eg-poc-cors-standard  the standard filter alone
+#   eg-poc-cors-both      the standard filter AND a SecurityPolicy
+#   eg-poc-cors-policy    a SecurityPolicy alone — the control: the
+#                         policy works, so the route with both of them
+#                         is not the route where the policy is broken
+case_cors_standard() {
+    local url headers dump std_origin policy_origin refusal cors value
+
+    url="$(gateway_service_url)" || { echo "gateway service not found"; return 1; }
+    std_origin="${POC_CORS_STD_ORIGIN}"
+    policy_origin="${POC_CORS_POLICY_ORIGIN}"
+
+    # 1. the standard filter on its own: the preflight of an origin
+    #    from the list carries the origin, the methods, the request
+    #    headers, the exposed headers and the max age
+    headers="$(gw_response_headers "${url}/cors-standard" -X OPTIONS \
+        -H "Origin: ${std_origin}" \
+        -H "Access-Control-Request-Method: GET")"
+    if ! grep -qi '^HTTP/.* 200' <<<"$headers"; then
+        echo "expected 200 for the preflight, got: $(head -1 <<<"$headers")"
+        return 1
+    fi
+    if [ "$(header_value "${headers}" access-control-allow-origin)" != "${std_origin}" ]; then
+        echo "the preflight carries no Access-Control-Allow-Origin: ${std_origin}"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-allow-methods)"
+    if ! grep -qF "GET" <<<"${value}" || ! grep -qF "POST" <<<"${value}"; then
+        echo "the preflight does not allow the methods GET and POST, it allows '${value}'"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-allow-headers)"
+    if ! grep -qF "x-std-header" <<<"${value}"; then
+        echo "the preflight does not allow the request header x-std-header, it allows '${value}'"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-max-age)"
+    if [ "${value}" != "111" ]; then
+        echo "the preflight carries no Access-Control-Max-Age: 111, it carries '${value}'"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-expose-headers)"
+    if ! grep -qF "x-std-exposed" <<<"${value}"; then
+        echo "the preflight does not expose x-std-exposed, it exposes '${value}'"
+        return 1
+    fi
+
+    # 2. an origin that is not on the list gets no
+    #    Access-Control-Allow-Origin — that is the header the browser
+    #    looks at
+    headers="$(gw_response_headers "${url}/cors-standard" -X OPTIONS \
+        -H "Origin: ${policy_origin}" \
+        -H "Access-Control-Request-Method: GET")"
+    if grep -qi '^access-control-allow-origin:' <<<"$headers"; then
+        echo "the preflight of an origin that is not on the list carries an Access-Control-Allow-Origin"
+        return 1
+    fi
+
+    # 3. the route with the filter AND the policy: the answer is the
+    #    filter's, field by field
+    headers="$(gw_response_headers "${url}/cors-both" -X OPTIONS \
+        -H "Origin: ${std_origin}" \
+        -H "Access-Control-Request-Method: GET")"
+    if [ "$(header_value "${headers}" access-control-allow-origin)" != "${std_origin}" ]; then
+        echo "the preflight of the route with both carries no Access-Control-Allow-Origin: ${std_origin}"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-allow-methods)"
+    if ! grep -qF "GET" <<<"${value}" || grep -qF "PUT" <<<"${value}"; then
+        echo "the methods of the route with both are '${value}' — the method of the policy (PUT) is in there"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-allow-headers)"
+    if ! grep -qF "x-std-header" <<<"${value}" || grep -qF "x-policy-header" <<<"${value}"; then
+        echo "the request headers of the route with both are '${value}'"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-max-age)"
+    if [ "${value}" != "111" ]; then
+        echo "the max age of the route with both is '${value}', not the one of the filter (111)"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-expose-headers)"
+    if ! grep -qF "x-std-exposed" <<<"${value}" || grep -qF "x-policy-exposed" <<<"${value}"; then
+        echo "the exposed headers of the route with both are '${value}'"
+        return 1
+    fi
+
+    # 4. the origin of the policy is not allowed on that route: the
+    #    policy was not merged into the filter, it was dropped
+    headers="$(gw_response_headers "${url}/cors-both" -X OPTIONS \
+        -H "Origin: ${policy_origin}" \
+        -H "Access-Control-Request-Method: GET")"
+    if grep -qi '^access-control-allow-origin:' <<<"$headers"; then
+        echo "the origin of the policy is allowed on the route with both — the two of them were merged"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-max-age)"
+    if [ "${value}" = "222" ]; then
+        echo "the preflight of the route with both carries the max age of the policy (222)"
+        return 1
+    fi
+
+    # 5. the control: the policy on a route without the filter works
+    headers="$(gw_response_headers "${url}/cors-policy" -X OPTIONS \
+        -H "Origin: ${policy_origin}" \
+        -H "Access-Control-Request-Method: GET")"
+    if [ "$(header_value "${headers}" access-control-allow-origin)" != "${policy_origin}" ]; then
+        echo "the control carries no Access-Control-Allow-Origin: ${policy_origin}"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-allow-methods)"
+    if ! grep -qF "PUT" <<<"${value}"; then
+        echo "the control does not allow the method PUT, it allows '${value}'"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-allow-headers)"
+    if ! grep -qF "x-policy-header" <<<"${value}"; then
+        echo "the control does not allow the request header x-policy-header, it allows '${value}'"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-max-age)"
+    if [ "${value}" != "222" ]; then
+        echo "the control carries no Access-Control-Max-Age: 222, it carries '${value}'"
+        return 1
+    fi
+    value="$(header_value "${headers}" access-control-expose-headers)"
+    if ! grep -qF "x-policy-exposed" <<<"${value}"; then
+        echo "the control does not expose x-policy-exposed, it exposes '${value}'"
+        return 1
+    fi
+
+    # 6. the data plane: the route with both of them carries the
+    #    filter's CORS policy, and not one setting of the policy's
+    dump="$(envoy_admin_fetch "/config_dump" "${POC_GATEWAY}")" || {
+        echo "no config dump for the gateway ${POC_GATEWAY}"
+        return 1
+    }
+    cors="$(route_cors_policy "${dump}" "${POC_CORS_BOTH_ROUTE}")"
+    if [ -z "${cors}" ] || [ "${cors}" = "{}" ]; then
+        echo "the route with both carries no CORS policy in the configuration"
+        return 1
+    fi
+    if ! grep -qF "${std_origin}" <<<"${cors}"; then
+        echo "the CORS policy of the route with both does not name the origin of the filter"
+        return 1
+    fi
+    for value in '"GET"' 'x-std-header' 'x-std-exposed' '"111"'; do
+        if ! grep -qF "${value}" <<<"${cors}"; then
+            echo "the CORS policy of the route with both does not carry ${value}"
+            return 1
+        fi
+    done
+    for value in 'PUT' 'x-policy-header' 'x-policy-exposed' '"222"'; do
+        if grep -qF "${value}" <<<"${cors}"; then
+            echo "the CORS policy of the route with both carries ${value} — the policy was merged in"
+            return 1
+        fi
+    done
+
+    # 7. and the control carries the policy's CORS policy — the policy
+    #    does reach the data plane when it is on its own
+    cors="$(route_cors_policy "${dump}" "${POC_CORS_POLICY_ROUTE}")"
+    if ! grep -qF "${policy_origin}" <<<"${cors}"; then
+        echo "the CORS policy of the control does not name the origin of the policy"
+        return 1
+    fi
+    if ! grep -qF '"222"' <<<"${cors}"; then
+        echo "the CORS policy of the control does not carry the max age of the policy"
+        return 1
+    fi
+
+    # 8. the policy on the route with both is accepted, and says
+    #    nothing about having been ignored
+    if ! wait_for_policy_condition "${POC_CORS_BOTH_POLICY}" Accepted True 60; then
+        echo "the SecurityPolicy on the route with both is not accepted"
+        return 1
+    fi
+    if [ -n "$(security_policy_condition "${POC_CORS_BOTH_POLICY}" Warning status)" ]; then
+        echo "the SecurityPolicy on the route with both carries a warning: $(security_policy_condition "${POC_CORS_BOTH_POLICY}" Warning message)"
+        return 1
+    fi
+
+    # 9. the two schemas are not the same: the max age of the standard
+    #    filter is a number of seconds, not a duration
+    refusal="$(kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-cors-probe-maxage
+  namespace: ${POC_NAMESPACE}
+spec:
+  parentRefs:
+    - name: ${POC_GATEWAY}
+      namespace: ${POC_NAMESPACE}
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cors-probe-maxage
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+      filters:
+        - type: CORS
+          cors:
+            allowOrigins:
+              - ${std_origin}
+            maxAge: 111s
+EOF
+)"
+    if [ "$?" -eq 0 ]; then
+        echo "the API server accepted a max age of '111s' in the standard filter"
+        return 1
+    fi
+    echo "the API server refused the max age of a duration: ${refusal}"
+    if ! grep -q "must be of type integer" <<<"${refusal}"; then
+        echo "the API server refused the max age for another reason: ${refusal}"
+        return 1
+    fi
+
+    # 10. and the regular expression of the origins is not in the
+    #     standard filter at all — it is a field of the SecurityPolicy
+    refusal="$(kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-cors-probe-regex
+  namespace: ${POC_NAMESPACE}
+spec:
+  parentRefs:
+    - name: ${POC_GATEWAY}
+      namespace: ${POC_NAMESPACE}
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cors-probe-regex
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+      filters:
+        - type: CORS
+          cors:
+            allowOrigins:
+              - ${std_origin}
+            allowOriginRegexes:
+              - 'https://preview-[0-9]+\.example\.com'
+EOF
+)"
+    if [ "$?" -eq 0 ]; then
+        echo "the API server accepted a regular expression of origins in the standard filter"
+        return 1
+    fi
+    echo "the API server refused the regular expression of origins: ${refusal}"
+    if ! grep -q "allowOriginRegexes" <<<"${refusal}"; then
+        echo "the API server refused the regular expression for another reason: ${refusal}"
+        return 1
+    fi
+
+    echo "the filter of the standard API won over the CORS of the SecurityPolicy"
 }
 
 # What happens to a request when the external authorization service
@@ -14567,6 +14902,7 @@ validate() {
     run_case "T131 the global rate limit per user (a Distinct header, one bucket per user)" case_global_rate_limit_per_user
     run_case "T132 the HTTP/3 advertisement (the alt-svc header of the Gateway and the one of a backend)" case_http3_alt_svc
     run_case "T133 the ways the HTTP/3 towards a backend stays off (three warnings and two refusals)" case_http3_off
+    run_case "T135 the CORS filter of the standard API (and the CORS of a SecurityPolicy on the same route)" case_cors_standard
 
     echo
     echo "=========================================="

@@ -1,0 +1,168 @@
+# The CORS filter of the Gateway API, next to the CORS of a SecurityPolicy.
+#
+# There are two ways to say "these origins may talk to this route":
+#
+#   * the Gateway API's own filter — `HTTPRoute.spec.rules[].filters[]`
+#     with `type: CORS`. That is the **standard** API: the filter is in
+#     the standard channel of the Gateway API CRDs since v1.5.0 (before
+#     that it was an experimental one).
+#   * the CORS of an Envoy Gateway **SecurityPolicy** — the extension.
+#
+# This case asks which of the two wins when both are on the same route.
+#
+# Three routes, so that the answer is not a guess:
+#
+#   eg-poc-cors-standard  the standard filter alone
+#   eg-poc-cors-both      the standard filter AND a SecurityPolicy
+#   eg-poc-cors-policy    a SecurityPolicy alone — the control: the
+#                         policy works, so the route with both of them
+#                         is not the route where the policy is broken
+#
+# The two configurations are told apart by **every** field they set:
+# the origins, the methods, the request headers, the exposed headers
+# and the max age. A field that is only in one of them says which one
+# the gateway used.
+#
+# The two schemas are not the same either:
+#
+#   * `maxAge` is a **number of seconds** in the standard filter and a
+#     **duration** ("222s") in the SecurityPolicy;
+#   * `allowOriginRegexes` exists in the SecurityPolicy and **not** in
+#     the standard filter.
+---
+# The standard filter on its own.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-cors-standard
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cors-standard
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+      filters:
+        - type: CORS
+          cors:
+            allowOrigins:
+              - https://std.example.com
+            allowMethods:
+              - GET
+              - POST
+            allowHeaders:
+              - x-std-header
+            exposeHeaders:
+              - x-std-exposed
+            # Seconds, not a duration.
+            maxAge: 111
+---
+# The standard filter AND a SecurityPolicy on the same route.
+#
+# The filter allows https://std.example.com and the methods GET; the
+# policy allows https://policy.example.com and the method PUT. Every
+# field of the two of them is different.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-cors-both
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cors-both
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+      filters:
+        - type: CORS
+          cors:
+            allowOrigins:
+              - https://std.example.com
+            allowMethods:
+              - GET
+            allowHeaders:
+              - x-std-header
+            exposeHeaders:
+              - x-std-exposed
+            # Seconds, not a duration.
+            maxAge: 111
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-cors-both-policy
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-cors-both
+  cors:
+    allowOrigins:
+      - https://policy.example.com
+    allowMethods:
+      - PUT
+    allowHeaders:
+      - x-policy-header
+    exposeHeaders:
+      - x-policy-exposed
+    # A duration, not a number of seconds.
+    maxAge: 222s
+---
+# The control: the same SecurityPolicy on a route without the standard
+# filter. Here the policy is the only CORS configuration, so it is the
+# one that has to work.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-cors-policy
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cors-policy
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: eg-poc-cors-policy
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-cors-policy
+  cors:
+    allowOrigins:
+      - https://policy.example.com
+    allowMethods:
+      - PUT
+    allowHeaders:
+      - x-policy-header
+    exposeHeaders:
+      - x-policy-exposed
+    # A duration, not a number of seconds.
+    maxAge: 222s

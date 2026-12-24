@@ -26,6 +26,7 @@
 | [`104-backend-app-protocols.yaml`](../tests/e2e/gateway/manifests/104-backend-app-protocols.yaml) | T104 |
 | [`105-securitypolicy-merge-type.yaml`](../tests/e2e/gateway/manifests/105-securitypolicy-merge-type.yaml) | T105 |
 | [`129-gateway-api-metadata.yaml`](../tests/e2e/gateway/manifests/129-gateway-api-metadata.yaml) | T129 |
+| [`135-cors-filter.yaml`](../tests/e2e/gateway/manifests/135-cors-filter.yaml) | T135 |
 
 ---
 
@@ -127,10 +128,13 @@ Gateway 让 Envoy 用**下游的 Host 头**当 SNI —— 也就是客户端访�
 **整个** Origin，**端口也在里头**：`https://preview-123.example.com` 匹配，
 `https://preview-123.example.com:8443` 不匹配。`allowCredentials: true` 和
 来源 `"*"` 也不能一起用（规范如此），所以来源列表里写的是具体域名。
-`exposeHeaders` 只落在**实际请求**的响应上（`access-control-expose-headers`）——
-**预检响应里没有这一条**：Envoy 的 CORS 过滤器在预检那一段只写
-allow-origin / allow-credentials / allow-methods / allow-headers / max-age，
-`exposeHeaders` 是走 `encodeHeaders` 那条路才写上去的。
+
+> **`exposeHeaders` 那一句原来是错的**（T135 实测修正）。原来这里写的是
+> "`exposeHeaders` 只落在**实际请求**的响应上（`access-control-expose-headers`），
+> **预检响应里没有这一条**"—— 那是**读 Envoy 源码推断出来的**，不是量出来的：
+> T100 用例的断言只查了**实际请求**的响应，**没有查预检**。T135 量了预检：
+> **两边都有** `access-control-expose-headers`，Envoy Gateway 手册给的预期预检
+> 应答里也列着它（`access-control-expose-headers: x-header-3, x-header-4`）。
 
 **`failOpen` 管的是"服务没了"，不是"服务说不"**（T101）。认证服务还在、它拒绝
 这个请求的时候，两条路由**都是 403** —— `failOpen` 对此没有意见。它管的是
@@ -275,6 +279,74 @@ sectionName：
 **四、路由的来源里没有 sectionName。** 哪怕这条路由的 `parentRefs` 明确写了
 `sectionName: http`，它的来源里也**没有**这个字段 —— 手册里说的 "when
 applicable" 在 v1.10.1 的实现上就是"listener 才 applicable"。
+
+## 标准 API 的 CORS 过滤器：路由级的赢过策略级的
+
+CORS 有**两种**写法：
+
+| 写法 | 在哪儿 | 是谁定义的 |
+|---|---|---|
+| `HTTPRoute.spec.rules[].filters[]` 里的 `type: CORS` | 路由自己的过滤器 | Gateway API —— **标准**通道 |
+| `SecurityPolicy.spec.cors` | 策略 | Envoy Gateway 的扩展 |
+
+**这个过滤器是标准通道的新成员**（用例 T135 顺带记一笔）。Gateway API 的
+`HTTPRouteFilter` 类型枚举里，`CORS` **从 v1.5.0 才进标准通道的 CRD**：v1.3.0、
+v1.4.0 的标准 CRD 里没有它（只有实验通道的 CRD 有），v1.5.0、v1.6.0 的标准 CRD
+里才有。也就是说，**光装标准通道的 Gateway API 就自带 CORS 过滤器**，不必用
+Envoy Gateway 的扩展。（这个仓库里装的是 Gateway API **v1.6.1**，它标准 CRD
+里 `filters[].type` 的枚举是 `RequestHeaderModifier, ResponseHeaderModifier,
+RequestMirror, RequestRedirect, URLRewrite, ExtensionRef, CORS, ExternalAuth`。）
+
+**两种写法不是一回事 —— 字段不一样**：
+
+| 字段 | 标准过滤器 | SecurityPolicy |
+|---|---|---|
+| `allowCredentials` | 有 | 有 |
+| `allowOrigins` / `allowMethods` / `allowHeaders` / `exposeHeaders` | 有 | 有 |
+| `maxAge` | **整数**（秒；最小 1，默认 5） | **时长**（`"222s"`） |
+| `allowOriginRegexes` | **没有** | 有 |
+
+两条都是**准入层**就分出来的，API 服务器**根本不收**：
+
+- `maxAge: 111s` 写进标准过滤器 →
+  `spec.rules[0].filters[0].cors.maxAge in body must be of type integer`；
+- `allowOriginRegexes` 写进标准过滤器 →
+  `strict decoding error: unknown field "spec.rules[0].filters[0].cors.allowOriginRegexes"`。
+
+标准过滤器要"一批来源"用的是**通配**（`allowOrigins: ["http://*.foo.com"]`，
+主机名里的 `*`），**不是正则** —— 正则是 SecurityPolicy 那边独有的。
+
+**同一条路由上两种都写了，谁赢？路由级的赢，而且是整个赢，不是合并。**
+
+Envoy Gateway 的[CORS 手册](https://gateway.envoyproxy.io/docs/tasks/security/cors/)
+把两种写法摆成**二选一**（"Alternatively, you can configure CORS using the
+Gateway API's HTTPCORSFilter"），**没有说**同时写会怎么样，所以用例自己量：三条
+路由，三份配置，而且两份配置**每个字段都不同**（来源、方法、请求头、暴露头、
+max age），这样应答里的每一个头都能说出网关用的是哪一份。
+
+| 路由 | 写的什么 | 应答里的来源 | 方法 | max age |
+|---|---|---|---|---|
+| `eg-poc-cors-standard` | 只有标准过滤器 | `https://std.example.com` | `GET, POST` | `111` |
+| `eg-poc-cors-both` | 标准过滤器 **+** SecurityPolicy | `https://std.example.com` | `GET` | `111` |
+| `eg-poc-cors-policy` | 只有 SecurityPolicy（**对照组**） | `https://policy.example.com` | `PUT` | `222` |
+
+中间那条是关键：**全是路由级那份的** —— 策略那份**一个字段都没进去**：策略的
+来源 `https://policy.example.com` **不被允许**（应答里没有
+`access-control-allow-origin`），策略的方法 `PUT`、请求头 `x-policy-header`、
+暴露头 `x-policy-exposed`、max age `222` **一个都不在**。
+
+对照组也是必需的：没有它，"策略被扔掉了"和"策略本来就是坏的"分不开。
+
+**数据面里是同一件事**：listener 的过滤器链里只有**一个**
+`envoy.filters.http.cors`，路由的 CORS 设置住在路由自己的
+`typed_per_filter_config["envoy.filters.http.cors"]` 里。`eg-poc-cors-both` 的
+`CorsPolicy` 里**只有路由级那份**（来源 `https://std.example.com`、方法 `GET`、
+max age `111`），策略的一个字段都没有；`eg-poc-cors-policy` 的 `CorsPolicy` 里
+才是策略的那一份（来源 `https://policy.example.com`、方法 `PUT`、max age `222`）。
+
+**被盖掉的那份策略一声不吭**：它的状态还是 `Accepted=True`（"Policy has been
+accepted."），**没有 `Warning` 条件** —— 控制面**不提**它被路由级的过滤器盖掉
+了。想知道自己被盖掉，只能自己去看数据面。
 
 ## 扩展 API 覆盖情况（gateway.envoyproxy.io/v1alpha1）
 

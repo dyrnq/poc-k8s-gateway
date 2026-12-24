@@ -2,7 +2,7 @@
 
 [![Envoy Gateway POC](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml/badge.svg)](https://github.com/dyrnq/poc-k8s-gateway/actions/workflows/envoy-gateway-poc.yml)
 
-在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 133 条断言把
+在真实的 Kubernetes 集群（k3s）上部署 **Envoy Gateway**，并用 134 条断言把
 Gateway API 的核心能力逐条验证一遍；另有一个作业跑官方 Gateway API
 conformance 套件。整条流水线约 2-3 分钟跑完。
 
@@ -86,7 +86,7 @@ tests/
 3. `install-envoy-gateway.sh` → `helm install eg oci://docker.io/envoyproxy/gateway-helm
    --version v1.10.1 -n envoy-gateway-system --create-namespace`，等待 controller Available
    与全部 CRD Established
-4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 133 条断言
+4. `poc.sh all` → apply 清单、等待 Gateway Programmed、跑 134 条断言
 5. `always()` 导出状态快照 + 访问日志 + Envoy config_dump（artifact）
 6. `always()` 删除 namespace 与 Helm release
 
@@ -99,7 +99,7 @@ gh workflow run envoy-gateway-poc.yml -f eg_version=v1.10.1
 ### Gateway API conformance
 
 **这一段还没进仓库** —— `.github/workflows/` 里目前只有两条流水线：
-`envoy-gateway-poc.yml`（跑这个 POC 自己的 133 条断言）和 `docs-check.yml`（跑离线
+`envoy-gateway-poc.yml`（跑这个 POC 自己的 134 条断言）和 `docs-check.yml`（跑离线
 单测）。**没有**跑官方 conformance 套件的那条。
 
 官方 Gateway API 的 conformance 套件要 clone 外部仓库、自己建 Gateway / Route /
@@ -145,7 +145,7 @@ sudo -E scripts/run-poc.sh --install-k3s
 
 ## 文档
 
-133 条用例的详细说明按主题拆在 [`docs/`](docs/README.md) 里：每个文件讲一个主题，
+134 条用例的详细说明按主题拆在 [`docs/`](docs/README.md) 里：每个文件讲一个主题，
 里面的每一节对应一条（或一组）用例。这一页只留两样东西——**矩阵**（每条用例证明了
 什么）和**怎么跑**。
 
@@ -307,8 +307,9 @@ sudo -E scripts/run-poc.sh --install-k3s
 | T131 | global rate limit per user (BackendTrafficPolicy) | [`78-backendtrafficpolicy-global-rate-limit.yaml`](tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | 全局限流**按用户分桶**：选择器是 `type: Distinct` 的请求头 —— 头的**值就是桶的名字**（不是拿它跟什么比），所以每个用户一份预算；预算在 Redis 里，**跨副本共享**。一个用户把预算花光（**429**）**不影响别人**：另一个用户照常 200，而且响应头里的 `x-ratelimit-remaining` 是**他自己**的余额 |
 | T132 | the HTTP/3 advertisement (the alt-svc header of the Gateway and the one of a backend) | [`132-http3-alt-svc.yaml`](tests/e2e/gateway/manifests/132-http3-alt-svc.yaml) | `ClientTrafficPolicy.spec.http3` 的**通告**：网关在 HTTPS listener 的端口上听 QUIC，用一个 `alt-svc` 响应头告诉客户端（CDN 用的同一个头）。**通告是 listener 的属性**，不是网关的：策略挂在一个 listener 上（`targetRefs[].sectionName`），`http3: {}` → 头里写 **listener 自己的端口**（8453），`http3: {advertisedPort: 443}` → 头里写 **443**（前面那台负载均衡器的端口 —— listener 和 Service 的端口**不动**），**没有策略的 listener 一个头都不写**（客户端只能退回 HTTP/1.1 或 HTTP/2）。**后端自己通告的那个到不了客户端**：它写的是**后端**的端口，客户端会当成**网关**的端口读 —— Envoy Gateway 把它**记下来**（集群里的 `alternate_protocols_cache_options` 就是记它的地方）**再摘掉**：客户端看到的是网关自己那个 8453，**看不到**后端的 8443；网关这一头没有 HTTP/3 的话，**连头都没有**。**端口必须是对的那个**：Envoy 只认**它拨号的那个端口**（Service 后端是 Pod IP + **targetPort**，不是 Service 端口）—— 后端通告 `h3=":443"` 而 Service 把 443 转到 8443，这条通告**根本不会被记下来**（Auto 模式就一直走 TCP） |
 | T133 | the ways the HTTP/3 towards a backend stays off (three warnings and two refusals) | [`133-http3-off.yaml`](tests/e2e/gateway/manifests/133-http3-off.yaml) | `BackendTrafficPolicy.spec.http3` 想跟后端说 HTTP/3，有**五种开不了**的情况。前三种是**警告**：策略**照样被接受**、**其余部分照样生效**（用例里的证人是一条策略里的负载均衡算法），策略自己报一个 `Warning` 条件（reason `UnsupportedHTTP3Backend`），消息里**点名那条路由** —— **后端没有 TLS**（QUIC 永远跑在 TLS 上）、**后端不验证证书**（`insecureSkipVerify`）、**后端说的是 HTTP/2 或 gRPC**（`appProtocol`；Backend 的 `appProtocols` 和 Service 端口的 `appProtocol` **两处都认** —— 而且 h2c 后端是**明文**的，所以它一次撞上**两条**理由，一条警告里就是**两个分句**）。后两种是**准入拒绝**：API 服务器**根本不收**这个策略（`http3` + `useClientProtocol`、`http3` + `proxyProtocol`）—— 那是 CRD 里的一条 **CEL 规则**，看的是 **`http3` 这个字段在不在**，跟 `mode` 设了没有无关 |
+| T135 | the CORS filter of the standard API (and the CORS of a SecurityPolicy on the same route) | [`135-cors-filter.yaml`](tests/e2e/gateway/manifests/135-cors-filter.yaml) | Gateway API **自己**就有 CORS 过滤器：`HTTPRoute.spec.rules[].filters[]` 里的 `type: CORS` —— 它**v1.5.0 才进标准通道**（v1.3.0、v1.4.0 的标准 CRD 里没有它，只有实验通道的有），所以光装标准通道的 Gateway API 就自带 CORS 过滤器，不必用 Envoy Gateway 的扩展。它和 SecurityPolicy 的 `cors` **字段不一样**：`maxAge` 在过滤器里是**整数**（秒，最小 1，默认 5），在策略里是**时长**（`"222s"`）；`allowOriginRegexes` **只有策略有**，写进过滤器是**未知字段**。**同一条路由上两种都写，赢的是路由级那份** —— 不是合并，是**整个替换**：策略的来源、方法、请求头、暴露头、max age **一个都不进**数据面（那条路由的 `CorsPolicy` 里只有路由级那份的字段）；而被盖掉的那份策略**一声不吭**：状态还是 `Accepted=True`，**一条警告都没有**。用例摆三条路由（只有过滤器 / 两种都有 / 只有策略当对照组），三份配置**每个字段都不同**，所以应答里的每一个头都能说出网关用的是哪一份 |
 
-「清单」列是这个用例的**对象**由哪个清单文件部署；共用的后端和基础设施清单（`10-backends.yaml` 之类）不在这一列里。全部 115 个清单文件的反向对照，以及每条用例的完整依赖，见 [docs/manifests.md](docs/manifests.md)。
+「清单」列是这个用例的**对象**由哪个清单文件部署；共用的后端和基础设施清单（`10-backends.yaml` 之类）不在这一列里。全部 116 个清单文件的反向对照，以及每条用例的完整依赖，见 [docs/manifests.md](docs/manifests.md)。
 
 ---
 
