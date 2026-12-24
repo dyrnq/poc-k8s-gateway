@@ -17,6 +17,7 @@
 | [`125-tcp-tls-termination.yaml`](../tests/e2e/gateway/manifests/125-tcp-tls-termination.yaml) | T125 |
 | [`126-http-connect-tunnel.yaml`](../tests/e2e/gateway/manifests/126-http-connect-tunnel.yaml) | T126 |
 | [`127-grpc-timeouts.yaml`](../tests/e2e/gateway/manifests/127-grpc-timeouts.yaml) | T127 |
+| [`132-http3-alt-svc.yaml`](../tests/e2e/gateway/manifests/132-http3-alt-svc.yaml) | T132 |
 
 ---
 
@@ -496,3 +497,79 @@ X-Forwarded-For** 的网关后面，等于让客户端自己决定要不要被�
 严，客户端只要把头写成放行的网段就进去了。真正的黑白名单得靠**连接的对端
 地址**（TCP 代理那条路上不可得），或者 PROXY 协议那种**由代理写**的来源信
 息。
+
+---
+
+## HTTP/3 的通告：`alt-svc` 头说的是哪个端口
+
+`ClientTrafficPolicy.spec.http3` 让网关在自己的 HTTPS listener 端口上**听
+QUIC**，并且用一个 `alt-svc` **响应头**告诉客户端这件事 —— 就是 CDN 用来
+指向自己那个 HTTP/3 端点的那个头（RFC 7838）。客户端看到它，下次就用
+HTTP/3 来。
+
+这一条量的是**那个头**：它写了什么端口，以及**哪些头不该到客户端**。
+
+### 通告是 listener 的属性
+
+策略可以挂在**一个 listener** 上（`targetRefs[].sectionName` 就是 listener 的
+名字），所以一个网关上有三个 listener，三种结果：
+
+| listener | 策略 | 客户端看到的 `alt-svc` |
+|---|---|---|
+| `http3`（8453） | `http3: {}` | `h3=":8453"` —— **listener 自己的端口** |
+| `http3port`（8454） | `http3: {advertisedPort: 443}` | `h3=":443"` —— **前面那台负载均衡器的端口** |
+| `plain`（8455） | 没有策略 | **没有这个头** |
+
+`advertisedPort` 只改**头里的端口**，listener 和 Service 的端口**不动** —— 这
+正是这个旋钮的用处：网关前面有一台把 443 暴露出去的负载均衡器时，头里必须写
+443，哪怕代理自己听的是 8454。
+
+**没有策略的 listener 连头都不写**，客户端只能退回 HTTP/1.1 或 HTTP/2。
+
+### 后端通告的那个，到不了客户端
+
+后端**自己**也可以通告 HTTP/3。但那个通告写的是**后端**的端口，客户端会
+当成**网关**的端口去读 —— 所以 Envoy Gateway 把它**记下来**（这就是网关
+以后能跟那个后端说 HTTP/3 的原因）**再摘掉**：
+
+| 路由 | 客户端看到的 `alt-svc` |
+|---|---|
+| 到 `echo-v1` 的那条（后端什么都不说） | 没有头 |
+| 到那个会通告的后端，**网关这一头有** HTTP/3 | `h3=":8453"` —— **网关自己的** |
+| 到那个会通告的后端，**网关这一头没有** HTTP/3 | **没有头**（后端那个被摘了，网关自己也没有可补的） |
+
+"**被记下来了**"这一半不是从响应头看出来的 —— 响应头只能证明它**没**到客户
+端。记下来的证据在**集群配置**里：那个集群带一个 `auto_config`，里面有
+`http3_protocol_options` 和一个 **alt-svc 缓存**：
+
+```json
+"auto_config": {
+  "http_protocol_options": {},
+  "http3_protocol_options": {},
+  "alternate_protocols_cache_options": {"name": "Service-eg-poc-echo-http3-alt-0beaa43f"}
+}
+```
+
+到 `echo-v1` 的那个集群**连 `typed_extension_protocol_options` 都没有** ——
+它不需要 alt-svc 缓存，因为后端从来没有通告过。
+
+### 端口必须是 Envoy 拨号的那个端口
+
+Envoy 只认**端口对得上、又不带主机名**的通告（手册：*"Envoy only honors an
+alt-svc entry whose port is the port it dials the backend on, and that names
+no host"*）。Service 后端的那个端口是 **Pod IP + targetPort**，**不是**
+Service 端口 —— 所以后端通告 `h3=":443"`、而 Service 把 443 转到 8443 的
+话，这条通告**根本不会被记下来**（Auto 模式就一直走 TCP）。用例里那个后端
+通告的正是 `h3=":8443"`，也就是它的 targetPort。
+
+### 用例量的是通告，不是 QUIC 本身
+
+集群里那个客户端是 `curlimages/curl`，**它不会说 HTTP/3**。所以这一条证明
+的是"**客户端被正确地告知了**"，不是"QUIC 真的通了" —— 后者要么在
+Kubernetes 里做（UDP 没法 port-forward，issue 47862），要么用带 HTTP/3 的
+curl 从集群外面打。
+
+**一个自己踩到的坑**：`alt-svc` 头里的协议名是 **`h3`** —— 里面的 `3` 不是
+端口。按 `h3="..."` 整个 token 抓数字的话，客户端会拿到两个"端口"：一个 3，
+一个真的端口。断言"没有通告"（头一个都没有）就会**永远失败**。端口要从
+冒号**后面**取。

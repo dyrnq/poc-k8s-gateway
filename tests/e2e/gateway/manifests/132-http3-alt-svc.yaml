@@ -1,0 +1,319 @@
+# HTTP/3 to the clients: the `alt-svc` advertisement of the Gateway.
+#
+# `ClientTrafficPolicy.spec.http3` makes the Gateway listen for QUIC on
+# the port of the HTTPS listener and tell its clients about it with an
+# `alt-svc` response header — the same header a CDN uses to point at
+# its own HTTP/3 endpoint.
+#
+# Three listeners on one Gateway, because a ClientTrafficPolicy can
+# target a **listener** (the sectionName of the targetRef is the name
+# of the listener):
+#
+#   http3      http3: {}               → alt-svc with the listener port
+#   http3port  http3: {advertisedPort} → alt-svc with that port
+#   plain      no policy at all        → no alt-svc
+#
+# The advertised port is the port of an *external* load balancer: the
+# listener and the Service keep their own port, only the header
+# changes. That is the whole point of the knob — a Gateway behind a
+# load balancer that exposes it on 443 has to say 443, even though the
+# proxy itself listens on 8454.
+#
+# The second half of the case is about the other end of the
+# advertisement: a backend may announce HTTP/3 as well, and *that*
+# announcement must not reach the client — it names a port on the
+# backend, and a client would read it as a port on the Gateway.
+#
+# The backend of that half is an nginx that terminates TLS (QUIC runs
+# over TLS, so a backend that wants HTTP/3 needs a certificate) and
+# adds its own `alt-svc` header. The port it names is the one the
+# gateway dials — the targetPort of the Service, not the Service port
+# — because an advertisement that does not match the port is not
+# recorded at all.
+#
+# The certificates are the ones the POC generates at test time
+# (eg-poc-tls, eg-poc-backend-tls, eg-poc-backend-ca) — no credential
+# material in here.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-http3-alt-config
+  namespace: eg-poc
+data:
+  nginx.conf: |
+    server {
+        listen 8443 ssl;
+        server_name _;
+
+        ssl_certificate /etc/tls/tls.crt;
+        ssl_certificate_key /etc/tls/tls.key;
+
+        # The advertisement of the backend. The port is the one the
+        # gateway dials — the targetPort of the Service, 8443.
+        add_header alt-svc 'h3=":8443"' always;
+
+        location / {
+            default_type text/plain;
+            return 200 "alt-svc backend\n";
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-http3-alt
+  namespace: eg-poc
+  labels:
+    app: echo-http3-alt
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: echo-http3-alt
+  template:
+    metadata:
+      labels:
+        app: echo-http3-alt
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            tcpSocket:
+              port: 8443
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            - name: server
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: echo-http3-alt-config
+        - name: server
+          secret:
+            secretName: eg-poc-backend-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-http3-alt
+  namespace: eg-poc
+spec:
+  selector:
+    app: echo-http3-alt
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+---
+# The proxy fleet of this Gateway. It is a fleet of its own: the
+# advertisement is a property of the listener, and the case compares
+# three listeners — so they must not share a proxy with the other
+# cases.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg-poc-http3-proxy
+  namespace: eg-poc
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # The case asks this Gateway from inside the cluster (the
+        # client pod), so the Service does not have to be reachable
+        # from outside.
+        type: ClusterIP
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-poc-http3
+  namespace: eg-poc
+spec:
+  gatewayClassName: eg-poc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: eg-poc-http3-proxy
+  listeners:
+    # The listener with HTTP/3: the advertisement names its own port.
+    - name: http3
+      protocol: HTTPS
+      port: 8453
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # The listener with HTTP/3 behind a load balancer that exposes it
+    # on another port: the advertisement names *that* port.
+    - name: http3port
+      protocol: HTTPS
+      port: 8454
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+    # The listener without a policy: no advertisement at all.
+    - name: plain
+      protocol: HTTPS
+      port: 8455
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-poc-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-http3
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-http3
+      sectionName: http3
+  http3: {}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-poc-http3-port
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg-poc-http3
+      sectionName: http3port
+  http3:
+    # The port of the load balancer in front of the Gateway. The
+    # listener and the Service keep 8454.
+    advertisedPort: 443
+---
+# The plain route: the advertisement of the Gateway does not depend on
+# the backend, so this one is the shared backend of the POC.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-http3
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-http3
+      namespace: eg-poc
+      sectionName: http3
+    - name: eg-poc-http3
+      namespace: eg-poc
+      sectionName: http3port
+    - name: eg-poc-http3
+      namespace: eg-poc
+      sectionName: plain
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /http3/echo
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+# The route to the backend that advertises HTTP/3 itself. It hangs on
+# the listener with HTTP/3 and on the listener without it — the two
+# answers differ only in the advertisement of the Gateway.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-http3-alt
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc-http3
+      namespace: eg-poc
+      sectionName: http3
+    - name: eg-poc-http3
+      namespace: eg-poc
+      sectionName: plain
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /http3/alt-svc
+      backendRefs:
+        - name: echo-http3-alt
+          port: 8443
+---
+# The backend of that route terminates TLS, so the gateway needs the CA
+# that signed its certificate. The hostname is the one the certificate
+# carries (eg-poc.local) — the same trick as the other TLS backend of
+# the POC.
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: eg-poc-http3-alt-policy
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: echo-http3-alt
+      sectionName: https
+  validation:
+    hostname: eg-poc.local
+    caCertificateRefs:
+      - group: ""
+        kind: Secret
+        name: eg-poc-backend-ca
+---
+# The policy that lets the gateway speak HTTP/3 to that backend. In
+# Auto mode it only uses QUIC for backends that advertise it — which
+# is exactly what the nginx above does.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-http3-alt-btp
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-http3-alt
+  http3:
+    mode: Auto

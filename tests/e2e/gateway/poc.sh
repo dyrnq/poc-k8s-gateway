@@ -223,6 +223,32 @@ POC_COMPRESS_MIN_PORT="${POC_COMPRESS_MIN_PORT:-8115}"
 POC_MUTATIONS_GATEWAY="${POC_MUTATIONS_GATEWAY:-eg-poc-hdr-mutations}"
 POC_MUTATIONS_PORT="${POC_MUTATIONS_PORT:-8120}"
 POC_MUTATIONS_ROUTE="${POC_MUTATIONS_ROUTE:-eg-poc-hdr-mutations}"
+# The HTTP/3 advertisement: the `alt-svc` header the Gateway sends to
+# its clients, and the one of a backend that must not reach them.
+#
+# Three listeners on one Gateway — the advertisement is a property of
+# the listener:
+#
+#   http3      the policy says nothing else → the listener port
+#   http3port  the policy names a port     → that port
+#   plain      no policy at all            → no advertisement
+POC_HTTP3_GATEWAY="${POC_HTTP3_GATEWAY:-eg-poc-http3}"
+POC_HTTP3_PORT="${POC_HTTP3_PORT:-8453}"
+POC_HTTP3_ADVERTISED_LISTENER_PORT="${POC_HTTP3_ADVERTISED_LISTENER_PORT:-8454}"
+POC_HTTP3_ADVERTISED_PORT="${POC_HTTP3_ADVERTISED_PORT:-443}"
+POC_HTTP3_PLAIN_PORT="${POC_HTTP3_PLAIN_PORT:-8455}"
+POC_HTTP3_ROUTE="${POC_HTTP3_ROUTE:-eg-poc-http3}"
+POC_HTTP3_ALT_ROUTE="${POC_HTTP3_ALT_ROUTE:-eg-poc-http3-alt}"
+# The names of the Envoy clusters of the two routes. Envoy Gateway
+# names a cluster after the route it belongs to:
+# "httproute/<namespace>/<route>/rule/<n>".
+POC_HTTP3_CLUSTER="${POC_HTTP3_CLUSTER:-httproute/${POC_NAMESPACE}/${POC_HTTP3_ROUTE}/rule/0}"
+POC_HTTP3_CLUSTER_ALT="${POC_HTTP3_CLUSTER_ALT:-httproute/${POC_NAMESPACE}/${POC_HTTP3_ALT_ROUTE}/rule/0}"
+# The port the backend that advertises HTTP/3 names in its own `alt-svc`
+# header. It is the targetPort of the Service — the port the gateway
+# dials — because an advertisement of another port is not recorded at
+# all.
+POC_HTTP3_BACKEND_PORT="${POC_HTTP3_BACKEND_PORT:-8443}"
 # The names of the Envoy clusters of the timeout routes. Envoy Gateway
 # names a cluster after the route it belongs to:
 # "httproute/<namespace>/<route>/rule/<n>".
@@ -390,6 +416,85 @@ gw_response_headers() {
     local url="$1"; shift
     kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
         curl -sS --max-time 15 -D - -o /dev/null "$@" "$url" 2>/dev/null
+}
+
+# The response headers *and* the status code.
+#
+# `gw_response_headers` throws the status code away. A case that reads
+# a header needs both: the header of an error page would not prove
+# anything, and the code is what says whether the request got that far.
+#
+# The status code is behind the marker, the headers in front of it.
+#
+# Usage: gw_headers_and_code <url> [curl args...]
+gw_headers_and_code() {
+    local url="$1"; shift
+    kubectl -n "$POC_NAMESPACE" exec "$POC_CLIENT" -- \
+        curl -sS --max-time 20 -D - -o /dev/null \
+        -w $'\n'"${CODE_MARKER}"'%{http_code}' "$@" "$url" 2>/dev/null
+}
+
+# The ports the `alt-svc` headers of a response name.
+#
+# The header looks like `alt-svc: h3=":8453"; ma=86400` — the port is
+# the one in the quotes. A response without such a header has no port
+# at all, and a response with two of them has two (one per line).
+#
+# The digits are taken from behind the `h3="` and not from the whole
+# token: the `3` of the protocol name is not a port.
+#
+# Usage: alt_svc_ports <response headers>
+alt_svc_ports() {
+    printf '%s\n' "$1" | grep -i '^alt-svc:' |
+        grep -oE 'h3="?:?[0-9]+"' | sed -E 's/^h3="?:?//; s/"$//' || true
+}
+
+# The status code and the `alt-svc` ports of one response.
+#
+# The two belong together: the header of an error page proves nothing,
+# and a request that never got an answer has no header at all.
+#
+# ALT_SVC_PORTS holds one port per line. A response can carry more
+# than one — a Gateway that advertises HTTP/3 and a backend that
+# advertises it too would be two — and the case has to see both.
+#
+# Usage: alt_svc_of <url> [curl args...]
+alt_svc_of() {
+    local url="$1"; shift
+    local raw headers
+    raw="$(gw_headers_and_code "${url}" "$@")"
+    headers="${raw%${CODE_MARKER}*}"
+    ALT_SVC_CODE="${raw##*${CODE_MARKER}}"
+    ALT_SVC_PORTS="$(alt_svc_ports "${headers}")"
+}
+
+# Does the list of ports name one port?
+#
+# Usage: alt_svc_has_port <ports> <port>
+alt_svc_has_port() {
+    printf '%s\n' "$1" | grep -qx -- "$2"
+}
+
+# The name of the alt-svc cache of a cluster.
+#
+# A cluster that speaks HTTP/3 to its backends gets an `auto_config`
+# with an alt-svc cache in it — the place where the advertisement of
+# the backend is recorded. A cluster that does not has no cache at all,
+# and the helper answers with an empty string.
+#
+# The name of the cache is the name of the Service the backend runs
+# behind, plus a hash of it — the name says nothing about the ports.
+#
+# Usage: cluster_alt_svc_cache <config-dump> <cluster name>
+cluster_alt_svc_cache() {
+    printf '%s' "$1" | jq -r --arg c "$2" '
+        [ .configs[]?
+          | select(.["@type"]? | test("ClustersConfigDump"))
+          | .dynamic_active_clusters[]?
+          | select(.cluster.name? == $c)
+          | .cluster.typed_extension_protocol_options
+          | .["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"].auto_config
+          | .alternate_protocols_cache_options.name ] | .[0] // ""' 2>/dev/null
 }
 
 # One field of the echo backend's answer.
@@ -13558,6 +13663,158 @@ case_securitypolicy_client_cidr() {
 
 
 # ---------------------------------------------------------------------------
+# The HTTP/3 advertisement
+# ---------------------------------------------------------------------------
+
+# The `alt-svc` header of a Gateway: what it says, and what it must not
+# say.
+#
+# `ClientTrafficPolicy.spec.http3` makes the Gateway listen for QUIC on
+# the port of its HTTPS listener and tell the clients about it with an
+# `alt-svc` response header — the same header a CDN uses to point at
+# its own HTTP/3 endpoint.
+#
+# The advertisement is a property of the *listener*, not of the
+# Gateway, so the case needs three listeners:
+#
+#   http3      http3: {}                → the port of the listener
+#   http3port  http3: {advertisedPort}  → that port (the one of the load
+#                                         balancer in front of the proxy)
+#   plain      no policy at all         → no advertisement
+#
+# The second half is about the other end of the advertisement: a backend
+# may announce HTTP/3 as well, and *that* announcement must not reach
+# the client — it names a port on the backend, and the client would
+# read it as a port on the Gateway. Envoy Gateway records it (the
+# recording is what lets it speak HTTP/3 to that backend) and strips
+# it.
+case_http3_alt_svc() {
+    local url_http3 url_port url_plain dump cache
+
+    wait_for_gateway_programmed "${POC_NAMESPACE}" "${POC_HTTP3_GATEWAY}" 300 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_HTTP3_ROUTE}" 180 || return 1
+    wait_for_httproute_accepted "${POC_NAMESPACE}" "${POC_HTTP3_ALT_ROUTE}" 180 || return 1
+    wait_until 60 "ClientTrafficPolicy/eg-poc-http3 Accepted" \
+        _client_traffic_policy_accepted "eg-poc-http3" || return 1
+    wait_until 60 "ClientTrafficPolicy/eg-poc-http3-port Accepted" \
+        _client_traffic_policy_accepted "eg-poc-http3-port" || return 1
+
+    url_http3="$(gateway_service_url_tls_for "${POC_HTTP3_GATEWAY}" "${POC_HTTP3_PORT}")" || {
+        echo "no service for the gateway ${POC_HTTP3_GATEWAY}"
+        return 1
+    }
+    url_port="$(gateway_service_url_tls_for "${POC_HTTP3_GATEWAY}" "${POC_HTTP3_ADVERTISED_LISTENER_PORT}")" || {
+        echo "no service for the gateway ${POC_HTTP3_GATEWAY}"
+        return 1
+    }
+    url_plain="$(gateway_service_url_tls_for "${POC_HTTP3_GATEWAY}" "${POC_HTTP3_PLAIN_PORT}")" || {
+        echo "no service for the gateway ${POC_HTTP3_GATEWAY}"
+        return 1
+    }
+
+    # 1. The listener with HTTP/3: the advertisement names the port the
+    #    client is talking to.
+    alt_svc_of "${url_http3}/http3/echo" -k
+    echo "the listener with HTTP/3 (${POC_HTTP3_PORT}) -> ${ALT_SVC_CODE}, alt-svc: ${ALT_SVC_PORTS:-none}"
+    if [ "${ALT_SVC_CODE}" != "200" ]; then
+        echo "the listener with HTTP/3 was not answered with 200"
+        return 1
+    fi
+    if ! alt_svc_has_port "${ALT_SVC_PORTS}" "${POC_HTTP3_PORT}"; then
+        echo "the advertisement names '${ALT_SVC_PORTS:-none}' and not the port of the listener (${POC_HTTP3_PORT})"
+        return 1
+    fi
+
+    # 2. The listener behind a load balancer that exposes it on another
+    #    port: the advertisement names *that* port — the listener and
+    #    the Service keep their own.
+    alt_svc_of "${url_port}/http3/echo" -k
+    echo "the listener behind the load balancer (${POC_HTTP3_ADVERTISED_LISTENER_PORT}) -> ${ALT_SVC_CODE}, alt-svc: ${ALT_SVC_PORTS:-none}"
+    if [ "${ALT_SVC_CODE}" != "200" ]; then
+        echo "the second listener was not answered with 200"
+        return 1
+    fi
+    if ! alt_svc_has_port "${ALT_SVC_PORTS}" "${POC_HTTP3_ADVERTISED_PORT}"; then
+        echo "the advertisement does not name the port of the load balancer (${POC_HTTP3_ADVERTISED_PORT})"
+        return 1
+    fi
+    if alt_svc_has_port "${ALT_SVC_PORTS}" "${POC_HTTP3_ADVERTISED_LISTENER_PORT}"; then
+        echo "the advertisement names the port of the listener (${POC_HTTP3_ADVERTISED_LISTENER_PORT}) — the advertisedPort was ignored"
+        return 1
+    fi
+
+    # 3. The listener without a policy: no advertisement at all. The
+    #    client has nothing to switch to.
+    alt_svc_of "${url_plain}/http3/echo" -k
+    echo "the listener without a policy -> ${ALT_SVC_CODE}, alt-svc: ${ALT_SVC_PORTS:-none}"
+    if [ "${ALT_SVC_CODE}" != "200" ]; then
+        echo "the listener without a policy was not answered with 200"
+        return 1
+    fi
+    if [ -n "${ALT_SVC_PORTS}" ]; then
+        echo "a listener without HTTP/3 advertised '${ALT_SVC_PORTS}'"
+        return 1
+    fi
+
+    # 4. The backend that advertises HTTP/3 itself: the client sees the
+    #    advertisement of the Gateway — and only that one. The port of
+    #    the backend would be read by the client as a port of the
+    #    Gateway.
+    alt_svc_of "${url_http3}/http3/alt-svc" -k
+    echo "the backend that advertises HTTP/3 -> ${ALT_SVC_CODE}, alt-svc: ${ALT_SVC_PORTS:-none}"
+    if [ "${ALT_SVC_CODE}" != "200" ]; then
+        echo "the route to the backend that advertises HTTP/3 was not answered with 200"
+        return 1
+    fi
+    if ! alt_svc_has_port "${ALT_SVC_PORTS}" "${POC_HTTP3_PORT}"; then
+        echo "the advertisement of the Gateway is missing — the answer carries '${ALT_SVC_PORTS:-none}'"
+        return 1
+    fi
+    if alt_svc_has_port "${ALT_SVC_PORTS}" "${POC_HTTP3_BACKEND_PORT}"; then
+        echo "the advertisement of the backend (${POC_HTTP3_BACKEND_PORT}) reached the client"
+        return 1
+    fi
+
+    # 5. The same backend on the listener without HTTP/3: nothing at all
+    #    reaches the client. The advertisement of the backend is
+    #    stripped even where the Gateway has none of its own to add.
+    alt_svc_of "${url_plain}/http3/alt-svc" -k
+    echo "the backend that advertises HTTP/3, without HTTP/3 in front -> ${ALT_SVC_CODE}, alt-svc: ${ALT_SVC_PORTS:-none}"
+    if [ "${ALT_SVC_CODE}" != "200" ]; then
+        echo "the route to the backend that advertises HTTP/3 was not answered with 200"
+        return 1
+    fi
+    if [ -n "${ALT_SVC_PORTS}" ]; then
+        echo "the advertisement of the backend (${POC_HTTP3_BACKEND_PORT}) reached the client"
+        return 1
+    fi
+
+    # 6. The advertisement of the backend is *recorded*, not ignored:
+    #    the cluster of that route carries an alt-svc cache — the place
+    #    where the advertisement is kept — and the cluster of the route
+    #    to a backend that says nothing does not.
+    dump="$(envoy_admin_fetch /config_dump "${POC_HTTP3_GATEWAY}")" || {
+        echo "cannot read the configuration of ${POC_HTTP3_GATEWAY}"
+        return 1
+    }
+    cache="$(cluster_alt_svc_cache "${dump}" "${POC_HTTP3_CLUSTER_ALT}")"
+    echo "the cluster of the route to the backend that advertises -> alt-svc cache: ${cache:-none}"
+    if [ -z "${cache}" ]; then
+        echo "the cluster has no alt-svc cache — the advertisement of the backend is not recorded"
+        return 1
+    fi
+    cache="$(cluster_alt_svc_cache "${dump}" "${POC_HTTP3_CLUSTER}")"
+    echo "the cluster of the route to the backend that says nothing -> alt-svc cache: ${cache:-none}"
+    if [ -n "${cache}" ]; then
+        echo "the cluster of a backend that says nothing has an alt-svc cache"
+        return 1
+    fi
+
+    echo "the Gateway advertises its own port, the advertisedPort replaces it, and the advertisement of a backend is recorded and stripped"
+}
+
+
+# ---------------------------------------------------------------------------
 # The load balancer algorithms
 # ---------------------------------------------------------------------------
 
@@ -14031,6 +14288,7 @@ validate() {
     run_case "T128 the health check log (a line per probe, a line per transition)" case_health_check_log
     run_case "T130 the defaults of the overload manager (the connections, the heap, the actions)" case_overload_manager_defaults
     run_case "T131 the global rate limit per user (a Distinct header, one bucket per user)" case_global_rate_limit_per_user
+    run_case "T132 the HTTP/3 advertisement (the alt-svc header of the Gateway and the one of a backend)" case_http3_alt_svc
 
     echo
     echo "=========================================="

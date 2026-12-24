@@ -2,7 +2,7 @@
 
 [← README](../README.md) · [文档索引](README.md)
 
-131 条用例的对象各由哪个清单文件部署，这一页是全仓库的对照表。**按用例查**那张表是
+132 条用例的对象各由哪个清单文件部署，这一页是全仓库的对照表。**按用例查**那张表是
 唯一的真源；[README 的验证矩阵](../README.md#验证矩阵)和各文档文件开头的落点表都是
 从它核对出来的，有一条离线单测守着（`tests/unit/test_doc_crossrefs.sh`）。
 
@@ -34,11 +34,11 @@
 | `30-client.yaml` | 集群里那个装了 socat 的客户端 Pod |
 
 **主清单是文档里的分组，不是部署单位** —— `tests/e2e/gateway/poc.sh` 的 setup 阶段
-是一次 `kubectl apply -f tests/e2e/gateway/manifests/`，113 个文件**全** apply 了。
+是一次 `kubectl apply -f tests/e2e/gateway/manifests/`，114 个文件**全** apply 了。
 
 ## 按用例查
 
-真源表。131 行，一行一条用例。
+真源表。132 行，一行一条用例。
 
 | 用例 | 主清单 | 其它清单 | 用例函数 | 文档 |
 |---|---|---|---|---|
@@ -173,15 +173,16 @@
 | T129 | [`129-gateway-api-metadata.yaml`](../tests/e2e/gateway/manifests/129-gateway-api-metadata.yaml) | `10-backends.yaml` | `case_gateway_api_metadata` | [gateway.md](gateway.md) |
 | T130 | [`130-overload-manager-defaults.yaml`](../tests/e2e/gateway/manifests/130-overload-manager-defaults.yaml) | `10-backends.yaml` | `case_overload_manager_defaults` | [traffic-control.md](traffic-control.md) |
 | T131 | [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | `10-backends.yaml` | `case_global_rate_limit_per_user` | [traffic-control.md](traffic-control.md) |
+| T132 | [`132-http3-alt-svc.yaml`](../tests/e2e/gateway/manifests/132-http3-alt-svc.yaml) | `10-backends.yaml`、`30-client.yaml` | `case_http3_alt_svc` | [protocols.md](protocols.md) |
 
 ## 按清单查
 
-反向表。113 行，一行一个清单文件 —— 仓库里没有哪个清单文件是不出现在这一页的。
+反向表。114 行，一行一个清单文件 —— 仓库里没有哪个清单文件是不出现在这一页的。
 
 | 清单文件 | 主清单的用例 | 被当依赖的用例数 | 文档 |
 |---|---|---|---|
 | [`00-namespace.yaml`](../tests/e2e/gateway/manifests/00-namespace.yaml) | — | 2 | — |
-| [`10-backends.yaml`](../tests/e2e/gateway/manifests/10-backends.yaml) | — | 57 | — |
+| [`10-backends.yaml`](../tests/e2e/gateway/manifests/10-backends.yaml) | — | 58 | — |
 | [`11-tcp-backend.yaml`](../tests/e2e/gateway/manifests/11-tcp-backend.yaml) | — | 3 | — |
 | [`12-grpc-backend.yaml`](../tests/e2e/gateway/manifests/12-grpc-backend.yaml) | — | 2 | — |
 | [`13-tls-backend.yaml`](../tests/e2e/gateway/manifests/13-tls-backend.yaml) | — | 4 | — |
@@ -195,7 +196,7 @@
 | [`27-tlsroute.yaml`](../tests/e2e/gateway/manifests/27-tlsroute.yaml) | T25 | 0 | [protocols.md](protocols.md) |
 | [`28-securitypolicy-basic-auth.yaml`](../tests/e2e/gateway/manifests/28-securitypolicy-basic-auth.yaml) | T28 | 0 | [extensions.md](extensions.md)、[operations.md](operations.md) |
 | [`29-securitypolicy-cors.yaml`](../tests/e2e/gateway/manifests/29-securitypolicy-cors.yaml) | T29 | 0 | [gateway.md](gateway.md) |
-| [`30-client.yaml`](../tests/e2e/gateway/manifests/30-client.yaml) | — | 7 | — |
+| [`30-client.yaml`](../tests/e2e/gateway/manifests/30-client.yaml) | — | 8 | — |
 | [`30-httproutefilter-direct-response.yaml`](../tests/e2e/gateway/manifests/30-httproutefilter-direct-response.yaml) | T30 | 0 | [request.md](request.md) |
 | [`31-httproute-response-headers.yaml`](../tests/e2e/gateway/manifests/31-httproute-response-headers.yaml) | T31 | 3 | [request.md](request.md) |
 | [`32-backendtrafficpolicy-timeout.yaml`](../tests/e2e/gateway/manifests/32-backendtrafficpolicy-timeout.yaml) | T32 | 5 | [routing.md](routing.md) |
@@ -244,6 +245,7 @@
 | [`76-backendtrafficpolicy-circuit-breaker-thresholds.yaml`](../tests/e2e/gateway/manifests/76-backendtrafficpolicy-circuit-breaker-thresholds.yaml) | T76 | 0 | [health.md](health.md)、[traffic-control.md](traffic-control.md) |
 | [`77-backendtrafficpolicy-retry-per-try.yaml`](../tests/e2e/gateway/manifests/77-backendtrafficpolicy-retry-per-try.yaml) | T77 | 0 | [health.md](health.md)、[traffic-control.md](traffic-control.md) |
 | [`78-backendtrafficpolicy-global-rate-limit.yaml`](../tests/e2e/gateway/manifests/78-backendtrafficpolicy-global-rate-limit.yaml) | T78、T131 | 0 | [traffic-control.md](traffic-control.md)、[operations.md](operations.md) |
+| [`132-http3-alt-svc.yaml`](../tests/e2e/gateway/manifests/132-http3-alt-svc.yaml) | T132 | 0 | [protocols.md](protocols.md) |
 | [`79-backendtrafficpolicy-request-buffer.yaml`](../tests/e2e/gateway/manifests/79-backendtrafficpolicy-request-buffer.yaml) | T79 | 0 | [traffic-control.md](traffic-control.md) |
 | [`80-envoyproxy-filter-order.yaml`](../tests/e2e/gateway/manifests/80-envoyproxy-filter-order.yaml) | T80 | 0 | [traffic-control.md](traffic-control.md) |
 | [`81-envoyproxy-lua-validation.yaml`](../tests/e2e/gateway/manifests/81-envoyproxy-lua-validation.yaml) | T81 | 0 | [extensions.md](extensions.md)、[traffic-control.md](traffic-control.md) |
