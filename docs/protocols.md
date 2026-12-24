@@ -18,6 +18,7 @@
 | [`126-http-connect-tunnel.yaml`](../tests/e2e/gateway/manifests/126-http-connect-tunnel.yaml) | T126 |
 | [`127-grpc-timeouts.yaml`](../tests/e2e/gateway/manifests/127-grpc-timeouts.yaml) | T127 |
 | [`132-http3-alt-svc.yaml`](../tests/e2e/gateway/manifests/132-http3-alt-svc.yaml) | T132 |
+| [`133-http3-off.yaml`](../tests/e2e/gateway/manifests/133-http3-off.yaml) | T133 |
 
 ---
 
@@ -573,3 +574,112 @@ curl 从集群外面打。
 端口。按 `h3="..."` 整个 token 抓数字的话，客户端会拿到两个"端口"：一个 3，
 一个真的端口。断言"没有通告"（头一个都没有）就会**永远失败**。端口要从
 冒号**后面**取。
+
+---
+
+## HTTP/3 不开的五种情形：警告还是拒绝
+
+`BackendTrafficPolicy.spec.http3` 让网关跟后端说 HTTP/3。这个字段**不是说什么都行**
+—— v1.10 的手册把它的边界画得很清楚，而且这些边界分成**两类**：一类是**警告**，
+一类是**准入拒绝**。
+
+| # | 情形 | 结果 |
+|---|---|---|
+| 1 | 后端**没有 TLS** | **警告** |
+| 2 | 后端**不验证证书**（`insecureSkipVerify`） | **警告** |
+| 3 | 后端声明 HTTP/2 或 gRPC 的 `appProtocol` | **警告** |
+| 4 | 同一个策略里还设了 `useClientProtocol` | **拒绝** |
+| 5 | 同一个策略里还设了 `proxyProtocol` | **拒绝** |
+
+**警告**那一类：策略**被接受**（`Accepted=True`），**其余部分照样生效**，策略自己在
+状态里报一个 `Warning` 条件（reason `UnsupportedHTTP3Backend`），消息里**点名那条
+路由**。
+
+**拒绝**那一类：API 服务器**根本不收**这个对象 —— 它**到不了控制面**，连"这个策略
+被接受了没有"这句话都不用说。
+
+### 警告：策略还在，只是 HTTP/3 没了
+
+手册的原话是 *"HTTP/3 is left off for that route, **the rest of the policy still
+applies**, and the policy reports a Warning condition naming the route"*。
+
+三条警告的**说法**各不相同，但**形状一样**：先说为什么关掉，再说是哪几条路由。
+
+| 情形 | 消息里的那句 |
+|---|---|
+| 没有 TLS | `HTTP/3 is disabled because HTTP/3 requires TLS to the backend, configured with a BackendTLSPolicy or the Backend's spec.tls` |
+| 不验证证书 | `HTTP/3 is disabled because insecureSkipVerify cannot be used together with http3, configure the backend's CA certificate instead` |
+| HTTP/2 或 gRPC | `HTTP/3 is disabled because backends with an HTTP/2 or gRPC appProtocol cannot be used together with http3` |
+
+消息的**尾巴**是一样的：`for these routes: [eg-poc/<路由名>]` —— 一个策略挂在好几条
+路由上的时候，名字是**一串**。
+
+**为什么后端没有 TLS 就不行**：QUIC **永远跑在 TLS 上**（手册：*"QUIC always runs over
+TLS"*）。明文的后端没有 QUIC 可说。
+
+### 一个警告，两个理由
+
+h2c（HTTP/2 明文）的后端**撞上两条**：它既是**明文**的（没有 TLS），又声明了
+**HTTP/2** 的 `appProtocol`。两个理由**在同一条消息里**，用 `; ` 连着：
+
+```
+HTTP/3 is disabled because HTTP/3 requires TLS to the backend, ...; HTTP/3 is disabled because backends with an HTTP/2 or gRPC appProtocol cannot be used together with http3, for these routes: [eg-poc/eg-poc-http3-off-h2c]
+```
+
+**只查其中一条**的断言会漏掉另一半 —— 用例断言的是**两条都在**。
+
+**`appProtocol` 有两个地方可以写，两处都认**：
+
+- Backend 资源的 `spec.appProtocols`；
+- Service **端口**上的 `appProtocol`（`kubernetes.io/h2c`）。
+
+两条路由指向**同一个 Service**：一条在 Backend 里写 `appProtocols`，另一条不写
+（让 Service 端口的那个说了算）。**两条都拿到了同一条警告**。
+
+### 「其余部分照样生效」怎么证明
+
+策略里除了 `http3`，还写了 `loadBalancer: {type: Random}`。HTTP/3 被关掉了，
+**负载均衡算法还在集群配置里**：
+
+```
+the cluster of eg-poc-http3-off-notls balances with envoy.load_balancing_policies.random
+```
+
+**证人得挑一个不是默认值的设置** —— v1.10 里没有负载均衡策略的路由**默认就是
+`LeastRequest`**，拿 `LeastRequest` 当证人等于什么都没证明（拿"默认值"去证明
+"默认值"，两边一样）。
+
+### 拒绝：那两条 CEL 规则
+
+`http3` 和 `useClientProtocol` / `proxyProtocol` **不能共存**。手册给的理由是
+*"the first would have Envoy pick the upstream protocol from the downstream
+request, and PROXY protocol is a TCP preamble with no QUIC equivalent"* ——
+一个是**上游协议跟着下游走**，一个是**TCP 的前导语，QUIC 没有对应的东西**。
+
+这不是 webhook 拦的，是 **CRD 里的一条 CEL 规则**，API 服务器在**存之前**就拒了：
+
+```
+spec: Invalid value: useClientProtocol cannot be used together with http3
+spec: Invalid value: proxyProtocol cannot be used together with http3
+```
+
+规则本身挂在 CRD 的 `spec` 上（**不在** `http3` 字段上）：
+
+```
+!has(self.http3) || !has(self.useClientProtocol) || !self.useClientProtocol
+!has(self.http3) || !has(self.proxyProtocol)
+```
+
+**看的是 `http3` 这个字段在不在**，跟 `mode` 设成了什么无关 —— `http3: {}` 也算。
+
+### 数据面：HTTP/3 真的是关的
+
+控制面说了不算，数据面得看。四条路由的四个集群，**一个 HTTP/3 设置都没有**：
+`http3_protocol_options` 和 `alternate_protocols_cache_options` **都是 0**。
+
+到那个不验证证书的后端的集群**有** `auto_config`，但**里面没有 HTTP/3 的那一档**
+—— 它是 TLS 后端，所以 Envoy 走的是 `auto_config` 里的 HTTP/1.1 和 HTTP/2，
+只是**没有第三档**。
+
+**路由照旧通**：那条"HTTP/3 被关掉"的路由**回 200** —— 策略没有被扔掉，只是
+HTTP/3 被留在外面了。

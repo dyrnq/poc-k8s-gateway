@@ -2,11 +2,12 @@
 #
 # tests/unit/test_http3_helpers.sh
 #
-# Offline unit test for the helpers of the HTTP/3 advertisement case:
+# Offline unit test for the helpers of the two HTTP/3 cases:
 #
-#   alt_svc_ports        — the ports the `alt-svc` headers name
-#   alt_svc_has_port     — does the list name one port
+#   alt_svc_ports         — the ports the `alt-svc` headers name
+#   alt_svc_has_port      — does the list name one port
 #   cluster_alt_svc_cache — the alt-svc cache of a cluster
+#   cluster_http3_configured — the HTTP/3 settings of a cluster
 #
 # Two ways to read the header wrong, and the case still passes:
 #
@@ -17,6 +18,11 @@
 #     the same — a list that keeps both would say that the port of the
 #     backend reached the client, but only because the parser found
 #     the wrong one of the two.
+#
+# The other helper is about the other half of HTTP/3: a cluster that
+# carries an `auto_config` but no HTTP/3 in it is a cluster whose
+# HTTP/3 was left off — the shape of the route whose backend skips the
+# verification of its certificate.
 #
 #   bash tests/unit/test_http3_helpers.sh
 
@@ -104,6 +110,23 @@ DUMP="$(cat <<'DUMP'
           "cluster": {
             "name": "httproute/eg-poc/eg-poc-http3/rule/0"
           }
+        },
+        {
+          "cluster": {
+            "name": "httproute/eg-poc/eg-poc-http3-off-skip/rule/0",
+            "typed_extension_protocol_options": {
+              "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
+                "@type": "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+                "auto_config": {
+                  "http_protocol_options": {},
+                  "http2_protocol_options": {
+                    "initial_stream_window_size": 65536,
+                    "initial_connection_window_size": 1048576
+                  }
+                }
+              }
+            }
+          }
         }
       ]
     }
@@ -123,6 +146,20 @@ check "a dump without a cluster configuration" "" \
     "$(cluster_alt_svc_cache '{"configs":[{"@type":"type.googleapis.com/envoy.admin.v3.RoutesConfigDump"}]}' "httproute/eg-poc/eg-poc-http3-alt/rule/0")"
 check "a dump that is not a dump" "" \
     "$(cluster_alt_svc_cache 'not json at all' "httproute/eg-poc/eg-poc-http3-alt/rule/0")"
+
+echo "== the HTTP/3 settings of a cluster =="
+check "the cluster that speaks HTTP/3" "1" \
+    "$(cluster_http3_configured "${DUMP}" "httproute/eg-poc/eg-poc-http3-alt/rule/0")"
+check "a cluster without HTTP/3" "0" \
+    "$(cluster_http3_configured "${DUMP}" "httproute/eg-poc/eg-poc-http3/rule/0")"
+check "a cluster with an auto_config but without HTTP/3" "0" \
+    "$(cluster_http3_configured "${DUMP}" "httproute/eg-poc/eg-poc-http3-off-skip/rule/0")"
+check "a cluster that is not there" "0" \
+    "$(cluster_http3_configured "${DUMP}" "httproute/eg-poc/nothing/rule/0")"
+check "a dump without a cluster configuration" "0" \
+    "$(cluster_http3_configured '{"configs":[{"@type":"type.googleapis.com/envoy.admin.v3.RoutesConfigDump"}]}' "httproute/eg-poc/eg-poc-http3-alt/rule/0")"
+check "a dump that is not a dump" "" \
+    "$(cluster_http3_configured 'not json at all' "httproute/eg-poc/eg-poc-http3-alt/rule/0")"
 
 echo
 if [ "${fail}" -eq 0 ]; then

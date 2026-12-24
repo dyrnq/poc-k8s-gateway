@@ -520,6 +520,19 @@
     Gateway 把它**记下来**（集群里的 `alternate_protocols_cache_options` 就是
     记它的地方）**再摘掉**。只看响应头的话，"摘掉了"和"压根没记"读出来的
     样子是一样的 —— 而这正是要证明的差别。
+107. **没有负载均衡策略的路由，默认算法是 `LeastRequest`，不是 `RoundRobin`**。
+    想证明"HTTP/3 关掉了、**策略的其余部分照样生效**"，就得拿一条**不是默认值**
+    的设置当证人 —— 拿 `LeastRequest` 当证人等于**什么都没证明**：策略写着
+    `LeastRequest`，没写策略的路由**也是** `LeastRequest`，两边一样，看不出策略
+    有没有到集群里。证人得挑 `Random` 这种**别的**算法。
+108. **一条警告里可能有**两个**理由**。h2c 的后端既是**明文**的（没有 TLS），又
+    声明了 **HTTP/2** 的 `appProtocol`，于是两条理由**在同一条消息里**，用 `; `
+    连着。只查其中一条的断言**漏掉**另一半 —— 而漏掉的那一半正是"这个后端差两样
+    东西"的事实。
+109. **CEL 规则看的是字段在不在，不是值**。`http3` 和 `useClientProtocol` 冲突的
+    那条规则是 `!has(self.http3) || !has(self.useClientProtocol) ||
+    !self.useClientProtocol` —— `http3: {}`（**空的**）跟 `http3: {mode: Always}`
+    **一样**算数。想"避开"这条规则，唯一的办法是**整个字段不写**。
 
 坑 41 和坑 42 里的解析都有对应的离线单测（`tests/unit/`），跑 CI 时几秒钟就能发现，
 不用等集群搭好。这一组（T88–T91）用来读日志和计数器的解析助手也一样：
@@ -643,6 +656,16 @@ HTTP/3 通告那条用例（T132）的解析助手归 `tests/unit/test_http3_hel
 端口是 3"，断言"没有通告"于是永远失败。单测里还有**两个通告**的响应（网关
 的和后端的），以及**不是 config_dump 的东西** —— 解析助手不能因为输入不是
 dump 就整个崩掉。
+
+T133 那条用例的解析助手也归 `tests/unit/test_http3_helpers.sh` 管：**数一个集群里
+有多少个 HTTP/3 的设置**（`http3_protocol_options` 和 `alternate_protocols_cache_options`，
+两个都算）。
+读错了的话，"这个集群的 HTTP/3 关着"和"这个集群开着 HTTP/3"读出来的**数字**是
+一样的 —— 而那正是这一条要证明的差别；更要紧的是**忘了按集群的名字筛**：整个
+dump 里数出来的是**所有集群的总数**，而"这个集群是 0"和"别的集群是 0"读出来的
+样子是一样的。单测里还有**一个带 `auto_config` 但没有 HTTP/3 的集群**（那个 TLS
+后端的形状 —— 它有 `auto_config`，只是里面没有 HTTP/3 那一档），以及**不是
+config_dump 的东西** —— 解析助手不能因为输入不是 dump 就整个崩掉。
 
 Overload Manager 那条用例（T130）的解析助手归
 `tests/unit/test_overload_manager_helpers.sh` 管：**从 config_dump 里取出 overload

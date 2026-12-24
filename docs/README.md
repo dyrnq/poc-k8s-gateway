@@ -9,11 +9,11 @@ README 是这个仓库的**目录**（每条用例证明了什么），这里是
 | [gateway.md](gateway.md) | 优雅退出、合网关与合后端、后端的 SNI 与 CORS、指向 Service 的后端、扩展 API 的覆盖情况 | T03–T05、T17–T18、T26–T27、T29、T35–T36、T42、T50、T68、T96–T105、T129 |
 | [traffic.md](traffic.md) | 金丝雀、权重的边界、规则的顺序、负载均衡的算法、响应压缩 | T34、T38、T56–T57、T59、T112、T114–T115、T119、T121、T123 |
 | [health.md](health.md) | 主动健康检查、GRPC 健康探针、探针的协议、健康检查日志、被动健康检查与熔断 | T33、T37、T75–T77、T113、T116、T122、T128 |
-| [protocols.md](protocols.md) | 前端 TLS、TCP 上的 TLS 终止、HTTP CONNECT 隧道、gRPC 的超时、UDP 的授权、IP 黑白名单、HTTP/3 的通告 | T15、T25、T43、T51、T71、T117–T118、T124–T127、T132 |
+| [protocols.md](protocols.md) | 前端 TLS、TCP 上的 TLS 终止、HTTP CONNECT 隧道、gRPC 的超时、UDP 的授权、IP 黑白名单、HTTP/3 的通告、HTTP/3 不开的边界 | T15、T25、T43、T51、T71、T117–T118、T124–T127、T132–T133 |
 | [extensions.md](extensions.md) | 认证与授权、CSRF、EnvoyExtensionPolicy、EnvoyPatchPolicy、外部 SDS、Lua 校验级别 | T28、T40、T44–T46、T60、T66–T67、T69–T72、T81、T94–T95 |
 | [traffic-control.md](traffic-control.md) | 限流与故障注入、全局限流、请求缓冲、过滤器顺序、Overload Manager | T47–T49、T58、T75–T81、T130–T131 |
 | [operations.md](operations.md) | 三种后端镜像、k3s ServiceLB、证书与凭据的运行时生成、访问日志与指标、版本固定 | T16–T18、T28、T55、T69–T70、T78 |
-| [pitfalls.md](pitfalls.md) | 写这个 POC 时真正踩到的坑（106 条） | 全部 |
+| [pitfalls.md](pitfalls.md) | 写这个 POC 时真正踩到的坑（109 条） | 全部 |
 | [manifests.md](manifests.md) | 文档 ↔ 清单文件的双向对照：每条用例的对象由哪个 yaml 部署 | 全部 |
 
 ## routing.md — 路由：拓扑、路径改写、L4 与 PROXY 协议
@@ -65,6 +65,7 @@ README 是这个仓库的**目录**（每条用例证明了什么），这里是
 - [UDP 上的授权：被拒的数据报是"没有回答"，不是 403](protocols.md#udp-上的授权被拒的数据报是没有回答不是-403)
 - [客户端 IP 黑白名单：先得知道 Envoy 看到的是谁](protocols.md#客户端-ip-黑白名单先得知道-envoy-看到的是谁)
 - [HTTP/3 的通告：alt-svc 头说的是哪个端口](protocols.md#http3-的通告alt-svc-头说的是哪个端口)
+- [HTTP/3 不开的五种情形：警告还是拒绝](protocols.md#http3-不开的五种情形警告还是拒绝)
 
 ## extensions.md — 扩展 API：EnvoyExtensionPolicy、EnvoyPatchPolicy 与它们之外的
 

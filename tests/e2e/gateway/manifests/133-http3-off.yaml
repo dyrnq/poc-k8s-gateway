@@ -1,0 +1,222 @@
+# The five ways HTTP/3 stays off.
+#
+# `BackendTrafficPolicy.spec.http3` asks the gateway to speak HTTP/3
+# towards the backend. It can only do that in a few circumstances, and
+# the boundary conditions of v1.10.1 are worth writing down:
+#
+#   1. the backend is not configured with TLS      → Warning
+#   2. the backend skips the verification of the
+#      certificate (insecureSkipVerify)            → Warning
+#   3. the backend declares an HTTP/2 or gRPC
+#      appProtocol                                 → Warning
+#   4. the policy also sets useClientProtocol      → refused at admission
+#   5. the policy also sets proxyProtocol          → refused at admission
+#
+# The first three are not errors: the policy is accepted, the rest of
+# it still applies, and the policy reports a **Warning** that names
+# the route. The last two are refused by the API server — the object
+# never reaches the control plane at all.
+#
+# The routes hang on the plain HTTP listener of the main Gateway: the
+# case is about the control plane, so nothing has to be sent to the
+# client.
+#
+# The backends are the ones of other cases, reused:
+#
+#   echo-v1      the plain HTTP backend (10-backends.yaml) — no TLS
+#   echo-tls     the TLS backend (13-tls-backend.yaml) — with the
+#                certificate verification turned off
+#   echo-h2c     the h2c backend (89-backendtrafficpolicy-use-client-protocol.yaml)
+#                — HTTP/2 cleartext
+---
+# 1. The backend speaks plain HTTP: QUIC always runs over TLS, so
+#    there is nothing to speak.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-http3-off-notls
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /http3-off/notls
+      backendRefs:
+        - name: echo-v1
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-http3-off-notls
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-http3-off-notls
+  http3:
+    mode: Auto
+  # The rest of the policy still applies — this is what the manual
+  # promises: only the HTTP/3 is left off. The load balancing
+  # algorithm is the witness: it shows up in the configuration of the
+  # cluster of that route. (Random, because the default of a route
+  # without a load balancing policy is LeastRequest — the witness has
+  # to be a setting that is not the default.)
+  loadBalancer:
+    type: Random
+---
+# 2. The backend is a TLS one, but its certificate is not verified:
+#    HTTP/3 needs a verified backend.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-http3-off-skip
+  namespace: eg-poc
+spec:
+  endpoints:
+    - fqdn:
+        hostname: echo-tls.eg-poc.svc.cluster.local
+        port: 8443
+  tls:
+    autoSNIFromEndpointHostname: true
+    insecureSkipVerify: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-http3-off-skip
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /http3-off/skip
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-http3-off-skip
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-http3-off-skip
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-http3-off-skip
+  http3:
+    mode: Always
+---
+# 3. The backend speaks HTTP/2 cleartext: the protocol of the
+#    upstream connection is decided by the appProtocol, and HTTP/3
+#    cannot provide it.
+#
+#    Two backends over the same Service, to tell the two places the
+#    appProtocol can be written apart:
+#
+#    eg-poc-http3-off-h2c          the Backend says h2c
+#    eg-poc-http3-off-h2c-service  the Backend says nothing, so the
+#                                  appProtocol of the Service port
+#                                  (kubernetes.io/h2c) decides
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-http3-off-h2c
+  namespace: eg-poc
+spec:
+  type: KubernetesService
+  kubernetesService:
+    name: echo-h2c
+    port: 3001
+  appProtocols:
+    - gateway.envoyproxy.io/h2c
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: eg-poc-http3-off-h2c-service
+  namespace: eg-poc
+spec:
+  type: KubernetesService
+  kubernetesService:
+    name: echo-h2c
+    port: 3001
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-http3-off-h2c
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /http3-off/h2c
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-http3-off-h2c
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-http3-off-h2c
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-http3-off-h2c
+  http3:
+    mode: Auto
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: eg-poc-http3-off-h2c-service
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg-poc
+      namespace: eg-poc
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /http3-off/h2c-service
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: eg-poc-http3-off-h2c-service
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-http3-off-h2c-service
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: eg-poc-http3-off-h2c-service
+  http3:
+    mode: Auto

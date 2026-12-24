@@ -249,6 +249,13 @@ POC_HTTP3_CLUSTER_ALT="${POC_HTTP3_CLUSTER_ALT:-httproute/${POC_NAMESPACE}/${POC
 # dials — because an advertisement of another port is not recorded at
 # all.
 POC_HTTP3_BACKEND_PORT="${POC_HTTP3_BACKEND_PORT:-8443}"
+# The routes of the case where HTTP/3 stays off. Every one of them
+# carries a BackendTrafficPolicy that asks for HTTP/3 and gets a
+# warning instead — the route and the policy have the same name.
+POC_HTTP3_OFF_NOTLS="${POC_HTTP3_OFF_NOTLS:-eg-poc-http3-off-notls}"
+POC_HTTP3_OFF_SKIP="${POC_HTTP3_OFF_SKIP:-eg-poc-http3-off-skip}"
+POC_HTTP3_OFF_H2C="${POC_HTTP3_OFF_H2C:-eg-poc-http3-off-h2c}"
+POC_HTTP3_OFF_H2C_SERVICE="${POC_HTTP3_OFF_H2C_SERVICE:-eg-poc-http3-off-h2c-service}"
 # The names of the Envoy clusters of the timeout routes. Envoy Gateway
 # names a cluster after the route it belongs to:
 # "httproute/<namespace>/<route>/rule/<n>".
@@ -967,6 +974,21 @@ envoy_extension_policy_accepted() {
         2>/dev/null
 }
 
+# A field of a condition of a BackendTrafficPolicy: the status, the
+# reason or the message.
+#
+# The conditions of a policy live under its ancestors — one entry per
+# Gateway the policy hangs on. The condition that is asked for is the
+# one of the first ancestor.
+#
+# Usage: backend_traffic_policy_condition <policy> <type> [status|reason|message]
+backend_traffic_policy_condition() {
+    local name="$1" type="$2" field="${3:-status}"
+    kubectl -n "$POC_NAMESPACE" get backendtrafficpolicy "${name}" \
+        -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"${type}\")].${field}}" \
+        2>/dev/null
+}
+
 # A field of the Accepted condition of a BackendTrafficPolicy: the
 # status, the reason or the message.
 #
@@ -978,9 +1000,7 @@ envoy_extension_policy_accepted() {
 # Usage: backend_traffic_policy_accepted <policy> [status|reason|message]
 backend_traffic_policy_accepted() {
     local name="$1" field="${2:-status}"
-    kubectl -n "$POC_NAMESPACE" get backendtrafficpolicy "${name}" \
-        -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].${field}}" \
-        2>/dev/null
+    backend_traffic_policy_condition "${name}" Accepted "${field}"
 }
 
 # Is there a condition of an HTTPRoute that is true?
@@ -13815,6 +13835,263 @@ case_http3_alt_svc() {
 
 
 # ---------------------------------------------------------------------------
+# The ways HTTP/3 stays off
+# ---------------------------------------------------------------------------
+
+# Does the policy carry a warning? The HTTP/3 that could not be turned
+# on is not an error: the policy is accepted and the rest of it still
+# applies. What says so is a condition of the type "Warning".
+#
+# Usage: _backend_traffic_policy_warns <policy>
+_backend_traffic_policy_warns() {
+    [ "$(backend_traffic_policy_condition "$1" Warning status)" = "True" ]
+}
+
+# The warning of a policy: the reason has to be the one of HTTP/3, and
+# the message has to say why the HTTP/3 could not be turned on and name
+# the route it is about.
+#
+# Usage: http3_off_warning <policy> <clause> <route>
+http3_off_warning() {
+    local policy="$1" clause="$2" route="$3"
+    local reason message
+    reason="$(backend_traffic_policy_condition "${policy}" Warning reason)"
+    message="$(backend_traffic_policy_condition "${policy}" Warning message)"
+    echo "${policy}: ${reason} — ${message}"
+    if [ "${reason}" != "UnsupportedHTTP3Backend" ]; then
+        echo "the warning of ${policy} has the reason '${reason}'"
+        return 1
+    fi
+    if ! grep -qF "${clause}" <<<"${message}"; then
+        echo "the warning of ${policy} does not say '${clause}'"
+        return 1
+    fi
+    if ! grep -qF "${route}" <<<"${message}"; then
+        echo "the warning of ${policy} does not name the route ${route}"
+        return 1
+    fi
+    return 0
+}
+
+# The HTTP/3 settings of a cluster: the http3_protocol_options (the
+# settings of QUIC) and the alt-svc cache (the place where the
+# advertisement of a backend is kept). Both are missing when HTTP/3 is
+# off for that cluster.
+#
+# The number of the settings that are there: zero means that the
+# cluster knows nothing about HTTP/3.
+#
+# Usage: cluster_http3_configured <config-dump> <cluster-name>
+cluster_http3_configured() {
+    printf '%s' "$1" | jq -r --arg c "$2" '
+        [ .configs[]? | select(.["@type"]? | test("ClustersConfigDump"))
+          | .dynamic_active_clusters[]?
+          | select(.cluster.name? == $c)
+          | .cluster.typed_extension_protocol_options // {} ]
+        | [ .[] | .. | objects
+            | select(has("http3_protocol_options") or has("alternate_protocols_cache_options")) ]
+        | length' 2>/dev/null
+}
+
+# The five ways the HTTP/3 towards a backend does not happen.
+#
+# `BackendTrafficPolicy.spec.http3` asks for HTTP/3, and the manual
+# draws the boundary of it: three of the ways are a **warning** (the
+# policy is accepted, the rest of it applies, and the policy says
+# that the HTTP/3 was left off), two of them are a **refusal** (the
+# API server does not accept the policy at all).
+#
+#   1. the backend has no TLS                  → warning
+#   2. the backend skips the verification      → warning
+#   3. the backend speaks HTTP/2               → warning
+#   4. useClientProtocol together with http3   → refused
+#   5. proxyProtocol together with http3       → refused
+#
+# The routes hang on the plain HTTP listener of the main Gateway: the
+# case is about the control plane.
+case_http3_off() {
+    local url dump policy route cluster lb settings refusal
+
+    url="$(gateway_service_url)" || {
+        echo "no service for the gateway ${POC_GATEWAY}"
+        return 1
+    }
+
+    for route in "${POC_HTTP3_OFF_NOTLS}" "${POC_HTTP3_OFF_SKIP}" \
+        "${POC_HTTP3_OFF_H2C}" "${POC_HTTP3_OFF_H2C_SERVICE}"; do
+        wait_for_httproute_accepted "${POC_NAMESPACE}" "${route}" 180 || return 1
+    done
+
+    # 1. The backend without TLS: QUIC always runs over TLS, so there
+    #    is nothing to speak.
+    policy="${POC_HTTP3_OFF_NOTLS}"
+    if ! wait_until 60 "BackendTrafficPolicy/${policy} Warning=True" \
+        _backend_traffic_policy_warns "${policy}"; then
+        return 1
+    fi
+    if [ "$(backend_traffic_policy_accepted "${policy}" status)" != "True" ]; then
+        echo "the policy was not accepted: $(backend_traffic_policy_accepted "${policy}" reason)"
+        return 1
+    fi
+    if ! http3_off_warning "${policy}" \
+        "HTTP/3 is disabled because HTTP/3 requires TLS to the backend" \
+        "${POC_NAMESPACE}/${POC_HTTP3_OFF_NOTLS}"; then
+        return 1
+    fi
+
+    # 2. The backend that does not verify its certificate: HTTP/3
+    #    needs a verified backend.
+    policy="${POC_HTTP3_OFF_SKIP}"
+    if ! wait_until 60 "BackendTrafficPolicy/${policy} Warning=True" \
+        _backend_traffic_policy_warns "${policy}"; then
+        return 1
+    fi
+    if ! http3_off_warning "${policy}" \
+        "insecureSkipVerify cannot be used together with http3" \
+        "${POC_NAMESPACE}/${POC_HTTP3_OFF_SKIP}"; then
+        return 1
+    fi
+
+    # 3. The backend that speaks HTTP/2 cleartext. The appProtocol of
+    #    the Backend wins over the one of the Service port, but both of
+    #    them are read: the two routes say the same thing in the two
+    #    places and both of them are warned about.
+    #
+    #    The warning of these two carries **two** reasons: an h2c
+    #    backend is cleartext, so the TLS of the first reason is
+    #    missing as well.
+    policy="${POC_HTTP3_OFF_H2C}"
+    if ! wait_until 60 "BackendTrafficPolicy/${policy} Warning=True" \
+        _backend_traffic_policy_warns "${policy}"; then
+        return 1
+    fi
+    if ! http3_off_warning "${policy}" \
+        "backends with an HTTP/2 or gRPC appProtocol cannot be used together with http3" \
+        "${POC_NAMESPACE}/${POC_HTTP3_OFF_H2C}"; then
+        return 1
+    fi
+    if ! http3_off_warning "${policy}" \
+        "HTTP/3 is disabled because HTTP/3 requires TLS to the backend" \
+        "${POC_NAMESPACE}/${POC_HTTP3_OFF_H2C}"; then
+        return 1
+    fi
+
+    policy="${POC_HTTP3_OFF_H2C_SERVICE}"
+    if ! wait_until 60 "BackendTrafficPolicy/${policy} Warning=True" \
+        _backend_traffic_policy_warns "${policy}"; then
+        return 1
+    fi
+    if ! http3_off_warning "${policy}" \
+        "backends with an HTTP/2 or gRPC appProtocol cannot be used together with http3" \
+        "${POC_NAMESPACE}/${POC_HTTP3_OFF_H2C_SERVICE}"; then
+        return 1
+    fi
+
+    # 4. and 5. The two combinations that cannot work at all: the API
+    #    server refuses the policy, so it never reaches the control
+    #    plane.
+    refusal="$(kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-http3-off-useclientprotocol
+  namespace: ${POC_NAMESPACE}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ${POC_HTTP3_OFF_NOTLS}
+  http3:
+    mode: Auto
+  useClientProtocol: true
+EOF
+)"
+    if [ "$?" -eq 0 ]; then
+        echo "the API server accepted a policy that asks for HTTP/3 and useClientProtocol"
+        return 1
+    fi
+    echo "the API server refused the policy: ${refusal}"
+    if ! grep -q "useClientProtocol cannot be used together with http3" <<<"${refusal}"; then
+        echo "the API server refused the policy for another reason: ${refusal}"
+        return 1
+    fi
+
+    refusal="$(kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: eg-poc-http3-off-proxyprotocol
+  namespace: ${POC_NAMESPACE}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ${POC_HTTP3_OFF_NOTLS}
+  http3:
+    mode: Auto
+  proxyProtocol:
+    version: V2
+EOF
+)"
+    if [ "$?" -eq 0 ]; then
+        echo "the API server accepted a policy that asks for HTTP/3 and the PROXY protocol"
+        return 1
+    fi
+    echo "the API server refused the policy: ${refusal}"
+    if ! grep -q "proxyProtocol cannot be used together with http3" <<<"${refusal}"; then
+        echo "the API server refused the policy for another reason: ${refusal}"
+        return 1
+    fi
+
+    # The rest of the policy still applies: the load balancing
+    # algorithm of the policy is in the configuration of the cluster,
+    # even though the HTTP/3 of that policy was refused. (The default
+    # of a route without such a setting is LeastRequest, so the
+    # witness has to be another algorithm.)
+    dump="$(envoy_admin_fetch /config_dump "${POC_GATEWAY}")" || {
+        echo "cannot read the configuration of ${POC_GATEWAY}"
+        return 1
+    }
+    cluster="httproute/${POC_NAMESPACE}/${POC_HTTP3_OFF_NOTLS}/rule/0"
+    lb="$(lb_cluster_policy "${dump}" "${cluster}" | jq -r '.name // "none"')"
+    echo "the cluster of ${POC_HTTP3_OFF_NOTLS} balances with ${lb:-none}"
+    if [ "${lb}" != "envoy.load_balancing_policies.random" ]; then
+        echo "the rest of the policy did not reach the cluster (${lb:-none})"
+        return 1
+    fi
+
+    # And the HTTP/3 is really off: none of the four clusters carries
+    # a single HTTP/3 setting.
+    for route in "${POC_HTTP3_OFF_NOTLS}" "${POC_HTTP3_OFF_SKIP}" \
+        "${POC_HTTP3_OFF_H2C}" "${POC_HTTP3_OFF_H2C_SERVICE}"; do
+        cluster="httproute/${POC_NAMESPACE}/${route}/rule/0"
+        lb="$(lb_cluster_policy "${dump}" "${cluster}" | jq -r '.name // "none"')"
+        settings="$(cluster_http3_configured "${dump}" "${cluster}")"
+        echo "the cluster of ${route}: ${lb:-none}, HTTP/3 settings: ${settings:-0}"
+        if [ -z "${lb}" ]; then
+            echo "there is no cluster for the route ${route}"
+            return 1
+        fi
+        if [ "${settings:-0}" != "0" ]; then
+            echo "the cluster of ${route} carries ${settings} HTTP/3 settings — the HTTP/3 is not off"
+            return 1
+        fi
+    done
+
+    # The route still works: the policy was not thrown away, the
+    # HTTP/3 was only left out of it.
+    gw_request "${url}/http3-off/notls" || true
+    echo "the route whose policy asked for HTTP/3 -> ${REQ_CODE}"
+    if [ "${REQ_CODE}" != "200" ]; then
+        echo "the route was not answered with 200: ${REQ_ERROR}"
+        return 1
+    fi
+
+    echo "the three situations warn on the policy, the two impossible combinations are refused by the API server, and the HTTP/3 is off in the data plane"
+}
+
+
+# ---------------------------------------------------------------------------
 # The load balancer algorithms
 # ---------------------------------------------------------------------------
 
@@ -14289,6 +14566,7 @@ validate() {
     run_case "T130 the defaults of the overload manager (the connections, the heap, the actions)" case_overload_manager_defaults
     run_case "T131 the global rate limit per user (a Distinct header, one bucket per user)" case_global_rate_limit_per_user
     run_case "T132 the HTTP/3 advertisement (the alt-svc header of the Gateway and the one of a backend)" case_http3_alt_svc
+    run_case "T133 the ways the HTTP/3 towards a backend stays off (three warnings and two refusals)" case_http3_off
 
     echo
     echo "=========================================="
